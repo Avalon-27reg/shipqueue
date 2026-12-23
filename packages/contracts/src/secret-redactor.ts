@@ -60,7 +60,7 @@ function buildBuiltinRedactionRules(): RedactionRule[] {
     {
       name: "kv_secret_assignment",
       regex:
-        /\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?key|password|passwd|bot[_-]?token)\s*[:=]\s*["']?)([^\s"',;]{6,})(["']?)/gi,
+        /\b((?:[A-Za-z0-9_]*[_-](?:token|secret)|api[_-]?key|access[_-]?token|refresh[_-]?token|secret[_-]?key|password|passwd|bot[_-]?token)\s*["']?\s*[:=]\s*["']?)([^\s"',;}\]]{6,})(["']?)/gi,
       replacement: `$1${REDACTED}$3`
     }
   ];

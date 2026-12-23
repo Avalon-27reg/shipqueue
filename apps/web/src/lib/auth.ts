@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { and, eq, isNull } from "drizzle-orm";
+import { SecretRedactor } from "@shipqueue/contracts";
 import { runners, type ShipQueueDb } from "@shipqueue/db";
 import type { z } from "zod";
 
@@ -9,9 +10,28 @@ export interface AuthenticatedRunner {
 }
 
 export interface AuthenticatedCliCaller {
-  kind: "cli_token" | "runner";
+  kind: "cli_token" | "bridge_token";
   actor: string;
-  runnerId: string | null;
+  runnerId: null;
+}
+
+export type CliAuthResult =
+  | { ok: true; caller: AuthenticatedCliCaller }
+  | { ok: false; status: 401 | 403; code: string; error: string };
+
+let cachedRedactorKey = "";
+let cachedRedactor = new SecretRedactor();
+
+export function getWebSecretRedactor(): SecretRedactor {
+  const cliToken = process.env.SHIPQUEUE_CLI_TOKEN?.trim() ?? "";
+  const bridgeToken = process.env.SHIPQUEUE_BRIDGE_TOKEN?.trim() ?? "";
+  const dbUrl = process.env.DATABASE_URL?.trim() ?? "";
+  const key = `${cliToken}\0${bridgeToken}\0${dbUrl}`;
+  if (key !== cachedRedactorKey) {
+    cachedRedactorKey = key;
+    cachedRedactor = new SecretRedactor([cliToken, bridgeToken, dbUrl].filter(Boolean));
+  }
+  return cachedRedactor;
 }
 
 export function sha256Hex(value: string): string {
@@ -50,32 +70,63 @@ export async function authenticateRunner(
   return runner ?? null;
 }
 
-export async function authenticateCli(
-  db: ShipQueueDb,
-  request: Request
-): Promise<AuthenticatedCliCaller | null> {
+/**
+ * Authenticates /api/cli/* callers strictly via SHIPQUEUE_CLI_TOKEN or (when
+ * allowBridgeToken is true) the dedicated SHIPQUEUE_BRIDGE_TOKEN.
+ * Runner tokens are NEVER accepted on /api/cli/* endpoints.
+ */
+export function authenticateCli(
+  request: Request,
+  options?: { allowBridgeToken?: boolean }
+): CliAuthResult {
   const token = extractBearerToken(request);
-  if (!token) return null;
+  if (!token) {
+    return {
+      ok: false,
+      status: 401,
+      code: "UNAUTHORIZED",
+      error: "Invalid or missing CLI token"
+    };
+  }
 
   const configuredCliToken = process.env.SHIPQUEUE_CLI_TOKEN?.trim();
   if (configuredCliToken && timingSafeEqualSha256(token, configuredCliToken)) {
     return {
-      kind: "cli_token",
-      actor: "cli",
-      runnerId: null
+      ok: true,
+      caller: {
+        kind: "cli_token",
+        actor: "cli",
+        runnerId: null
+      }
     };
   }
 
-  const runner = await authenticateRunner(db, request);
-  if (runner) {
+  const configuredBridgeToken = process.env.SHIPQUEUE_BRIDGE_TOKEN?.trim();
+  if (configuredBridgeToken && timingSafeEqualSha256(token, configuredBridgeToken)) {
+    if (options?.allowBridgeToken) {
+      return {
+        ok: true,
+        caller: {
+          kind: "bridge_token",
+          actor: "bridge",
+          runnerId: null
+        }
+      };
+    }
     return {
-      kind: "runner",
-      actor: runner.name,
-      runnerId: runner.id
+      ok: false,
+      status: 403,
+      code: "FORBIDDEN",
+      error: "Bridge token is not permitted for this CLI endpoint"
     };
   }
 
-  return null;
+  return {
+    ok: false,
+    status: 401,
+    code: "UNAUTHORIZED",
+    error: "Invalid or missing CLI token"
+  };
 }
 
 export function jsonResponse(status: number, body: unknown): Response {

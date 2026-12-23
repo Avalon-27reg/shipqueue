@@ -7,6 +7,57 @@ import { killProcessGroup } from "../security/sandbox.js";
 
 export type ShipQueueOutputData = Record<string, string>;
 
+export const TRUSTED_COMMAND_ENV_ALLOWLIST: readonly string[] = [
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SSH_AUTH_SOCK",
+  "TMPDIR",
+  "DOCKER_HOST",
+  "PATH",
+  "LANG",
+  "TZ",
+  "TERM",
+  "NO_COLOR",
+  "NODE_ENV",
+  "PNPM_HOME",
+  "COREPACK_HOME"
+];
+
+const TRUSTED_COMMAND_ENV_EXACT_SET = new Set<string>(TRUSTED_COMMAND_ENV_ALLOWLIST);
+const TRUSTED_COMMAND_ENV_PREFIXES: readonly string[] = ["XDG_", "LC_"];
+
+export function buildTrustedCommandEnv(extraEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, val] of Object.entries(process.env)) {
+    if (val === undefined) continue;
+    if (
+      TRUSTED_COMMAND_ENV_EXACT_SET.has(key) ||
+      TRUSTED_COMMAND_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))
+    ) {
+      env[key] = val;
+    }
+  }
+  if (!env.PATH) {
+    env.PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+  }
+  if (extraEnv) {
+    for (const [key, val] of Object.entries(extraEnv)) {
+      if (val !== undefined) {
+        env[key] = val;
+      }
+    }
+  }
+  return env;
+}
+
+export class TrustedCommandAbortedError extends Error {
+  constructor(message = "Trusted command aborted") {
+    super(message);
+    this.name = "AbortError";
+  }
+}
+
 export interface StepOutputFileHandle {
   dirPath: string;
   filePath: string;
@@ -22,6 +73,7 @@ export interface TrustedCommandOptions {
   worktreePathToExclude?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
+  onSpawn?: (pgid: number) => void;
 }
 
 export interface TrustedCommandResult {
@@ -115,7 +167,7 @@ export async function assertTrustedScriptOutsideWorktree(
 
 /**
  * Runs a pinned trusted script strictly asynchronously via spawn (0 spawnSync),
- * verifying location outside worktree and optional pinned SHA-256 before execution.
+ * verifying location outside worktree, pinned SHA-256, and strict env allowlist.
  */
 export async function runTrustedCommand(
   options: TrustedCommandOptions
@@ -147,27 +199,34 @@ export async function runTrustedCommand(
   const args = [...(options.args ?? [])];
   const spawnCmd = isExecutable ? scriptPath : "/bin/sh";
   const spawnArgs = isExecutable ? args : [scriptPath, ...args];
+  const sanitizedEnv = buildTrustedCommandEnv(options.env);
 
   return new Promise<TrustedCommandResult>((resolve, reject) => {
     if (options.signal?.aborted) {
-      reject(new Error("Trusted command aborted before spawn"));
+      const reason =
+        options.signal.reason instanceof Error
+          ? options.signal.reason.message
+          : "Trusted command aborted before spawn";
+      reject(new TrustedCommandAbortedError(reason));
       return;
     }
 
     const child = spawn(spawnCmd, spawnArgs, {
       cwd: options.cwd,
-      env: {
-        ...process.env,
-        ...(options.env ?? {})
-      },
+      env: sanitizedEnv,
       detached: true,
       stdio: ["ignore", "pipe", "pipe"]
     });
 
     const pgid = child.pid ?? null;
+    if (pgid !== null && options.onSpawn) {
+      options.onSpawn(pgid);
+    }
+
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let timedOut = false;
+    let aborted = false;
     let settled = false;
 
     child.stdout.on("data", (c: Buffer) => stdoutChunks.push(c));
@@ -194,6 +253,7 @@ export async function runTrustedCommand(
     };
 
     const onAbort = () => {
+      aborted = true;
       killChildGroup();
     };
 
@@ -219,6 +279,14 @@ export async function runTrustedCommand(
       if (settled) return;
       settled = true;
       cleanup();
+      if (aborted) {
+        const reason =
+          options.signal?.reason instanceof Error
+            ? options.signal.reason.message
+            : "Trusted command aborted";
+        reject(new TrustedCommandAbortedError(reason));
+        return;
+      }
       resolve({
         exitCode: code,
         signal,

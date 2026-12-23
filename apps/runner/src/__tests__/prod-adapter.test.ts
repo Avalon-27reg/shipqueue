@@ -7,7 +7,8 @@ import { canTransition, type PremergeVerdict } from "@shipqueue/contracts";
 import {
   acquireStagingLock,
   completeShipTransaction,
-  createDbClient
+  createDbClient,
+  getTestDatabaseUrl
 } from "../../../../packages/db/dist/index.js";
 import {
   ShellProdAdapter,
@@ -21,9 +22,7 @@ import {
 import { commitAll, getHeadSha, runGit } from "../engine/git.js";
 import { createInMemoryRunnerApi, createTempGitRepoWithPlan } from "./test-helpers.js";
 
-const DATABASE_URL =
-  process.env.DATABASE_URL ??
-  "postgres://shipqueue:shipqueue_dev_password@127.0.0.1:5434/shipqueue";
+const DATABASE_URL = getTestDatabaseUrl();
 
 async function writeExecutableScript(dir: string, name: string, body: string): Promise<{
   scriptPath: string;

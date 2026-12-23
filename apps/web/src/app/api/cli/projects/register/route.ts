@@ -5,15 +5,15 @@ import { registerProject, registerProjectBodySchema } from "../../../../../lib/c
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request): Promise<Response> {
-  const { db } = getWebDbClient();
-  const caller = await authenticateCli(db, request);
-  if (!caller) {
-    return jsonResponse(401, { code: "UNAUTHORIZED", error: "Invalid or missing CLI token" });
+  const auth = authenticateCli(request);
+  if (!auth.ok) {
+    return jsonResponse(auth.status, { code: auth.code, error: auth.error });
   }
 
   const parsed = await parseJsonBody(request, registerProjectBodySchema);
   if (!parsed.ok) return parsed.response;
 
+  const { db } = getWebDbClient();
   const project = await registerProject(db, parsed.data);
   return jsonResponse(200, { project });
 }

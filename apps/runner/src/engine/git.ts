@@ -8,19 +8,64 @@ export interface GitCommandResult {
   stderr: string;
 }
 
+export const GIT_ENV_ALLOWLIST: readonly string[] = [
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SSH_AUTH_SOCK",
+  "TMPDIR",
+  "PATH",
+  "LANG",
+  "TZ",
+  "TERM",
+  "NO_COLOR",
+  "GIT_SSH",
+  "GIT_SSH_COMMAND",
+  "GIT_AUTHOR_NAME",
+  "GIT_AUTHOR_EMAIL",
+  "GIT_COMMITTER_NAME",
+  "GIT_COMMITTER_EMAIL"
+];
+
+const GIT_ENV_EXACT_SET = new Set<string>(GIT_ENV_ALLOWLIST);
+const GIT_ENV_PREFIXES: readonly string[] = ["XDG_", "LC_"];
+
+export function buildGitEnv(extraEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, val] of Object.entries(process.env)) {
+    if (val === undefined) continue;
+    if (
+      GIT_ENV_EXACT_SET.has(key) ||
+      GIT_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))
+    ) {
+      env[key] = val;
+    }
+  }
+  if (!env.PATH) {
+    env.PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+  }
+  env.GIT_TERMINAL_PROMPT = "0";
+  if (extraEnv) {
+    for (const [key, val] of Object.entries(extraEnv)) {
+      if (val !== undefined) {
+        env[key] = val;
+      }
+    }
+  }
+  return env;
+}
+
 export async function runGit(
   cwd: string,
   args: readonly string[],
   options?: { allowFailure?: boolean; env?: NodeJS.ProcessEnv }
 ): Promise<GitCommandResult> {
   return new Promise<GitCommandResult>((resolve, reject) => {
-    const child = spawn("git", [...args], {
+    // Always disable hooks and fsmonitor to prevent untrusted worktree hook execution
+    const safeArgs = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", ...args];
+    const child = spawn("git", safeArgs, {
       cwd,
-      env: {
-        ...process.env,
-        GIT_TERMINAL_PROMPT: "0",
-        ...(options?.env ?? {})
-      },
+      env: buildGitEnv(options?.env),
       stdio: ["ignore", "pipe", "pipe"]
     });
 

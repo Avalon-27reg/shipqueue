@@ -1,7 +1,9 @@
-import { releaseStagingLock } from "@shipqueue/db";
 import { getWebDbClient } from "../../../../../lib/db";
 import { authenticateRunner, jsonResponse, parseJsonBody } from "../../../../../lib/auth";
-import { assertRunnerOwnsRun, stagingLockBodySchema } from "../../../../../lib/runner-service";
+import {
+  releaseRunnerStagingLock,
+  stagingLockBodySchema
+} from "../../../../../lib/runner-service";
 
 export const dynamic = "force-dynamic";
 
@@ -15,16 +17,9 @@ export async function POST(request: Request): Promise<Response> {
   const parsed = await parseJsonBody(request, stagingLockBodySchema);
   if (!parsed.ok) return parsed.response;
 
-  const ownership = await assertRunnerOwnsRun(
-    db,
-    runner.id,
-    parsed.data.run_id,
-    parsed.data.project_id
-  );
-  if (!ownership.ok) {
-    return jsonResponse(ownership.status, { code: ownership.code, error: ownership.error });
+  const res = await releaseRunnerStagingLock(db, runner.id, parsed.data);
+  if (!res.ok) {
+    return jsonResponse(res.status, { code: res.code, error: res.error });
   }
-
-  const res = await releaseStagingLock(db, parsed.data.project_id, parsed.data.run_id);
-  return jsonResponse(200, res);
+  return jsonResponse(200, { released: res.released });
 }

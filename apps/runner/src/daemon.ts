@@ -22,6 +22,7 @@ import {
 } from "./deploy/stage-adapter.js";
 import {
   HttpApiError,
+  type BridgeApiClient,
   type ClaimedWorkResponse,
   type ClaimMode,
   type PendingCardItem,
@@ -58,6 +59,7 @@ const defaultLogger: DaemonLogger = {
 export interface ShipQueueDaemonOptions {
   config: RunnerConfig;
   apiClient: RunnerApiClient;
+  bridgeApiClient?: BridgeApiClient;
   adapters?: Map<string, AgentAdapter>;
   stageAdapter?: StageAdapter;
   prodAdapter?: ShellProdAdapter;
@@ -169,6 +171,7 @@ function linkSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined 
 export class ShipQueueDaemon {
   private readonly config: RunnerConfig;
   private readonly apiClient: RunnerApiClient;
+  private readonly bridgeApiClient: BridgeApiClient | null;
   private readonly harness: HarnessRunner;
   private readonly stageAdapter: StageAdapter;
   private readonly prodAdapter: ShellProdAdapter;
@@ -184,6 +187,7 @@ export class ShipQueueDaemon {
   constructor(options: ShipQueueDaemonOptions) {
     this.config = options.config;
     this.apiClient = options.apiClient;
+    this.bridgeApiClient = options.bridgeApiClient ?? null;
     this.pollIntervalMs = options.pollIntervalMs ?? 5_000;
     this.logger = options.logger ?? defaultLogger;
     this.screenshotCapturer = options.screenshotCapturer;
@@ -280,18 +284,21 @@ export class ShipQueueDaemon {
       },
 
       decideRun: async (input: DecideRunRequest): Promise<DecideRunResult> => {
-        if (!this.apiClient.decideRun) {
+        const decideFn = this.bridgeApiClient
+          ? (payload: Record<string, unknown>) => this.bridgeApiClient!.decideRun(payload)
+          : this.apiClient.decideRun
+            ? (payload: Record<string, unknown>) => this.apiClient.decideRun!(payload)
+            : null;
+        if (!decideFn) {
           return {
             ok: false,
             status: 501,
             code: "DECIDE_NOT_SUPPORTED",
-            error: "RunnerApiClient.decideRun is not available"
+            error: "BridgeApiClient/RunnerApiClient.decideRun is not available"
           };
         }
         try {
-          const raw = (await this.apiClient.decideRun(
-            input as unknown as Record<string, unknown>
-          )) as {
+          const raw = (await decideFn(input as unknown as Record<string, unknown>)) as {
             idempotent: boolean;
             run: PublicRunDto;
             new_run?: PublicRunDto;
@@ -327,11 +334,18 @@ export class ShipQueueDaemon {
         gate_id: string;
         satisfied_by: string;
       }): Promise<{ ok: boolean; error?: string }> => {
-        if (!this.apiClient.satisfyGate) {
-          return { ok: false, error: "RunnerApiClient.satisfyGate is not available" };
+        const satisfyFn = this.bridgeApiClient
+          ? (payload: { gate_id: string; satisfied_by?: string }) =>
+              this.bridgeApiClient!.satisfyGate(payload)
+          : this.apiClient.satisfyGate
+            ? (payload: { gate_id: string; satisfied_by?: string }) =>
+                this.apiClient.satisfyGate!(payload)
+            : null;
+        if (!satisfyFn) {
+          return { ok: false, error: "BridgeApiClient/RunnerApiClient.satisfyGate is not available" };
         }
         try {
-          await this.apiClient.satisfyGate(input);
+          await satisfyFn(input);
           return { ok: true };
         } catch (err) {
           if (err instanceof HttpApiError) {
@@ -518,7 +532,8 @@ export class ShipQueueDaemon {
         premergeVerdict: params.premergeVerdict,
         screenshotCapturer: this.screenshotCapturer,
         redactor: this.redactor,
-        signal: linkSignals(signal, heartbeat.signal)
+        signal: linkSignals(signal, heartbeat.signal),
+        onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
       });
 
       if (stageRes.outcome === "awaiting_acceptance" && this.telegramBridge) {
@@ -619,7 +634,8 @@ export class ShipQueueDaemon {
         worktreePath,
         ownerApprovedExpandMigrations: Boolean(claimed.owner_approved_expand_migrations),
         redactor: this.redactor,
-        signal: linkSignals(signal, heartbeat.signal)
+        signal: linkSignals(signal, heartbeat.signal),
+        onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
       });
 
       await this.notifyShipOutcome(claimed, shipRes);

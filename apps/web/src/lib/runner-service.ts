@@ -1,7 +1,6 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import {
   canTransition,
-  defaultSecretRedactor,
   isPremergeGreen,
   isStagingLockReleasedOnTransition,
   isWorkingStateForRecovery,
@@ -14,14 +13,13 @@ import {
   type PackageRunStatus
 } from "@shipqueue/contracts";
 import {
-  appendRunEvent,
+  appendRunEventTx,
   externalGates,
   ownerDecisions,
   packageDependencies,
   packages,
   projects,
   revisionDrafts,
-  runEvents,
   runPhases,
   runners,
   runs,
@@ -29,12 +27,27 @@ import {
   type ShipQueueDb
 } from "@shipqueue/db";
 import { z } from "zod";
+import { getWebSecretRedactor } from "./auth";
 
 const DEFAULT_LEASE_TTL_SEC = 90;
+const PENDING_CARDS_LIMIT = 200;
+const PAUSE_ORIGIN_STEP_KEY = "pause_origin";
+const RESERVED_SERVER_CHECKPOINT_KEYS = new Set<string>([
+  "pause_origin",
+  "destructive_ship_nonce",
+  "owner_input"
+]);
 const ACTIVE_CONCURRENCY_STATES: readonly PackageRunStatus[] = [
   ...WORKING_STATES_FOR_RECOVERY,
   "SHIPPING"
 ];
+
+const PAUSE_ORIGIN_STATES = new Set<PackageRunStatus>([
+  "PAUSED",
+  "PAUSED_BUDGET",
+  "PAUSED_RECOVERY",
+  "BLOCKED"
+]);
 
 const OWNER_GATED_OR_TERMINAL_STATES = new Set<PackageRunStatus>([
   "BLOCKED",
@@ -46,10 +59,50 @@ const OWNER_GATED_OR_TERMINAL_STATES = new Set<PackageRunStatus>([
   "PAUSED_RECOVERY",
   "CONFLICT_BLOCKED",
   "AWAITING_OWNER_INPUT",
+  "AWAITING_ACCEPTANCE",
+  "AWAITING_OWNER_MIGRATION",
   "SHIPPED",
   "DEPLOY_UNKNOWN",
   "SHIP_LOCK_BUSY"
 ]);
+
+type DbTx = Parameters<Parameters<ShipQueueDb["transaction"]>[0]>[0];
+
+async function recordPauseOriginTx(
+  tx: DbTx,
+  runId: string,
+  fromStatus: PackageRunStatus,
+  toStatus: PackageRunStatus,
+  commitSha: string | null,
+  now: Date
+): Promise<void> {
+  if (!PAUSE_ORIGIN_STATES.has(toStatus) || PAUSE_ORIGIN_STATES.has(fromStatus)) {
+    return;
+  }
+  await tx
+    .insert(stepCheckpoints)
+    .values({
+      runId,
+      stepKey: PAUSE_ORIGIN_STEP_KEY,
+      commitSha,
+      payloadJson: {
+        from_status: fromStatus,
+        to_status: toStatus,
+        at: now.toISOString()
+      }
+    })
+    .onConflictDoUpdate({
+      target: [stepCheckpoints.runId, stepCheckpoints.stepKey],
+      set: {
+        commitSha,
+        payloadJson: {
+          from_status: fromStatus,
+          to_status: toStatus,
+          at: now.toISOString()
+        }
+      }
+    });
+}
 
 export const PENDING_CARD_STATUSES: readonly PackageRunStatus[] = [
   "AWAITING_OWNER_INPUT",
@@ -201,7 +254,10 @@ export async function reapExpiredLeases(
     const targetStatus: PackageRunStatus =
       run.status === "SHIPPING" ? "DEPLOY_UNKNOWN" : "PAUSED_RECOVERY";
 
-    await db.transaction(async (tx) => {
+    const didReap = await db.transaction(async (tx) => {
+      // Canonical lock order: projects first, then runs
+      await tx.execute(sql`SELECT id FROM projects WHERE id = ${run.projectId} FOR UPDATE`);
+
       const updated = await tx
         .update(runs)
         .set({
@@ -211,34 +267,50 @@ export async function reapExpiredLeases(
           activePgid: null,
           updatedAt: now
         })
-        .where(and(eq(runs.id, run.id), eq(runs.status, run.status)))
+        .where(
+          and(
+            eq(runs.id, run.id),
+            eq(runs.status, run.status),
+            isNotNull(runs.leaseExpiresAt),
+            lt(runs.leaseExpiresAt, now)
+          )
+        )
         .returning({ id: runs.id });
 
-      if (updated.length === 0) return;
+      if (updated.length === 0) return false;
 
       await tx
         .update(packages)
         .set({ status: targetStatus, updatedAt: now })
         .where(eq(packages.id, run.packageId));
 
+      await recordPauseOriginTx(tx, run.id, run.status, targetStatus, run.headCommitSha, now);
+
+      await appendRunEventTx(tx, {
+        runId: run.id,
+        projectId: run.projectId,
+        eventType:
+          targetStatus === "DEPLOY_UNKNOWN"
+            ? "lease.expired.deploy_unknown"
+            : "lease.expired.recovery",
+        level: "warn",
+        message:
+          targetStatus === "DEPLOY_UNKNOWN"
+            ? "SHIPPING lease expired; moved to DEPLOY_UNKNOWN (never auto-retried)"
+            : `Working lease expired in ${run.status}; moved to PAUSED_RECOVERY`,
+        payloadJson: { previous_status: run.status }
+      });
+
+      return true;
+    });
+
+    if (didReap) {
       if (targetStatus === "DEPLOY_UNKNOWN") {
         deployUnknown.push(run.id);
       } else {
         recovered.push(run.id);
       }
-    });
-
-    await appendRunEvent(db, {
-      runId: run.id,
-      projectId: run.projectId,
-      eventType: targetStatus === "DEPLOY_UNKNOWN" ? "lease.expired.deploy_unknown" : "lease.expired.recovery",
-      level: "warn",
-      message:
-        targetStatus === "DEPLOY_UNKNOWN"
-          ? "SHIPPING lease expired; moved to DEPLOY_UNKNOWN (never auto-retried)"
-          : `Working lease expired in ${run.status}; moved to PAUSED_RECOVERY`,
-      payloadJson: { previous_status: run.status }
-    });
+    }
   }
 
   return {
@@ -268,7 +340,10 @@ export async function reconcileRunnerRuns(
     const targetStatus: PackageRunStatus =
       run.status === "SHIPPING" ? "DEPLOY_UNKNOWN" : "PAUSED_RECOVERY";
 
-    await db.transaction(async (tx) => {
+    const didReconcile = await db.transaction(async (tx) => {
+      // Canonical lock order: projects first, then runs
+      await tx.execute(sql`SELECT id FROM projects WHERE id = ${run.projectId} FOR UPDATE`);
+
       const updated = await tx
         .update(runs)
         .set({
@@ -281,34 +356,40 @@ export async function reconcileRunnerRuns(
         .where(and(eq(runs.id, run.id), eq(runs.runnerId, runnerId), eq(runs.status, run.status)))
         .returning({ id: runs.id });
 
-      if (updated.length === 0) return;
+      if (updated.length === 0) return false;
 
       await tx
         .update(packages)
         .set({ status: targetStatus, updatedAt: now })
         .where(eq(packages.id, run.packageId));
 
+      await recordPauseOriginTx(tx, run.id, run.status, targetStatus, run.headCommitSha, now);
+
+      await appendRunEventTx(tx, {
+        runId: run.id,
+        projectId: run.projectId,
+        eventType:
+          targetStatus === "DEPLOY_UNKNOWN"
+            ? "runner.reconcile.deploy_unknown"
+            : "runner.reconcile.recovery",
+        level: "warn",
+        message:
+          targetStatus === "DEPLOY_UNKNOWN"
+            ? "Runner startup reconcile moved interrupted SHIPPING run to DEPLOY_UNKNOWN"
+            : `Runner startup reconcile moved interrupted ${run.status} run to PAUSED_RECOVERY`,
+        payloadJson: { previous_status: run.status, runner_id: runnerId }
+      });
+
+      return true;
+    });
+
+    if (didReconcile) {
       if (targetStatus === "DEPLOY_UNKNOWN") {
         deployUnknown.push(run.id);
       } else {
         recovered.push(run.id);
       }
-    });
-
-    await appendRunEvent(db, {
-      runId: run.id,
-      projectId: run.projectId,
-      eventType:
-        targetStatus === "DEPLOY_UNKNOWN"
-          ? "runner.reconcile.deploy_unknown"
-          : "runner.reconcile.recovery",
-      level: "warn",
-      message:
-        targetStatus === "DEPLOY_UNKNOWN"
-          ? "Runner startup reconcile moved interrupted SHIPPING run to DEPLOY_UNKNOWN"
-          : `Runner startup reconcile moved interrupted ${run.status} run to PAUSED_RECOVERY`,
-      payloadJson: { previous_status: run.status, runner_id: runnerId }
-    });
+    }
   }
 
   return {
@@ -394,13 +475,23 @@ export async function claimNextRun(
       return null;
     }
 
-    const projectRows = input.project_slugs?.length
-      ? await tx.select().from(projects).where(inArray(projects.slug, input.project_slugs))
-      : await tx.select().from(projects);
+    // Canonical lock order: lock projects in deterministic id ASC order, re-reading fresh row under FOR UPDATE
+    const projectIds = input.project_slugs?.length
+      ? await tx
+          .select({ id: projects.id })
+          .from(projects)
+          .where(inArray(projects.slug, input.project_slugs))
+          .orderBy(asc(projects.id))
+      : await tx.select({ id: projects.id }).from(projects).orderBy(asc(projects.id));
 
-    for (const project of projectRows) {
-      // Serialize claims per project to strictly enforce max_concurrent_runs = 1
-      await tx.execute(sql`SELECT id FROM projects WHERE id = ${project.id} FOR UPDATE`);
+    for (const { id: projectId } of projectIds) {
+      // Lock AND re-read project row so activeStagingRunId is strictly fresh (never stale snapshot)
+      const [project] = await tx
+        .select()
+        .from(projects)
+        .where(eq(projects.id, projectId))
+        .for("update");
+      if (!project) continue;
 
       const activeWorking = await tx
         .select({ id: runs.id })
@@ -429,8 +520,9 @@ export async function claimNextRun(
             isNull(runs.runnerId)
           )
         )
-        .orderBy(asc(runs.updatedAt))
-        .limit(1);
+        .orderBy(asc(runs.updatedAt), asc(runs.id))
+        .limit(1)
+        .for("update");
 
       if (shippingRun) {
         const [pkg] = await tx
@@ -479,8 +571,9 @@ export async function claimNextRun(
         .select()
         .from(runs)
         .where(and(...readyStageWhere))
-        .orderBy(asc(runs.updatedAt))
-        .limit(1);
+        .orderBy(asc(runs.updatedAt), asc(runs.id))
+        .limit(1)
+        .for("update");
 
       if (readyStageRun) {
         const [pkg] = await tx
@@ -515,8 +608,9 @@ export async function claimNextRun(
         .select()
         .from(runs)
         .where(and(eq(runs.projectId, project.id), eq(runs.status, "REVISION_QUEUED")))
-        .orderBy(asc(runs.updatedAt))
-        .limit(1);
+        .orderBy(asc(runs.updatedAt), asc(runs.id))
+        .limit(1)
+        .for("update");
 
       if (revisionRun) {
         const [pkg] = await tx
@@ -566,7 +660,8 @@ export async function claimNextRun(
             isNull(runs.runnerId)
           )
         )
-        .orderBy(asc(runs.updatedAt));
+        .orderBy(asc(runs.updatedAt), asc(runs.id))
+        .for("update");
 
       for (const resumedRun of resumedCandidates) {
         if (
@@ -732,38 +827,44 @@ export async function recordRunnerHeartbeat(
   const now = new Date();
   await db.update(runners).set({ lastSeenAt: now }).where(eq(runners.id, runnerId));
 
-  const [run] = await db.select().from(runs).where(eq(runs.id, input.run_id)).limit(1);
-  if (!run) {
-    return { ok: false, status: 404, code: "RUN_NOT_FOUND", error: "Run not found" };
-  }
+  return db.transaction(async (tx) => {
+    const [run] = await tx
+      .select()
+      .from(runs)
+      .where(eq(runs.id, input.run_id))
+      .for("update");
+    if (!run) {
+      return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found" };
+    }
 
-  const isOwnedWorking =
-    run.runnerId === runnerId &&
-    ACTIVE_CONCURRENCY_STATES.includes(run.status) &&
-    run.leaseExpiresAt !== null &&
-    run.leaseExpiresAt.getTime() >= now.getTime();
+    const isOwnedWorking =
+      run.runnerId === runnerId &&
+      ACTIVE_CONCURRENCY_STATES.includes(run.status) &&
+      run.leaseExpiresAt !== null &&
+      run.leaseExpiresAt.getTime() >= now.getTime();
 
-  if (!isOwnedWorking) {
-    return {
-      ok: false,
-      status: 409,
-      code: "LEASE_LOST",
-      error: "Runner no longer holds an active lease for this run"
+    if (!isOwnedWorking) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "LEASE_LOST",
+        error: "Runner no longer holds an active lease for this run"
+      };
+    }
+
+    const nextLease = new Date(now.getTime() + input.lease_ttl_sec * 1000);
+    const updateData: Partial<typeof runs.$inferInsert> = {
+      leaseExpiresAt: nextLease,
+      updatedAt: now
     };
-  }
+    if (input.active_pgid !== undefined) {
+      updateData.activePgid = input.active_pgid;
+    }
 
-  const nextLease = new Date(now.getTime() + input.lease_ttl_sec * 1000);
-  const updateData: Partial<typeof runs.$inferInsert> = {
-    leaseExpiresAt: nextLease,
-    updatedAt: now
-  };
-  if (input.active_pgid !== undefined) {
-    updateData.activePgid = input.active_pgid;
-  }
+    await tx.update(runs).set(updateData).where(eq(runs.id, run.id));
 
-  await db.update(runs).set(updateData).where(eq(runs.id, run.id));
-
-  return { ok: true, lease_expires_at: nextLease.toISOString() };
+    return { ok: true as const, lease_expires_at: nextLease.toISOString() };
+  });
 }
 
 function checkRunnerOwnershipAndLease(
@@ -806,44 +907,250 @@ export async function appendRedactedRunEvent(
   runnerId: string,
   input: z.infer<typeof eventBodySchema>
 ): Promise<
-  | { ok: true; event: Awaited<ReturnType<typeof appendRunEvent>> }
+  | { ok: true; event: Awaited<ReturnType<typeof appendRunEventTx>> }
   | { ok: false; status: number; code: string; error: string }
 > {
   const now = new Date();
-  const [run] = await db
-    .select({
-      id: runs.id,
-      projectId: runs.projectId,
-      runnerId: runs.runnerId,
-      status: runs.status,
-      leaseExpiresAt: runs.leaseExpiresAt
-    })
-    .from(runs)
-    .where(and(eq(runs.id, input.run_id), eq(runs.projectId, input.project_id)))
-    .limit(1);
+  const redactor = getWebSecretRedactor();
 
-  if (!run) {
-    return { ok: false, status: 404, code: "RUN_NOT_FOUND", error: "Run not found for project" };
-  }
-  const ownership = checkRunnerOwnershipAndLease(run, runnerId, now);
-  if (!ownership.ok) return ownership;
+  return db.transaction(async (tx) => {
+    // Canonical lock order: projects first, then runs
+    const lockedProj = await tx.execute<{ id: string }>(
+      sql`SELECT id FROM projects WHERE id = ${input.project_id} FOR UPDATE`
+    );
+    if (lockedProj.rows.length === 0) {
+      return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found for project" };
+    }
 
-  const sanitizedMessage = defaultSecretRedactor.redactString(input.message);
-  const sanitizedPayload =
-    input.payload_json != null
-      ? defaultSecretRedactor.redactValue(input.payload_json)
-      : null;
+    const [run] = await tx
+      .select({
+        id: runs.id,
+        projectId: runs.projectId,
+        runnerId: runs.runnerId,
+        status: runs.status,
+        leaseExpiresAt: runs.leaseExpiresAt
+      })
+      .from(runs)
+      .where(and(eq(runs.id, input.run_id), eq(runs.projectId, input.project_id)))
+      .for("update");
 
-  const event = await appendRunEvent(db, {
-    runId: input.run_id,
-    projectId: input.project_id,
-    eventType: input.event_type,
-    level: input.level,
-    message: sanitizedMessage,
-    payloadJson: sanitizedPayload
+    if (!run) {
+      return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found for project" };
+    }
+
+    // Allow post_ship.warning audit event on SHIPPED runs after atomic completeShipTransaction released lease
+    const isPostShipWarningAfterShip =
+      run.status === "SHIPPED" &&
+      run.runnerId === null &&
+      input.event_type === "ship.post_ship.warning";
+
+    if (!isPostShipWarningAfterShip) {
+      const ownership = checkRunnerOwnershipAndLease(run, runnerId, now);
+      if (!ownership.ok) return ownership;
+    }
+
+    const sanitizedMessage = redactor.redactString(input.message);
+    const sanitizedPayload =
+      input.payload_json != null ? redactor.redactValue(input.payload_json) : null;
+
+    const event = await appendRunEventTx(tx, {
+      runId: input.run_id,
+      projectId: input.project_id,
+      eventType: input.event_type,
+      level: input.level,
+      message: sanitizedMessage,
+      payloadJson: sanitizedPayload
+    });
+
+    return { ok: true as const, event };
   });
+}
 
-  return { ok: true, event };
+export async function acquireRunnerStagingLock(
+  db: ShipQueueDb,
+  runnerId: string,
+  input: z.infer<typeof stagingLockBodySchema>
+): Promise<
+  | { ok: true; acquired: boolean }
+  | { ok: false; status: number; code: string; error: string }
+> {
+  const now = new Date();
+  return db.transaction(async (tx) => {
+    // Canonical lock order: projects first, then runs
+    const [project] = await tx
+      .select()
+      .from(projects)
+      .where(eq(projects.id, input.project_id))
+      .for("update");
+    if (!project) {
+      return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found for project" };
+    }
+
+    const [run] = await tx
+      .select({
+        id: runs.id,
+        projectId: runs.projectId,
+        runnerId: runs.runnerId,
+        status: runs.status,
+        leaseExpiresAt: runs.leaseExpiresAt
+      })
+      .from(runs)
+      .where(and(eq(runs.id, input.run_id), eq(runs.projectId, input.project_id)))
+      .for("update");
+
+    if (!run) {
+      return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found for project" };
+    }
+    const ownership = checkRunnerOwnershipAndLease(run, runnerId, now);
+    if (!ownership.ok) return ownership;
+
+    if (run.status !== "READY_FOR_STAGING" && run.status !== "STAGING") {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "INVALID_STATE_FOR_OPERATION",
+        error: `Operation is not allowed in run status ${run.status}`
+      };
+    }
+
+    if (project.activeStagingRunId !== null && project.activeStagingRunId !== run.id) {
+      return { ok: true as const, acquired: false };
+    }
+
+    await tx
+      .update(projects)
+      .set({ activeStagingRunId: run.id })
+      .where(eq(projects.id, project.id));
+
+    return { ok: true as const, acquired: true };
+  });
+}
+
+export async function releaseRunnerStagingLock(
+  db: ShipQueueDb,
+  runnerId: string,
+  input: z.infer<typeof stagingLockBodySchema>
+): Promise<
+  | { ok: true; released: boolean }
+  | { ok: false; status: number; code: string; error: string }
+> {
+  const now = new Date();
+  return db.transaction(async (tx) => {
+    // Canonical lock order: projects first, then runs
+    const [project] = await tx
+      .select()
+      .from(projects)
+      .where(eq(projects.id, input.project_id))
+      .for("update");
+    if (!project) {
+      return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found for project" };
+    }
+
+    const [run] = await tx
+      .select({
+        id: runs.id,
+        projectId: runs.projectId,
+        runnerId: runs.runnerId,
+        status: runs.status,
+        leaseExpiresAt: runs.leaseExpiresAt
+      })
+      .from(runs)
+      .where(and(eq(runs.id, input.run_id), eq(runs.projectId, input.project_id)))
+      .for("update");
+
+    if (!run) {
+      return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found for project" };
+    }
+    const ownership = checkRunnerOwnershipAndLease(run, runnerId, now);
+    if (!ownership.ok) return ownership;
+
+    if (project.activeStagingRunId !== run.id) {
+      return { ok: true as const, released: false };
+    }
+
+    await tx
+      .update(projects)
+      .set({ activeStagingRunId: null })
+      .where(eq(projects.id, project.id));
+
+    return { ok: true as const, released: true };
+  });
+}
+
+export async function completeRunnerShip(
+  db: ShipQueueDb,
+  runnerId: string,
+  input: z.infer<typeof shipCompleteBodySchema>
+): Promise<
+  | { ok: true; run_id: string; package_id: string; staging_lock_released: boolean }
+  | { ok: false; status: number; code: string; error: string }
+> {
+  const now = new Date();
+  return db.transaction(async (tx) => {
+    // Canonical lock order: projects first, then runs
+    const [project] = await tx
+      .select()
+      .from(projects)
+      .where(eq(projects.id, input.project_id))
+      .for("update");
+    if (!project) {
+      return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found for project" };
+    }
+
+    const [run] = await tx
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, input.run_id), eq(runs.projectId, input.project_id)))
+      .for("update");
+
+    if (!run) {
+      return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found for project" };
+    }
+    const ownership = checkRunnerOwnershipAndLease(run, runnerId, now);
+    if (!ownership.ok) return ownership;
+
+    if (run.packageId !== input.package_id || !["SHIPPING", "DEPLOY_UNKNOWN"].includes(run.status)) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "SHIP_COMPLETE_REJECTED",
+        error: `Run ${input.run_id} is not in SHIPPING/DEPLOY_UNKNOWN state for package ${input.package_id}`
+      };
+    }
+
+    const runUpdate: Partial<typeof runs.$inferInsert> = {
+      status: "SHIPPED",
+      runnerId: null,
+      leaseExpiresAt: null,
+      activePgid: null,
+      updatedAt: now
+    };
+    if (input.rollback_target_sha !== undefined) {
+      runUpdate.rollbackTargetSha = input.rollback_target_sha;
+    }
+
+    await tx.update(runs).set(runUpdate).where(eq(runs.id, run.id));
+    await tx
+      .update(packages)
+      .set({ status: "SHIPPED", updatedAt: now })
+      .where(and(eq(packages.id, input.package_id), eq(packages.projectId, input.project_id)));
+
+    let stagingLockReleased = false;
+    if (project.activeStagingRunId === run.id) {
+      await tx
+        .update(projects)
+        .set({ activeStagingRunId: null })
+        .where(eq(projects.id, project.id));
+      stagingLockReleased = true;
+    }
+
+    return {
+      ok: true as const,
+      run_id: run.id,
+      package_id: input.package_id,
+      staging_lock_released: stagingLockReleased
+    };
+  });
 }
 
 export async function assertRunnerOwnsRun(
@@ -891,9 +1198,32 @@ export async function transitionRun(
   | { ok: true; run: ReturnType<typeof toPublicRunDto>; staging_lock_released: boolean }
   | { ok: false; status: number; code: string; error: string }
 > {
+  if (input.checkpoint && RESERVED_SERVER_CHECKPOINT_KEYS.has(input.checkpoint.step_key)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "RESERVED_CHECKPOINT_KEY",
+      error: `Checkpoint step_key "${input.checkpoint.step_key}" is reserved for server-side state`
+    };
+  }
+
   const now = new Date();
+  const redactor = getWebSecretRedactor();
 
   return db.transaction(async (tx) => {
+    const [runMeta] = await tx
+      .select({ id: runs.id, projectId: runs.projectId })
+      .from(runs)
+      .where(eq(runs.id, input.run_id))
+      .limit(1);
+
+    if (!runMeta) {
+      return { ok: false, status: 404, code: "RUN_NOT_FOUND", error: "Run not found" };
+    }
+
+    // Canonical lock order: projects first, then runs
+    await tx.execute(sql`SELECT id FROM projects WHERE id = ${runMeta.projectId} FOR UPDATE`);
+
     const [run] = await tx
       .select()
       .from(runs)
@@ -1005,6 +1335,15 @@ export async function transitionRun(
         .update(packages)
         .set({ status: input.to_status, updatedAt: now })
         .where(eq(packages.id, run.packageId));
+
+      await recordPauseOriginTx(
+        tx,
+        run.id,
+        run.status,
+        input.to_status,
+        updatedRun.headCommitSha,
+        now
+      );
     }
 
     if (input.phase) {
@@ -1042,7 +1381,7 @@ export async function transitionRun(
     if (input.checkpoint) {
       const safePayload =
         input.checkpoint.payload_json != null
-          ? defaultSecretRedactor.redactValue(input.checkpoint.payload_json)
+          ? redactor.redactValue(input.checkpoint.payload_json)
           : null;
       await tx
         .insert(stepCheckpoints)
@@ -1191,8 +1530,9 @@ export async function saveRevisionDraft(
   | { ok: false; status: number; code: string; error: string }
 > {
   const now = new Date();
+  const redactor = getWebSecretRedactor();
   const sanitizedIncoming = input.items.map((item) => {
-    const redacted = defaultSecretRedactor.redactValue(item);
+    const redacted = redactor.redactValue(item);
     return {
       ...redacted,
       at: redacted.at ?? now.toISOString()
@@ -1333,11 +1673,19 @@ export interface PublicExternalGateDto {
 }
 
 export interface PublicRunEventSummaryDto {
+  id: number;
+  seq: number;
   event_type: string;
   level: string;
   message: string;
   payload_json: Record<string, unknown> | null;
   created_at: string;
+}
+
+export interface PendingGateCardDto {
+  gate: PublicExternalGateDto;
+  package: ReturnType<typeof toPublicPackageDto>;
+  project: ReturnType<typeof toPublicProjectDto>;
 }
 
 function toPublicExternalGateDto(row: typeof externalGates.$inferSelect): PublicExternalGateDto {
@@ -1434,82 +1782,191 @@ export async function listPendingCards(
   db: ShipQueueDb,
   runnerId: string,
   projectSlugs?: readonly string[]
-): Promise<{ cards: PendingCardDto[] }> {
+): Promise<{ cards: PendingCardDto[]; pending_gates: PendingGateCardDto[] }> {
   const projectRows =
     projectSlugs && projectSlugs.length > 0
       ? await db.select().from(projects).where(inArray(projects.slug, [...projectSlugs]))
       : await db.select().from(projects);
 
   if (projectRows.length === 0) {
-    return { cards: [] };
+    return { cards: [], pending_gates: [] };
   }
 
   const projectById = new Map(projectRows.map((p) => [p.id, p]));
   const projectIds = projectRows.map((p) => p.id);
 
-  const candidateRuns = await db
-    .select()
-    .from(runs)
-    .where(
-      and(
-        inArray(runs.projectId, projectIds),
-        inArray(runs.status, [...PENDING_CARD_STATUSES]),
-        or(isNull(runs.runnerId), eq(runs.runnerId, runnerId))
-      )
-    )
-    .orderBy(asc(runs.updatedAt));
+  // Select strictly the latest run per package (DISTINCT ON package_id ORDER BY attempt_no DESC, created_at DESC)
+  // excluding SHIPPED / CANCELLED packages and runs, capped at PENDING_CARDS_LIMIT.
+  const latestRunRows = await db.execute<{ id: string }>(sql`
+    SELECT latest.id
+    FROM (
+      SELECT DISTINCT ON (r.package_id)
+        r.id,
+        r.package_id,
+        r.project_id,
+        r.status,
+        r.runner_id,
+        r.updated_at
+      FROM runs r
+      WHERE r.project_id IN (${sql.join(
+        projectIds.map((id) => sql`${id}`),
+        sql`, `
+      )})
+      ORDER BY r.package_id, r.attempt_no DESC, r.created_at DESC
+    ) latest
+    INNER JOIN packages p ON p.id = latest.package_id
+    WHERE latest.status IN (${sql.join(
+      PENDING_CARD_STATUSES.map((s) => sql`${s}`),
+      sql`, `
+    )})
+      AND latest.status NOT IN ('SHIPPED', 'CANCELLED')
+      AND p.status NOT IN ('SHIPPED', 'CANCELLED')
+      AND (latest.runner_id IS NULL OR latest.runner_id = ${runnerId})
+    ORDER BY latest.updated_at ASC
+    LIMIT ${PENDING_CARDS_LIMIT}
+  `);
 
-  if (candidateRuns.length === 0) {
-    return { cards: [] };
-  }
-
+  const latestRunIds = latestRunRows.rows.map((r) => r.id);
   const cards: PendingCardDto[] = [];
-  for (const run of candidateRuns) {
-    const project = projectById.get(run.projectId);
-    if (!project) continue;
-    const [[pkg], checkpoints, gateRows, [lastEvent]] = await Promise.all([
-      db.select().from(packages).where(eq(packages.id, run.packageId)).limit(1),
+
+  if (latestRunIds.length > 0) {
+    const candidateRuns = await db
+      .select()
+      .from(runs)
+      .where(inArray(runs.id, latestRunIds))
+      .orderBy(asc(runs.updatedAt));
+
+    const pkgIds = Array.from(new Set(candidateRuns.map((r) => r.packageId)));
+    const runIds = candidateRuns.map((r) => r.id);
+
+    // Batch queries (0 N+1)
+    const [pkgRows, checkpointRows, gateRows, latestEventRows] = await Promise.all([
+      db.select().from(packages).where(inArray(packages.id, pkgIds)),
       db
         .select()
         .from(stepCheckpoints)
-        .where(eq(stepCheckpoints.runId, run.id))
+        .where(inArray(stepCheckpoints.runId, runIds))
         .orderBy(asc(stepCheckpoints.createdAt)),
       db
         .select()
         .from(externalGates)
-        .where(eq(externalGates.packageId, run.packageId))
+        .where(inArray(externalGates.packageId, pkgIds))
         .orderBy(asc(externalGates.createdAt)),
-      db
-        .select()
-        .from(runEvents)
-        .where(eq(runEvents.runId, run.id))
-        .orderBy(desc(runEvents.seq))
-        .limit(1)
+      db.execute<{
+        id: number | string;
+        run_id: string;
+        seq: number | string;
+        event_type: string;
+        level: string;
+        message: string;
+        payload_json: Record<string, unknown> | null;
+        created_at: Date | string;
+      }>(sql`
+        SELECT DISTINCT ON (re.run_id)
+          re.id,
+          re.run_id,
+          re.seq,
+          re.event_type,
+          re.level,
+          re.message,
+          re.payload_json,
+          re.created_at
+        FROM run_events re
+        WHERE re.run_id IN (${sql.join(
+          runIds.map((id) => sql`${id}`),
+          sql`, `
+        )})
+        ORDER BY re.run_id, re.seq DESC
+      `)
     ]);
 
-    if (!pkg) continue;
+    const pkgById = new Map(pkgRows.map((p) => [p.id, p]));
+    const checkpointsByRun = new Map<string, typeof checkpointRows>();
+    for (const cp of checkpointRows) {
+      const list = checkpointsByRun.get(cp.runId) ?? [];
+      list.push(cp);
+      checkpointsByRun.set(cp.runId, list);
+    }
 
-    cards.push({
-      run: toPublicRunDto(run as unknown as Record<string, unknown>),
-      package: toPublicPackageDto(pkg as unknown as Record<string, unknown>),
-      project: toPublicProjectDto(project as unknown as Record<string, unknown>),
-      checkpoints: checkpoints.map((c) => ({
-        step_key: c.stepKey,
-        commit_sha: c.commitSha,
-        payload_json: c.payloadJson
-      })),
-      external_gates: gateRows.map(toPublicExternalGateDto),
-      latest_event: lastEvent
-        ? {
-            event_type: lastEvent.eventType,
-            level: lastEvent.level,
-            message: lastEvent.message,
-            payload_json: lastEvent.payloadJson,
-            created_at: lastEvent.createdAt.toISOString()
-          }
-        : null
+    const gatesByPkg = new Map<string, typeof gateRows>();
+    for (const gate of gateRows) {
+      const list = gatesByPkg.get(gate.packageId) ?? [];
+      list.push(gate);
+      gatesByPkg.set(gate.packageId, list);
+    }
+
+    const latestEventByRun = new Map<string, PublicRunEventSummaryDto>();
+    for (const ev of latestEventRows.rows) {
+      const createdAtIso =
+        ev.created_at instanceof Date
+          ? ev.created_at.toISOString()
+          : new Date(String(ev.created_at)).toISOString();
+      latestEventByRun.set(ev.run_id, {
+        id: Number(ev.id),
+        seq: Number(ev.seq),
+        event_type: ev.event_type,
+        level: ev.level,
+        message: ev.message,
+        payload_json: ev.payload_json ?? null,
+        created_at: createdAtIso
+      });
+    }
+
+    for (const run of candidateRuns) {
+      const project = projectById.get(run.projectId);
+      const pkg = pkgById.get(run.packageId);
+      if (!project || !pkg) continue;
+
+      const cps = checkpointsByRun.get(run.id) ?? [];
+      const gates = gatesByPkg.get(run.packageId) ?? [];
+      cards.push({
+        run: toPublicRunDto(run as unknown as Record<string, unknown>),
+        package: toPublicPackageDto(pkg as unknown as Record<string, unknown>),
+        project: toPublicProjectDto(project as unknown as Record<string, unknown>),
+        checkpoints: cps.map((c) => ({
+          step_key: c.stepKey,
+          commit_sha: c.commitSha,
+          payload_json: c.payloadJson
+        })),
+        external_gates: gates.map(toPublicExternalGateDto),
+        latest_event: latestEventByRun.get(run.id) ?? null
+      });
+    }
+  }
+
+  // Pending external_gates for QUEUED packages without an active run
+  const pendingGateRows = await db
+    .select({
+      gate: externalGates,
+      pkg: packages
+    })
+    .from(externalGates)
+    .innerJoin(packages, eq(externalGates.packageId, packages.id))
+    .where(
+      and(
+        inArray(packages.projectId, projectIds),
+        eq(packages.status, "QUEUED"),
+        eq(externalGates.status, "pending"),
+        sql`NOT EXISTS (
+          SELECT 1 FROM runs r
+          WHERE r.package_id = ${packages.id}
+            AND r.status NOT IN ('QUEUED', 'SHIPPED', 'CANCELLED', 'FAILED', 'NEEDS_RESCOPE')
+        )`
+      )
+    )
+    .orderBy(asc(externalGates.createdAt))
+    .limit(PENDING_CARDS_LIMIT);
+
+  const pendingGates: PendingGateCardDto[] = [];
+  for (const row of pendingGateRows) {
+    const project = projectById.get(row.pkg.projectId);
+    if (!project) continue;
+    pendingGates.push({
+      gate: toPublicExternalGateDto(row.gate),
+      package: toPublicPackageDto(row.pkg as unknown as Record<string, unknown>),
+      project: toPublicProjectDto(project as unknown as Record<string, unknown>)
     });
   }
 
-  return { cards };
+  return { cards, pending_gates: pendingGates };
 }

@@ -110,6 +110,7 @@ export const ALLOWED_TRANSITIONS: Record<PackageRunStatus, readonly PackageRunSt
   PAUSED: [
     "QUEUED",
     "AUDITING",
+    "AWAITING_OWNER_INPUT",
     "EXECUTING",
     "VERIFYING",
     "PREMERGE",

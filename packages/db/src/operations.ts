@@ -58,6 +58,33 @@ export async function completeShipTransaction(
 ): Promise<CompleteShipResult> {
   return db.transaction(async (tx) => {
     const now = new Date();
+
+    // Canonical lock order: projects first, then runs
+    const lockedProject = await tx.execute<{ id: string }>(
+      sql`SELECT id FROM projects WHERE id = ${input.projectId} FOR UPDATE`
+    );
+    if (lockedProject.rows.length === 0) {
+      throw new Error(`Project ${input.projectId} not found`);
+    }
+
+    const [lockedRun] = await tx
+      .select()
+      .from(runs)
+      .where(
+        and(
+          eq(runs.id, input.runId),
+          eq(runs.projectId, input.projectId),
+          eq(runs.packageId, input.packageId)
+        )
+      )
+      .for("update");
+
+    if (!lockedRun || !["SHIPPING", "DEPLOY_UNKNOWN"].includes(lockedRun.status)) {
+      throw new Error(
+        `Run ${input.runId} not found in SHIPPING/DEPLOY_UNKNOWN state for project ${input.projectId}`
+      );
+    }
+
     const runUpdate: Partial<typeof runs.$inferInsert> = {
       status: "SHIPPED",
       runnerId: null,
@@ -124,47 +151,56 @@ export interface AppendRunEventInput {
 }
 
 /**
+ * Appends a run event inside an existing SQL transaction, locking projects.last_event_seq
+ * via SELECT ... FOR UPDATE to guarantee gapless per-project sequencing.
+ */
+export async function appendRunEventTx(
+  tx: Parameters<Parameters<ShipQueueDb["transaction"]>[0]>[0],
+  input: AppendRunEventInput
+) {
+  const locked = await tx.execute<{ last_event_seq: string | number }>(
+    sql`SELECT last_event_seq FROM projects WHERE id = ${input.projectId} FOR UPDATE`
+  );
+
+  if (locked.rows.length === 0) {
+    throw new Error(`Project ${input.projectId} not found`);
+  }
+
+  const incremented = await tx.execute<{ last_event_seq: string | number }>(
+    sql`UPDATE projects SET last_event_seq = last_event_seq + 1 WHERE id = ${input.projectId} RETURNING last_event_seq`
+  );
+
+  const nextSeq = Number(incremented.rows[0]?.last_event_seq);
+  if (!Number.isSafeInteger(nextSeq) || nextSeq <= 0) {
+    throw new Error("Failed to compute next project event sequence");
+  }
+
+  const [inserted] = await tx
+    .insert(runEvents)
+    .values({
+      runId: input.runId,
+      projectId: input.projectId,
+      seq: nextSeq,
+      eventType: input.eventType,
+      level: input.level ?? "info",
+      message: input.message,
+      payloadJson: input.payloadJson ?? null
+    })
+    .returning();
+
+  if (!inserted) {
+    throw new Error("Failed to insert run event");
+  }
+
+  return inserted;
+}
+
+/**
  * Serializes per-project event sequence assignment via SELECT ... FOR UPDATE on
  * projects.last_event_seq, preventing sequence gaps under concurrent commits.
  */
 export async function appendRunEvent(db: ShipQueueDb, input: AppendRunEventInput) {
-  return db.transaction(async (tx) => {
-    const locked = await tx.execute<{ last_event_seq: string | number }>(
-      sql`SELECT last_event_seq FROM projects WHERE id = ${input.projectId} FOR UPDATE`
-    );
-
-    if (locked.rows.length === 0) {
-      throw new Error(`Project ${input.projectId} not found`);
-    }
-
-    const incremented = await tx.execute<{ last_event_seq: string | number }>(
-      sql`UPDATE projects SET last_event_seq = last_event_seq + 1 WHERE id = ${input.projectId} RETURNING last_event_seq`
-    );
-
-    const nextSeq = Number(incremented.rows[0]?.last_event_seq);
-    if (!Number.isSafeInteger(nextSeq) || nextSeq <= 0) {
-      throw new Error("Failed to compute next project event sequence");
-    }
-
-    const [inserted] = await tx
-      .insert(runEvents)
-      .values({
-        runId: input.runId,
-        projectId: input.projectId,
-        seq: nextSeq,
-        eventType: input.eventType,
-        level: input.level ?? "info",
-        message: input.message,
-        payloadJson: input.payloadJson ?? null
-      })
-      .returning();
-
-    if (!inserted) {
-      throw new Error("Failed to insert run event");
-    }
-
-    return inserted;
-  });
+  return db.transaction(async (tx) => appendRunEventTx(tx, input));
 }
 
 export interface RecordOwnerDecisionInput {

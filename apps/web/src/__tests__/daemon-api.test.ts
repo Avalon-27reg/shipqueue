@@ -5,6 +5,7 @@ import {
   acquireStagingLock,
   createDbClient,
   externalGates,
+  getTestDatabaseUrl,
   ownerDecisions,
   packages,
   projects,
@@ -18,9 +19,7 @@ import { POST as claimPost } from "../app/api/runner/claim/route";
 import { GET as getRunnerRunHandler } from "../app/api/runner/runs/[id]/route";
 import { GET as getPendingCardsHandler } from "../app/api/runner/pending-cards/route";
 
-const DATABASE_URL =
-  process.env.DATABASE_URL ??
-  "postgres://shipqueue:shipqueue_dev_password@127.0.0.1:5434/shipqueue";
+const DATABASE_URL = getTestDatabaseUrl();
 
 function sha256(val: string): string {
   return crypto.createHash("sha256").update(val).digest("hex");

@@ -1,8 +1,7 @@
 import crypto from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   canTransition,
-  defaultSecretRedactor,
   importPackagesPayloadSchema,
   isPremergeGreen,
   isStagingLockReleasedOnTransition,
@@ -27,10 +26,55 @@ import {
   type ShipQueueDb
 } from "@shipqueue/db";
 import { z } from "zod";
+import { getWebSecretRedactor } from "./auth";
 
 const DESTRUCTIVE_MARKER_RE = /\b(?:DROP|IRREVERSIBLE)\b|НЕОБРАТИМ/iu;
 const DESTRUCTIVE_SHIP_NONCE_STEP_KEY = "destructive_ship_nonce";
 const DESTRUCTIVE_SHIP_NONCE_TTL_MS = 120_000;
+const PAUSE_ORIGIN_STEP_KEY = "pause_origin";
+const PAUSE_ORIGIN_STATES = new Set<PackageRunStatus>([
+  "PAUSED",
+  "PAUSED_BUDGET",
+  "PAUSED_RECOVERY",
+  "BLOCKED"
+]);
+
+function extractPgUniqueConflict(err: unknown): { code: string; constraint?: string } | null {
+  if (!err || typeof err !== "object") return null;
+  const e = err as {
+    code?: string;
+    constraint?: string;
+    cause?: { code?: string; constraint?: string };
+  };
+  const code = e.code ?? e.cause?.code;
+  if (code !== "23505") return null;
+  return { code, constraint: e.constraint ?? e.cause?.constraint };
+}
+
+function classifyUniqueConflict(constraint?: string): { code: string; error: string } {
+  if (constraint === "runs_one_shipping_per_project_uniq") {
+    return {
+      code: "PROJECT_SHIPPING_BUSY",
+      error: "Another run in this project is already holding the shipping lock"
+    };
+  }
+  if (constraint === "runs_one_active_per_package_uniq") {
+    return {
+      code: "PACKAGE_ACTIVE_RUN_EXISTS",
+      error: "Another active run already exists for this package"
+    };
+  }
+  if (constraint === "owner_decisions_idempotency_key_key") {
+    return {
+      code: "IDEMPOTENCY_KEY_CONFLICT",
+      error: "idempotency_key is already bound to another decision"
+    };
+  }
+  return {
+    code: "UNIQUE_CONFLICT",
+    error: constraint ? `Unique constraint conflict (${constraint})` : "Unique constraint conflict"
+  };
+}
 
 function sha256Hex(value: string): string {
   return crypto.createHash("sha256").update(value, "utf8").digest("hex");
@@ -146,78 +190,86 @@ export async function importPackages(
     }
   | { ok: false; status: number; body: Record<string, unknown> }
 > {
-  const [project] = await db
-    .select()
-    .from(projects)
-    .where(eq(projects.slug, input.project_slug))
-    .limit(1);
-
-  if (!project) {
-    return {
-      ok: false,
-      status: 404,
-      body: { code: "PROJECT_NOT_FOUND", error: `Project ${input.project_slug} is not registered` }
-    };
-  }
-
-  // Load existing packages and dependencies for full-graph cycle validation
-  const existingPkgs = await db
-    .select()
-    .from(packages)
-    .where(eq(packages.projectId, project.id));
-
-  const existingById = new Map(existingPkgs.map((p) => [p.id, p]));
-  const existingDepMap = new Map<string, string[]>();
-  for (const existing of existingPkgs) {
-    const depRows = await db
-      .select({ dependsOnId: packageDependencies.dependsOnPackageId })
-      .from(packageDependencies)
-      .where(eq(packageDependencies.packageId, existing.id));
-    existingDepMap.set(
-      existing.key,
-      depRows
-        .map((r) => existingById.get(r.dependsOnId)?.key)
-        .filter((k): k is string => Boolean(k))
-    );
-  }
-
-  const incomingByKey = new Map(input.packages.map((p) => [p.key, p]));
-  const knownKeys = new Set<string>([
-    ...existingPkgs.map((p) => p.key),
-    ...input.packages.map((p) => p.key)
-  ]);
-
-  const dagNodes: Array<{ key: string; depends_on: string[] }> = [];
-  for (const key of knownKeys) {
-    const inc = incomingByKey.get(key);
-    if (inc) {
-      dagNodes.push({
-        key,
-        depends_on: inc.depends_on.filter((d) => knownKeys.has(d))
-      });
-    } else {
-      dagNodes.push({
-        key,
-        depends_on: existingDepMap.get(key) ?? []
-      });
-    }
-  }
-
-  const dagResult = validatePackageDag(dagNodes);
-  if (!dagResult.ok) {
-    return {
-      ok: false,
-      status: 400,
-      body: {
-        code: "DAG_CYCLE",
-        cycle: dagResult.cycle,
-        message: dagResult.message
-      }
-    };
-  }
-
   const now = new Date();
-  const result = await db.transaction(async (tx) => {
+  return db.transaction(async (tx) => {
+    // Serialize concurrent imports per project under FOR UPDATE lock before reading/validating DAG
+    const [project] = await tx
+      .select()
+      .from(projects)
+      .where(eq(projects.slug, input.project_slug))
+      .for("update");
+
+    if (!project) {
+      return {
+        ok: false as const,
+        status: 404,
+        body: { code: "PROJECT_NOT_FOUND", error: `Project ${input.project_slug} is not registered` }
+      };
+    }
+
+    // Load existing packages and dependencies inside the project lock for race-free cycle validation
+    const existingPkgs = await tx
+      .select()
+      .from(packages)
+      .where(eq(packages.projectId, project.id));
+
+    const existingById = new Map(existingPkgs.map((p) => [p.id, p]));
+    const existingDepMap = new Map<string, string[]>();
+    if (existingPkgs.length > 0) {
+      const existingIds = existingPkgs.map((p) => p.id);
+      const allDepRows = await tx
+        .select({
+          packageId: packageDependencies.packageId,
+          dependsOnId: packageDependencies.dependsOnPackageId
+        })
+        .from(packageDependencies)
+        .where(inArray(packageDependencies.packageId, existingIds));
+
+      for (const row of allDepRows) {
+        const ownerKey = existingById.get(row.packageId)?.key;
+        const depKey = existingById.get(row.dependsOnId)?.key;
+        if (!ownerKey || !depKey) continue;
+        const list = existingDepMap.get(ownerKey) ?? [];
+        list.push(depKey);
+        existingDepMap.set(ownerKey, list);
+      }
+    }
+
+    const incomingByKey = new Map(input.packages.map((p) => [p.key, p]));
+    const knownKeys = new Set<string>([
+      ...existingPkgs.map((p) => p.key),
+      ...input.packages.map((p) => p.key)
+    ]);
+
+    const dagNodes: Array<{ key: string; depends_on: string[] }> = [];
+    for (const key of knownKeys) {
+      const inc = incomingByKey.get(key);
+      if (inc) {
+        dagNodes.push({
+          key,
+          depends_on: inc.depends_on.filter((d) => knownKeys.has(d))
+        });
+      } else {
+        dagNodes.push({
+          key,
+          depends_on: existingDepMap.get(key) ?? []
+        });
+      }
+    }
+
+    const dagResult = validatePackageDag(dagNodes);
+    if (!dagResult.ok) {
+      return {
+        ok: false as const,
+        status: 400,
+        body: {
+          code: "DAG_CYCLE",
+          cycle: dagResult.cycle,
+          message: dagResult.message
+        }
+      };
+    }
+
     const keyToPackage = new Map<string, typeof packages.$inferSelect>();
     for (const existing of existingPkgs) {
       keyToPackage.set(existing.key, existing);
@@ -352,17 +404,18 @@ export async function importPackages(
     }
 
     return {
-      project_slug: project.slug,
-      imported_count: importedRows.length,
-      dependencies_count: dependenciesCount,
-      packages: importedRows.map((row) =>
-        toPublicPackageDto(row as unknown as Record<string, unknown>)
-      ),
-      external_gates: createdOrExistingGates
+      ok: true as const,
+      data: {
+        project_slug: project.slug,
+        imported_count: importedRows.length,
+        dependencies_count: dependenciesCount,
+        packages: importedRows.map((row) =>
+          toPublicPackageDto(row as unknown as Record<string, unknown>)
+        ),
+        external_gates: createdOrExistingGates
+      }
     };
   });
-
-  return { ok: true, data: result };
 }
 
 export async function satisfyExternalGate(
@@ -438,9 +491,22 @@ export async function decideRun(
   | { ok: false; status: number; body: Record<string, unknown> }
 > {
   const now = new Date();
+  const redactor = getWebSecretRedactor();
 
   try {
     return await db.transaction(async (tx) => {
+    const [runMeta] = await tx
+      .select({ id: runs.id, projectId: runs.projectId })
+      .from(runs)
+      .where(eq(runs.id, input.run_id))
+      .limit(1);
+    if (!runMeta) {
+      return { ok: false as const, status: 404, body: { code: "RUN_NOT_FOUND", error: "Run not found" } };
+    }
+
+    // Canonical lock order: projects first, then runs (prevents 40P01 deadlock with claimNextRun)
+    await tx.execute(sql`SELECT id FROM projects WHERE id = ${runMeta.projectId} FOR UPDATE`);
+
     const [run] = await tx
       .select()
       .from(runs)
@@ -522,6 +588,45 @@ export async function decideRun(
           body: {
             code: "INVALID_STATE",
             error: `rescope_restart requires NEEDS_RESCOPE status, got ${run.status}`
+          }
+        };
+      }
+      const [pkgRow] = await tx
+        .select({ status: packages.status })
+        .from(packages)
+        .where(eq(packages.id, run.packageId))
+        .limit(1);
+      if (pkgRow && (pkgRow.status === "SHIPPED" || pkgRow.status === "CANCELLED")) {
+        return {
+          ok: false as const,
+          status: 409,
+          body: {
+            code: "PACKAGE_ALREADY_TERMINAL",
+            error: `Cannot rescope_restart package in terminal status ${pkgRow.status}`
+          }
+        };
+      }
+      const pkgRuns = await tx
+        .select({ id: runs.id, status: runs.status, attemptNo: runs.attemptNo })
+        .from(runs)
+        .where(eq(runs.packageId, run.packageId));
+      if (pkgRuns.some((r) => r.status === "SHIPPED")) {
+        return {
+          ok: false as const,
+          status: 409,
+          body: {
+            code: "PACKAGE_ALREADY_SHIPPED",
+            error: "Cannot rescope_restart a package that has already been SHIPPED"
+          }
+        };
+      }
+      if (pkgRuns.some((r) => r.attemptNo > run.attemptNo)) {
+        return {
+          ok: false as const,
+          status: 409,
+          body: {
+            code: "RESCOPE_ALREADY_SUPERSEDED",
+            error: "A newer run attempt already exists for this package"
           }
         };
       }
@@ -816,10 +921,65 @@ export async function decideRun(
             };
           }
 
+          const hasGreenPremerge = Boolean(
+            run.premergeVerdictJson && isPremergeGreen(run.premergeVerdictJson)
+          );
+          const hasVerifiedStage = Boolean(
+            run.stageVerifiedSha &&
+              run.headCommitSha &&
+              run.stageVerifiedSha === run.headCommitSha
+          );
+
           if (input.target_status) {
             targetStatus = input.target_status;
           } else if (run.status === "SHIP_LOCK_BUSY") {
             targetStatus = "SHIPPING";
+          } else if (PAUSE_ORIGIN_STATES.has(run.status)) {
+            // Only consult pause_origin when exiting a PAUSED/PAUSED_BUDGET/PAUSED_RECOVERY/BLOCKED state
+            const [pauseOriginCp] = await tx
+              .select({ payloadJson: stepCheckpoints.payloadJson })
+              .from(stepCheckpoints)
+              .where(
+                and(
+                  eq(stepCheckpoints.runId, run.id),
+                  eq(stepCheckpoints.stepKey, PAUSE_ORIGIN_STEP_KEY)
+                )
+              )
+              .limit(1);
+
+            const rawOrigin = pauseOriginCp?.payloadJson?.from_status;
+            const parsedOrigin = packageRunStatusSchema.safeParse(rawOrigin);
+            const originStatus = parsedOrigin.success ? parsedOrigin.data : null;
+
+            const isOriginProtectedShip =
+              originStatus === "SHIPPING" ||
+              originStatus === "AWAITING_OWNER_MIGRATION" ||
+              originStatus === "SHIPPED";
+
+            if (
+              originStatus &&
+              !isOriginProtectedShip &&
+              canTransition(run.status, originStatus)
+            ) {
+              if (originStatus === "AWAITING_ACCEPTANCE" && (!hasGreenPremerge || !hasVerifiedStage)) {
+                targetStatus = canTransition(run.status, "PREMERGE")
+                  ? "PREMERGE"
+                  : canTransition(run.status, "VERIFYING")
+                    ? "VERIFYING"
+                    : "EXECUTING";
+              } else if (
+                (originStatus === "READY_FOR_STAGING" || originStatus === "STAGING") &&
+                !hasGreenPremerge
+              ) {
+                targetStatus = canTransition(run.status, "PREMERGE") ? "PREMERGE" : "VERIFYING";
+              } else {
+                targetStatus = originStatus;
+              }
+            } else if (input.action === "retry") {
+              targetStatus = canTransition(run.status, "QUEUED") ? "QUEUED" : "EXECUTING";
+            } else {
+              targetStatus = canTransition(run.status, "EXECUTING") ? "EXECUTING" : "AUDITING";
+            }
           } else if (input.action === "retry") {
             targetStatus = canTransition(run.status, "QUEUED") ? "QUEUED" : "EXECUTING";
           } else {
@@ -882,10 +1042,33 @@ export async function decideRun(
           };
         }
       }
+
+      if (targetStatus === "AWAITING_ACCEPTANCE") {
+        if (!run.premergeVerdictJson || !isPremergeGreen(run.premergeVerdictJson)) {
+          return {
+            ok: false as const,
+            status: 400,
+            body: {
+              code: "PREMERGE_NOT_GREEN",
+              error: "Transition to AWAITING_ACCEPTANCE requires a green premerge_verdict_json"
+            }
+          };
+        }
+        if (!run.stageVerifiedSha || !run.headCommitSha || run.stageVerifiedSha !== run.headCommitSha) {
+          return {
+            ok: false as const,
+            status: 400,
+            body: {
+              code: "STAGING_NOT_VERIFIED",
+              error: "Transition to AWAITING_ACCEPTANCE requires stage_verified_sha matching head_commit_sha"
+            }
+          };
+        }
+      }
     }
 
     const safeComment =
-      input.comment != null ? defaultSecretRedactor.redactString(input.comment) : null;
+      input.comment != null ? redactor.redactString(input.comment) : null;
 
     const recorded = await recordOwnerDecision(tx as unknown as ShipQueueDb, {
       runId: run.id,
@@ -932,16 +1115,32 @@ export async function decideRun(
     }
 
     if (input.action === "rescope_restart") {
-      const [newRun] = await tx
-        .insert(runs)
-        .values({
-          packageId: run.packageId,
-          projectId: run.projectId,
-          status: "QUEUED",
-          attemptNo: run.attemptNo + 1,
-          revisionNo: 0
-        })
-        .returning();
+      const [maxRow] = await tx
+        .select({ maxAttempt: sql<number>`COALESCE(MAX(${runs.attemptNo}), 0)` })
+        .from(runs)
+        .where(eq(runs.packageId, run.packageId));
+      const nextAttemptNo = Number(maxRow?.maxAttempt ?? run.attemptNo) + 1;
+
+      let newRun: typeof runs.$inferSelect | undefined;
+      try {
+        const [inserted] = await tx
+          .insert(runs)
+          .values({
+            packageId: run.packageId,
+            projectId: run.projectId,
+            status: "QUEUED",
+            attemptNo: nextAttemptNo,
+            revisionNo: 0
+          })
+          .returning();
+        newRun = inserted;
+      } catch (err) {
+        const conflict = extractPgUniqueConflict(err);
+        if (conflict) {
+          throw new DecideTransactionAbort(409, classifyUniqueConflict(conflict.constraint));
+        }
+        throw err;
+      }
 
       await tx
         .update(packages)
@@ -1020,14 +1219,9 @@ export async function decideRun(
       }
     } catch (err) {
       if (err instanceof DecideTransactionAbort) throw err;
-      const pgCode =
-        (err as { code?: string; cause?: { code?: string } })?.code ??
-        (err as { cause?: { code?: string } })?.cause?.code;
-      if (pgCode === "23505") {
-        throw new DecideTransactionAbort(409, {
-          code: "PROJECT_SHIPPING_BUSY",
-          error: "Another run in this project is already holding the shipping lock"
-        });
+      const conflict = extractPgUniqueConflict(err);
+      if (conflict) {
+        throw new DecideTransactionAbort(409, classifyUniqueConflict(conflict.constraint));
       }
       throw err;
     }
@@ -1036,6 +1230,41 @@ export async function decideRun(
       .update(packages)
       .set({ status: nextStatus, updatedAt: now })
       .where(eq(packages.id, run.packageId));
+
+    if (PAUSE_ORIGIN_STATES.has(nextStatus) && !PAUSE_ORIGIN_STATES.has(run.status)) {
+      await tx
+        .insert(stepCheckpoints)
+        .values({
+          runId: run.id,
+          stepKey: PAUSE_ORIGIN_STEP_KEY,
+          commitSha: run.headCommitSha,
+          payloadJson: {
+            from_status: run.status,
+            to_status: nextStatus,
+            at: now.toISOString()
+          }
+        })
+        .onConflictDoUpdate({
+          target: [stepCheckpoints.runId, stepCheckpoints.stepKey],
+          set: {
+            commitSha: run.headCommitSha,
+            payloadJson: {
+              from_status: run.status,
+              to_status: nextStatus,
+              at: now.toISOString()
+            }
+          }
+        });
+    } else if (PAUSE_ORIGIN_STATES.has(run.status) && !PAUSE_ORIGIN_STATES.has(nextStatus)) {
+      await tx
+        .delete(stepCheckpoints)
+        .where(
+          and(
+            eq(stepCheckpoints.runId, run.id),
+            eq(stepCheckpoints.stepKey, PAUSE_ORIGIN_STEP_KEY)
+          )
+        );
+    }
 
     if (input.action === "submit_owner_input" && safeComment) {
       await tx

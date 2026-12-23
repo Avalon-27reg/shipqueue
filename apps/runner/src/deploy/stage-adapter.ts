@@ -261,6 +261,7 @@ export interface StageDeployInput {
   redactor?: SecretRedactor;
   timeoutMs?: number;
   signal?: AbortSignal;
+  onSpawn?: (pgid: number) => void;
 }
 
 export type StageDeployResult =
@@ -337,6 +338,7 @@ export class StageAdapter {
         worktreePathToExclude: input.worktreePath,
         timeoutMs: input.timeoutMs ?? 600_000,
         signal: input.signal,
+        onSpawn: input.onSpawn,
         env: {
           SHIPQUEUE_OUTPUT: outputHandle.filePath,
           SHIPQUEUE_WORKTREE_PATH: input.worktreePath,
@@ -420,6 +422,18 @@ export class StageAdapter {
       redactor
     );
 
+    await input.apiClient.appendEvent({
+      run_id: input.run.id,
+      project_id: input.project.id,
+      event_type: "stage.deploy.ready",
+      level: "info",
+      message: `Stage verified at ${stageVerifiedSha.slice(0, 12)} (${stageUrl ?? "no-url"})`,
+      payload_json: {
+        stage_verified_sha: stageVerifiedSha,
+        stage_url: stageUrl
+      }
+    });
+
     await input.apiClient.transition({
       run_id: input.run.id,
       to_status: "AWAITING_ACCEPTANCE",
@@ -436,18 +450,6 @@ export class StageAdapter {
           screenshots_desktop: brief.screenshots.desktopPath ?? null,
           screenshots_mobile: brief.screenshots.mobilePath ?? null
         }
-      }
-    });
-
-    await input.apiClient.appendEvent({
-      run_id: input.run.id,
-      project_id: input.project.id,
-      event_type: "stage.deploy.ready",
-      level: "info",
-      message: `Stage verified at ${stageVerifiedSha.slice(0, 12)} (${stageUrl ?? "no-url"})`,
-      payload_json: {
-        stage_verified_sha: stageVerifiedSha,
-        stage_url: stageUrl
       }
     });
 

@@ -87,7 +87,8 @@ export const runnerConfigSchema = z
       .object({
         base_url: z.string().url(),
         runner_name: z.string().trim().min(1),
-        token_env: z.string().trim().min(1).default("SHIPQUEUE_RUNNER_TOKEN")
+        token_env: z.string().trim().min(1).default("SHIPQUEUE_RUNNER_TOKEN"),
+        bridge_token_env: z.string().trim().min(1).optional()
       })
       .strict(),
     runner: z
@@ -111,6 +112,7 @@ export const runnerConfigSchema = z
     telegram: z
       .object({
         bot_token_env: z.string().trim().min(1).optional(),
+        forbidden_bot_token_envs: z.array(z.string().trim().min(1)).optional(),
         allowed_chat_ids: z.array(z.union([z.string(), z.number()])).default([]),
         allowed_user_ids: z.array(z.union([z.string(), z.number()])).optional(),
         api_base_url: z.string().url().optional()

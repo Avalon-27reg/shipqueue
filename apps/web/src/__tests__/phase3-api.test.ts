@@ -4,6 +4,7 @@ import { and, eq, sql } from "drizzle-orm";
 import {
   acquireStagingLock,
   createDbClient,
+  getTestDatabaseUrl,
   packages,
   projects,
   runners,
@@ -17,9 +18,7 @@ import {
   PUT as putRevisionDraftHandler
 } from "../app/api/runner/revision-drafts/route";
 
-const DATABASE_URL =
-  process.env.DATABASE_URL ??
-  "postgres://shipqueue:shipqueue_dev_password@127.0.0.1:5434/shipqueue";
+const DATABASE_URL = getTestDatabaseUrl();
 
 const CLI_TOKEN = `phase3-cli-token-${crypto.randomBytes(8).toString("hex")}`;
 

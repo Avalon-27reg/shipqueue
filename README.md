@@ -26,9 +26,16 @@ curl -fsS http://127.0.0.1:3200/api/health
 pnpm typecheck
 pnpm lint
 pnpm build
-pnpm test
+SHIPQUEUE_TEST_DATABASE_URL="postgres://shipqueue_test:shipqueue_test_pw@127.0.0.1:55434/shipqueue_test" pnpm test
+node scripts/floor-guard.mjs
 pnpm check:oss-hygiene
 ```
+
+> DB integration tests fail closed unless `SHIPQUEUE_TEST_DATABASE_URL` points to an isolated PostgreSQL instance (never port `5434` or `DATABASE_URL`). You can also run `pnpm test:isolated`.
+
+## Security & Isolation
+
+See `docs/security.md` for token privilege boundaries, environment allowlists, git hook isolation, and how to enable OS-level `sandbox_user` isolation.
 
 ## Configuration
 

@@ -6,15 +6,15 @@ import { importPackages } from "../../../../../lib/cli-service";
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request): Promise<Response> {
-  const { db } = getWebDbClient();
-  const caller = await authenticateCli(db, request);
-  if (!caller) {
-    return jsonResponse(401, { code: "UNAUTHORIZED", error: "Invalid or missing CLI token" });
+  const auth = authenticateCli(request);
+  if (!auth.ok) {
+    return jsonResponse(auth.status, { code: auth.code, error: auth.error });
   }
 
   const parsed = await parseJsonBody(request, importPackagesPayloadSchema);
   if (!parsed.ok) return parsed.response;
 
+  const { db } = getWebDbClient();
   const result = await importPackages(db, parsed.data);
   if (!result.ok) {
     return jsonResponse(result.status, result.body);

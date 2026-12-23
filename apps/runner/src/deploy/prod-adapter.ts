@@ -216,6 +216,7 @@ export class ShellProdAdapter {
     extraEnv?: Record<string, string>;
     timeoutMs?: number;
     signal?: AbortSignal;
+    onSpawn?: (pgid: number) => void;
   }): Promise<ShellProdShipOutcome> {
     const outputHandle = await createStepOutputFile("sq-ship-out-");
     try {
@@ -239,6 +240,7 @@ export class ShellProdAdapter {
         worktreePathToExclude: options.worktreePath,
         timeoutMs: options.timeoutMs ?? 900_000,
         signal: options.signal,
+        onSpawn: options.onSpawn,
         env
       });
 
@@ -328,6 +330,7 @@ export class ShellProdAdapter {
     projectSlug: string;
     timeoutMs?: number;
     signal?: AbortSignal;
+    onSpawn?: (pgid: number) => void;
   }): Promise<
     | { ok: true; output: ShipQueueOutputData }
     | {
@@ -348,6 +351,7 @@ export class ShellProdAdapter {
         worktreePathToExclude: options.worktreePath,
         timeoutMs: options.timeoutMs ?? 600_000,
         signal: options.signal,
+        onSpawn: options.onSpawn,
         env: {
           SHIPQUEUE_OUTPUT: outputHandle.filePath,
           SHIPQUEUE_WORKTREE_PATH: options.worktreePath,
@@ -397,6 +401,7 @@ export class ShellProdAdapter {
     rollbackTargetSha?: string | null;
     timeoutMs?: number;
     signal?: AbortSignal;
+    onSpawn?: (pgid: number) => void;
   }): Promise<{ ok: true; output: ShipQueueOutputData } | { ok: false; warning: string }> {
     const outputHandle = await createStepOutputFile("sq-postship-out-");
     try {
@@ -408,6 +413,7 @@ export class ShellProdAdapter {
         worktreePathToExclude: options.worktreePath,
         timeoutMs: options.timeoutMs ?? 300_000,
         signal: options.signal,
+        onSpawn: options.onSpawn,
         env: {
           SHIPQUEUE_OUTPUT: outputHandle.filePath,
           SHIPQUEUE_WORKTREE_PATH: options.worktreePath,
@@ -449,6 +455,7 @@ export interface ExecuteShipFlowInput {
   redactor?: SecretRedactor;
   timeoutMs?: number;
   signal?: AbortSignal;
+  onSpawn?: (pgid: number) => void;
   beforePostShipHook?: () => Promise<void>;
 }
 
@@ -663,7 +670,8 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
       runId: input.run.id,
       projectSlug: input.project.slug,
       timeoutMs: input.timeoutMs,
-      signal: input.signal
+      signal: input.signal,
+      onSpawn: input.onSpawn
     });
 
     if (!migRes.ok) {
@@ -718,7 +726,8 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
     projectSlug: input.project.slug,
     migrationsApplied,
     timeoutMs: input.timeoutMs,
-    signal: input.signal
+    signal: input.signal,
+    onSpawn: input.onSpawn
   });
 
   if (shipRes.outcome === "busy") {
@@ -815,7 +824,8 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
         projectSlug: input.project.slug,
         rollbackTargetSha: shipRes.rollbackTargetSha ?? null,
         timeoutMs: input.timeoutMs,
-        signal: input.signal
+        signal: input.signal,
+        onSpawn: input.onSpawn
       });
       if (!postRes.ok) {
         postShipWarning = redactor.redactString(postRes.warning);

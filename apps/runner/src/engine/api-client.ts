@@ -64,6 +64,8 @@ export interface PendingCardItem {
   }>;
   external_gates: RunnerExternalGateDto[];
   latest_event: {
+    id?: number;
+    seq?: number;
     event_type: string;
     level: string;
     message: string;
@@ -72,8 +74,15 @@ export interface PendingCardItem {
   } | null;
 }
 
+export interface PendingGateCardItem {
+  gate: RunnerExternalGateDto;
+  package: PublicPackageDto;
+  project: PublicProjectDto;
+}
+
 export interface PendingCardsResponse {
   cards: PendingCardItem[];
+  pending_gates?: PendingGateCardItem[];
 }
 
 export interface RevisionDraftHttpDto {
@@ -166,6 +175,56 @@ export class HttpApiError extends Error {
     this.name = "HttpApiError";
     this.status = status;
     this.body = body;
+  }
+}
+
+export interface BridgeApiClient {
+  decideRun(input: Record<string, unknown>): Promise<unknown>;
+  satisfyGate(input: { gate_id: string; satisfied_by?: string }): Promise<unknown>;
+}
+
+export class HttpBridgeApiClient implements BridgeApiClient {
+  private readonly baseUrl: string;
+  private readonly token: string;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(options: { baseUrl: string; token: string; fetchImpl?: typeof fetch }) {
+    this.baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this.token = options.token;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  private async postJson<T>(urlPath: string, body: unknown): Promise<T> {
+    const res = await this.fetchImpl(`${this.baseUrl}${urlPath}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${this.token}`,
+        "content-type": "application/json"
+      },
+      body: JSON.stringify(body)
+    });
+
+    const text = await res.text();
+    let parsed: unknown = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      parsed = { raw: text };
+    }
+
+    if (!res.ok) {
+      throw new HttpApiError(res.status, parsed);
+    }
+
+    return parsed as T;
+  }
+
+  decideRun(input: Record<string, unknown>): Promise<unknown> {
+    return this.postJson("/api/cli/runs/decide", input);
+  }
+
+  satisfyGate(input: { gate_id: string; satisfied_by?: string }): Promise<unknown> {
+    return this.postJson("/api/cli/gates/satisfy", input);
   }
 }
 

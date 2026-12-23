@@ -5,13 +5,15 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { getDefaultConfigPath, loadRunnerConfig, type RunnerConfig } from "./config.js";
 import { ShipQueueDaemon } from "./daemon.js";
-import { HttpRunnerApiClient } from "./engine/api-client.js";
+import { HttpBridgeApiClient, HttpRunnerApiClient } from "./engine/api-client.js";
 
 export interface DaemonRunInvocation {
   configPath: string;
   config: RunnerConfig;
   runnerToken: string;
+  bridgeToken?: string;
   telegramToken?: string;
+  forbiddenTelegramTokens: string[];
   pollIntervalMs: number;
 }
 
@@ -56,6 +58,34 @@ function parseArgv(argv: readonly string[]): ParsedFlags {
   return { positional, flags };
 }
 
+function collectForbiddenTelegramTokens(
+  config: RunnerConfig,
+  env: NodeJS.ProcessEnv
+): string[] {
+  const tokens = new Set<string>();
+  const tgEnvName = config.telegram?.bot_token_env;
+
+  for (const envName of config.telegram?.forbidden_bot_token_envs ?? []) {
+    const val = env[envName]?.trim();
+    if (val) tokens.add(val);
+  }
+
+  if (tgEnvName && tgEnvName !== "TELEGRAM_BOT_TOKEN") {
+    const sharedTg = env.TELEGRAM_BOT_TOKEN?.trim();
+    if (sharedTg) tokens.add(sharedTg);
+  }
+
+  const extraList = env.SHIPQUEUE_FORBIDDEN_TELEGRAM_TOKENS?.trim();
+  if (extraList) {
+    for (const part of extraList.split(/[\s,]+/)) {
+      const cleaned = part.trim();
+      if (cleaned) tokens.add(cleaned);
+    }
+  }
+
+  return Array.from(tokens);
+}
+
 function usageText(): string {
   return [
     "ShipQueue CLI",
@@ -69,7 +99,7 @@ function usageText(): string {
     "",
     "Common flags / env:",
     "  --api-url <url>   (env: SHIPQUEUE_API_URL, default: http://127.0.0.1:3200)",
-    "  --token <token>   (env: SHIPQUEUE_CLI_TOKEN or SHIPQUEUE_RUNNER_TOKEN)"
+    "  --token <token>   (env: SHIPQUEUE_CLI_TOKEN, or SHIPQUEUE_BRIDGE_TOKEN for decide / gate satisfy)"
   ].join("\n");
 }
 
@@ -136,15 +166,20 @@ export async function runCli(
         return 1;
       }
 
+      const bridgeTokenEnv = config.api.bridge_token_env ?? "SHIPQUEUE_BRIDGE_TOKEN";
+      const bridgeToken = env[bridgeTokenEnv]?.trim() || undefined;
       const tgEnvName = config.telegram?.bot_token_env;
       const telegramToken = tgEnvName ? env[tgEnvName]?.trim() || undefined : undefined;
+      const forbiddenTelegramTokens = collectForbiddenTelegramTokens(config, env);
 
       if (deps.runDaemonImpl) {
         await deps.runDaemonImpl({
           configPath,
           config,
           runnerToken,
+          bridgeToken,
           telegramToken,
+          forbiddenTelegramTokens,
           pollIntervalMs
         });
         return 0;
@@ -155,13 +190,31 @@ export async function runCli(
         token: runnerToken,
         fetchImpl
       });
+      const bridgeApiClient = bridgeToken
+        ? new HttpBridgeApiClient({
+            baseUrl: config.api.base_url,
+            token: bridgeToken,
+            fetchImpl
+          })
+        : undefined;
+
+      const secretsToRedact = [
+        runnerToken,
+        bridgeToken,
+        env.SHIPQUEUE_CLI_TOKEN?.trim(),
+        telegramToken,
+        ...forbiddenTelegramTokens
+      ].filter((s): s is string => Boolean(s));
+
       const daemon = new ShipQueueDaemon({
         config,
         apiClient,
+        bridgeApiClient,
         telegramToken,
+        forbiddenTelegramTokens,
         fetchImpl,
         pollIntervalMs,
-        secretsToRedact: [runnerToken]
+        secretsToRedact
       });
 
       const onSignal = () => {
@@ -183,9 +236,18 @@ export async function runCli(
   }
 
   const apiUrl = flags["api-url"] ?? env.SHIPQUEUE_API_URL ?? "http://127.0.0.1:3200";
-  const token = flags.token ?? env.SHIPQUEUE_CLI_TOKEN ?? env.SHIPQUEUE_RUNNER_TOKEN ?? "";
+  const allowBridgeFallback = cmd === "decide" || (cmd === "gate" && positional[1] === "satisfy");
+  const token =
+    flags.token ??
+    env.SHIPQUEUE_CLI_TOKEN ??
+    (allowBridgeFallback ? env.SHIPQUEUE_BRIDGE_TOKEN : undefined) ??
+    "";
   if (!token) {
-    writeStderr("Missing Bearer token: pass --token or set SHIPQUEUE_CLI_TOKEN / SHIPQUEUE_RUNNER_TOKEN\n");
+    writeStderr(
+      allowBridgeFallback
+        ? "Missing Bearer token: pass --token or set SHIPQUEUE_CLI_TOKEN / SHIPQUEUE_BRIDGE_TOKEN\n"
+        : "Missing Bearer token: pass --token or set SHIPQUEUE_CLI_TOKEN\n"
+    );
     return 1;
   }
 

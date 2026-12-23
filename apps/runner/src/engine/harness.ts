@@ -69,6 +69,7 @@ export interface HarnessRunnerOptions {
   config: RunnerConfig;
   adapters?: Map<string, AgentAdapter>;
   secretsToRedact?: readonly string[];
+  floorGuardScriptPath?: string;
   onVerifyCommandStart?: (cmd: string) => void;
 }
 
@@ -124,11 +125,34 @@ async function loadBuiltinAuditPrompt(): Promise<string> {
   return "Audit the plan strictly read-only and output JSON matching auditReportSchema.";
 }
 
+async function resolveTrustedFloorGuardScriptPath(override?: string): Promise<string> {
+  if (override) {
+    return path.resolve(override);
+  }
+  const currentDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(currentDir, "../../../../scripts/floor-guard.mjs"),
+    path.resolve(currentDir, "../../../scripts/floor-guard.mjs"),
+    path.resolve(process.cwd(), "scripts/floor-guard.mjs"),
+    path.resolve(process.cwd(), "../../scripts/floor-guard.mjs")
+  ];
+  for (const candidate of candidates) {
+    try {
+      const stat = await fs.stat(candidate);
+      if (stat.isFile()) return candidate;
+    } catch {
+      continue;
+    }
+  }
+  throw new Error("Trusted scripts/floor-guard.mjs not found (fail-closed)");
+}
+
 export class HarnessRunner {
   private readonly apiClient: RunnerApiClient;
   private readonly config: RunnerConfig;
   private readonly adapters: Map<string, AgentAdapter>;
   private readonly redactor: SecretRedactor;
+  private readonly floorGuardScriptPath?: string;
   private readonly onVerifyCommandStart?: (cmd: string) => void;
 
   constructor(options: HarnessRunnerOptions) {
@@ -137,6 +161,7 @@ export class HarnessRunner {
     this.config = options.config;
     this.adapters = options.adapters ?? createDefaultAdapterRegistry();
     this.redactor = new SecretRedactor(options.secretsToRedact ?? []);
+    this.floorGuardScriptPath = options.floorGuardScriptPath;
     this.onVerifyCommandStart = options.onVerifyCommandStart;
   }
 
@@ -1041,11 +1066,82 @@ export class HarnessRunner {
           }
 
           const parsed = premergeVerdictSchema.safeParse(extractJsonObject(out.stdout));
-          if (!parsed.success || !isPremergeGreen(parsed.data)) {
-            return await blockRun("PREMERGE_NOT_GREEN: verdict failed schema, evidence, or floor_guard check");
+          if (!parsed.success) {
+            return await blockRun("PREMERGE_NOT_GREEN: verdict failed schema or evidence check");
           }
 
-          verdict = parsed.data;
+          // Deterministic harness-executed floor-guard overrides any model-claimed floor_guard
+          let realFloorGuard: PremergeVerdict["floor_guard"];
+          try {
+            const fgScript = await resolveTrustedFloorGuardScriptPath(this.floorGuardScriptPath);
+            const fgRes = await runInSandbox({
+              command: process.execPath,
+              args: [fgScript, `${projectCfg.base_ref}...HEAD`],
+              cwd: worktreePath,
+              agentHomeBaseDir: this.config.runner.agent_home,
+              sandboxUser: this.config.runner.sandbox_user,
+              signal: heartbeat.signal,
+              onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
+            });
+            heartbeat.setActivePgid(null);
+            const realExitCode = fgRes.exitCode ?? 2;
+            const realNotes = `${fgRes.stdout}\n${fgRes.stderr}`
+              .split(/\r?\n/)
+              .map((line) => this.redactor.redactString(line.trim()))
+              .filter(Boolean)
+              .slice(0, 20);
+            realFloorGuard = {
+              status: realExitCode === 0 ? "pass" : "fail",
+              exit_code: realExitCode,
+              notes: realNotes
+            };
+          } catch (fgErr) {
+            if (fgErr instanceof SandboxAbortedError) throw fgErr;
+            realFloorGuard = {
+              status: "unchecked",
+              exit_code: 2,
+              notes: [
+                this.redactor.redactString(
+                  fgErr instanceof Error ? fgErr.message : String(fgErr)
+                )
+              ]
+            };
+          }
+
+          const mergedVerdict: PremergeVerdict = {
+            ...parsed.data,
+            floor_guard: realFloorGuard
+          };
+
+          if (realFloorGuard.exit_code !== 0 || !isPremergeGreen(mergedVerdict)) {
+            const reason =
+              realFloorGuard.exit_code !== 0
+                ? `PREMERGE_FLOOR_GUARD_FAILED: exit_code=${realFloorGuard.exit_code}`
+                : "PREMERGE_NOT_GREEN: verdict failed evidence or floor_guard check";
+            keepFailedWorktree = true;
+            await this.emitEvent(claimed, "run.blocked", reason, "error", {
+              floor_guard: realFloorGuard
+            });
+            await this.apiClient.transition({
+              run_id: claimed.run.id,
+              to_status: "BLOCKED",
+              head_commit_sha: headCommitSha,
+              base_trunk_sha: baseTrunkSha,
+              premerge_verdict_json: mergedVerdict,
+              reason
+            });
+            return {
+              claimed: true,
+              runId: claimed.run.id,
+              status: "BLOCKED",
+              reason,
+              headCommitSha,
+              baseTrunkSha,
+              premergeVerdict: mergedVerdict
+            };
+          }
+
+          verdict = mergedVerdict;
         } finally {
           await fs.rm(premergeCloneDir, { recursive: true, force: true }).catch(() => undefined);
         }

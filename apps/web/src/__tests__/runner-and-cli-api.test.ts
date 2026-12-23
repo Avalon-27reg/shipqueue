@@ -6,6 +6,7 @@ import { eq, sql } from "drizzle-orm";
 import {
   createDbClient,
   externalGates,
+  getTestDatabaseUrl,
   packageDependencies,
   packages,
   projects,
@@ -26,9 +27,7 @@ import { POST as acquireStagingPost } from "../app/api/runner/staging-lock/acqui
 import { POST as releaseStagingPost } from "../app/api/runner/staging-lock/release/route";
 import { POST as shipCompletePost } from "../app/api/runner/ship-complete/route";
 
-const DATABASE_URL =
-  process.env.DATABASE_URL ??
-  "postgres://shipqueue:shipqueue_dev_password@127.0.0.1:5434/shipqueue";
+const DATABASE_URL = getTestDatabaseUrl();
 
 const CLI_TOKEN = `test-cli-token-${crypto.randomBytes(8).toString("hex")}`;
 
@@ -331,19 +330,42 @@ describe("HTTP JSON API routes: /api/runner/* and /api/cli/* on real PostgreSQL"
     expect(acq.status).toBe(200);
     expect(((await acq.json()) as { acquired: boolean }).acquired).toBe(true);
 
-    for (const [to, extra] of [
-      ["AWAITING_ACCEPTANCE", {}],
-      ["SHIPPING", {}]
-    ] as const) {
-      const tr = await transitionPost(
-        makeJsonRequest(
-          "/api/runner/transition",
-          { run_id: claim1Body.run.id, to_status: to, ...extra },
-          activeRunnerToken
-        )
-      );
-      expect(tr.status).toBe(200);
-    }
+    const enterAcceptance = await transitionPost(
+      makeJsonRequest(
+        "/api/runner/transition",
+        {
+          run_id: claim1Body.run.id,
+          to_status: "AWAITING_ACCEPTANCE",
+          stage_verified_sha: "a".repeat(40)
+        },
+        activeRunnerToken
+      )
+    );
+    expect(enterAcceptance.status).toBe(200);
+
+    // Owner must approve AWAITING_ACCEPTANCE -> SHIPPING via /api/cli/runs/decide (P0-1)
+    const approveShip = await decideRunPost(
+      makeJsonRequest(
+        "/api/cli/runs/decide",
+        {
+          run_id: claim1Body.run.id,
+          action: "ship",
+          expected_commit_sha: "a".repeat(40),
+          idempotency_key: `ship-pkg1-${Date.now()}`
+        },
+        CLI_TOKEN
+      )
+    );
+    expect(approveShip.status).toBe(200);
+
+    // Runner claims the owner-approved SHIPPING run before calling ship-complete
+    const claimShip = await claimPost(
+      makeJsonRequest("/api/runner/claim", { project_slugs: [slug] }, activeRunnerToken)
+    );
+    expect(claimShip.status).toBe(200);
+    const claimShipBody = (await claimShip.json()) as { claimed: boolean; mode?: string };
+    expect(claimShipBody.claimed).toBe(true);
+    expect(claimShipBody.mode).toBe("ship");
 
     const ship = await shipCompletePost(
       makeJsonRequest(
@@ -517,7 +539,7 @@ describe("HTTP JSON API routes: /api/runner/* and /api/cli/* on real PostgreSQL"
           key: `REL-${releaseStatus}`,
           title: `Release ${releaseStatus}`,
           planPath: "p.md",
-          status: releaseStatus === "NEEDS_RESCOPE" ? "AWAITING_ACCEPTANCE" : "EXECUTING"
+          status: "EXECUTING"
         })
         .returning();
       if (!pkgT) throw new Error("Missing pkgT");
@@ -526,7 +548,7 @@ describe("HTTP JSON API routes: /api/runner/* and /api/cli/* on real PostgreSQL"
         .values({
           packageId: pkgT.id,
           projectId: project.id,
-          status: releaseStatus === "NEEDS_RESCOPE" ? "AWAITING_ACCEPTANCE" : "EXECUTING",
+          status: "EXECUTING",
           runnerId: activeRunnerId,
           leaseExpiresAt: futureLease
         })

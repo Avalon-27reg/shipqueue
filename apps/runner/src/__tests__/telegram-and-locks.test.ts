@@ -2,7 +2,11 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { acquireStagingLock, createDbClient } from "../../../../packages/db/dist/index.js";
+import {
+  acquireStagingLock,
+  createDbClient,
+  getTestDatabaseUrl
+} from "../../../../packages/db/dist/index.js";
 import { decideRun } from "../../../../apps/web/src/lib/cli-service.ts";
 import {
   deleteRevisionDraft,
@@ -33,9 +37,7 @@ import {
 } from "../telegram/index.js";
 import { createInMemoryRunnerApi, createTempGitRepoWithPlan } from "./test-helpers.js";
 
-const DATABASE_URL =
-  process.env.DATABASE_URL ??
-  "postgres://shipqueue:shipqueue_dev_password@127.0.0.1:5434/shipqueue";
+const DATABASE_URL = getTestDatabaseUrl();
 
 const GREEN_VERDICT: PremergeVerdict = {
   regression: { status: "pass", evidence: "all tests passed" },

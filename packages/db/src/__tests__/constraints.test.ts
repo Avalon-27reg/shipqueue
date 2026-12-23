@@ -5,6 +5,7 @@ import {
   appendRunEvent,
   completeShipTransaction,
   createDbClient,
+  getTestDatabaseUrl,
   packageDependencies,
   packages,
   projects,
@@ -13,9 +14,7 @@ import {
   runs
 } from "../index.js";
 
-const DATABASE_URL =
-  process.env.DATABASE_URL ??
-  "postgres://shipqueue:shipqueue_dev_password@127.0.0.1:5434/shipqueue";
+const DATABASE_URL = getTestDatabaseUrl();
 
 function getPgErrorCode(err: unknown): string | undefined {
   if (!err || typeof err !== "object") return undefined;

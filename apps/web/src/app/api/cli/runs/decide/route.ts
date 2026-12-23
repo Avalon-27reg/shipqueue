@@ -5,16 +5,16 @@ import { decideRun, decideRunBodySchema } from "../../../../../lib/cli-service";
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request): Promise<Response> {
-  const { db } = getWebDbClient();
-  const caller = await authenticateCli(db, request);
-  if (!caller) {
-    return jsonResponse(401, { code: "UNAUTHORIZED", error: "Invalid or missing CLI token" });
+  const auth = authenticateCli(request, { allowBridgeToken: true });
+  if (!auth.ok) {
+    return jsonResponse(auth.status, { code: auth.code, error: auth.error });
   }
 
   const parsed = await parseJsonBody(request, decideRunBodySchema);
   if (!parsed.ok) return parsed.response;
 
-  const result = await decideRun(db, parsed.data, caller.actor);
+  const { db } = getWebDbClient();
+  const result = await decideRun(db, parsed.data, auth.caller.actor);
   if (!result.ok) {
     return jsonResponse(result.status, result.body);
   }
