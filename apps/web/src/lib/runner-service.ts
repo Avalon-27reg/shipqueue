@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import {
   canTransition,
   defaultSecretRedactor,
@@ -105,6 +105,25 @@ export const stepCheckpointInputSchema = z
   })
   .strict();
 
+export const revisionDraftItemSchema = z
+  .object({
+    type: z.enum(["text", "photo"]),
+    text: z.string().optional(),
+    file_id: z.string().optional(),
+    caption: z.string().optional(),
+    at: z.string().optional()
+  })
+  .strict();
+
+export const saveRevisionDraftBodySchema = z
+  .object({
+    run_id: z.string().uuid(),
+    chat_id: z.string().trim().min(1),
+    items: z.array(revisionDraftItemSchema),
+    append: z.boolean().default(false)
+  })
+  .strict();
+
 export const transitionBodySchema = z
   .object({
     run_id: z.string().uuid(),
@@ -114,6 +133,8 @@ export const transitionBodySchema = z
     stage_verified_sha: z.string().nullable().optional(),
     plan_sha256: z.string().nullable().optional(),
     stage_url: z.string().nullable().optional(),
+    rollback_target_sha: z.string().nullable().optional(),
+    min_compatible_rollback_sha: z.string().nullable().optional(),
     premerge_verdict_json: premergeVerdictSchema.nullable().optional(),
     has_contract_migration: z.boolean().optional(),
     phase: runPhaseInputSchema.optional(),
@@ -413,14 +434,14 @@ export async function claimNextRun(
         }
       }
 
-      // 2. Check for resumed unassigned runs (runner_id IS NULL in working state after owner decide resume/approve)
+      // 2. Check for resumed unassigned runs (runner_id IS NULL in working/shipping state after owner decide)
       const [resumedRun] = await tx
         .select()
         .from(runs)
         .where(
           and(
             eq(runs.projectId, project.id),
-            inArray(runs.status, [...WORKING_STATES_FOR_RECOVERY]),
+            inArray(runs.status, [...ACTIVE_CONCURRENCY_STATES]),
             isNull(runs.runnerId)
           )
         )
@@ -821,6 +842,12 @@ export async function transitionRun(
     }
     if (input.plan_sha256 !== undefined) runUpdate.planSha256 = input.plan_sha256;
     if (input.stage_url !== undefined) runUpdate.stageUrl = input.stage_url;
+    if (input.rollback_target_sha !== undefined) {
+      runUpdate.rollbackTargetSha = input.rollback_target_sha;
+    }
+    if (input.min_compatible_rollback_sha !== undefined) {
+      runUpdate.minCompatibleRollbackSha = input.min_compatible_rollback_sha;
+    }
     if (input.premerge_verdict_json !== undefined) {
       runUpdate.premergeVerdictJson = input.premerge_verdict_json;
     } else if (PREMERGE_INVALIDATING_STATES.has(input.to_status) || headChanged) {
@@ -917,4 +944,247 @@ export async function transitionRun(
       staging_lock_released: stagingLockReleased
     };
   });
+}
+
+const REVISION_DRAFT_MUTABLE_STATES: readonly PackageRunStatus[] = [
+  "AWAITING_ACCEPTANCE",
+  "REVISION_QUEUED"
+];
+
+export interface RevisionDraftDto {
+  run_id: string;
+  chat_id: string | null;
+  items: unknown[];
+  updated_at: string | null;
+}
+
+export async function getRevisionDraft(
+  db: ShipQueueDb,
+  query: { runId?: string; chatId?: string; runnerId: string }
+): Promise<
+  | { ok: true; draft: RevisionDraftDto }
+  | { ok: false; status: number; code: string; error: string }
+> {
+  if (query.runId) {
+    const [run] = await db
+      .select({ id: runs.id, runnerId: runs.runnerId })
+      .from(runs)
+      .where(eq(runs.id, query.runId))
+      .limit(1);
+    if (!run) {
+      return { ok: false, status: 404, code: "RUN_NOT_FOUND", error: "Run not found" };
+    }
+    if (run.runnerId !== null && run.runnerId !== query.runnerId) {
+      return {
+        ok: false,
+        status: 409,
+        code: "RUNNER_MISMATCH",
+        error: "Run is owned by a different runner"
+      };
+    }
+
+    const [draft] = await db
+      .select()
+      .from(revisionDrafts)
+      .where(eq(revisionDrafts.runId, query.runId))
+      .limit(1);
+
+    return {
+      ok: true,
+      draft: {
+        run_id: query.runId,
+        chat_id: draft?.chatId ?? null,
+        items: Array.isArray(draft?.itemsJson) ? draft.itemsJson : [],
+        updated_at: draft?.updatedAt ? draft.updatedAt.toISOString() : null
+      }
+    };
+  }
+
+  if (query.chatId) {
+    const rows = await db
+      .select({
+        runId: revisionDrafts.runId,
+        chatId: revisionDrafts.chatId,
+        itemsJson: revisionDrafts.itemsJson,
+        updatedAt: revisionDrafts.updatedAt
+      })
+      .from(revisionDrafts)
+      .innerJoin(runs, eq(revisionDrafts.runId, runs.id))
+      .where(
+        and(
+          eq(revisionDrafts.chatId, query.chatId),
+          eq(runs.status, "AWAITING_ACCEPTANCE"),
+          or(isNull(runs.runnerId), eq(runs.runnerId, query.runnerId))
+        )
+      )
+      .orderBy(desc(revisionDrafts.updatedAt))
+      .limit(1);
+
+    const draft = rows[0];
+    if (!draft) {
+      return {
+        ok: false,
+        status: 404,
+        code: "DRAFT_NOT_FOUND",
+        error: "No active revision draft found for chat"
+      };
+    }
+
+    return {
+      ok: true,
+      draft: {
+        run_id: draft.runId,
+        chat_id: draft.chatId,
+        items: Array.isArray(draft.itemsJson) ? draft.itemsJson : [],
+        updated_at: draft.updatedAt.toISOString()
+      }
+    };
+  }
+
+  return {
+    ok: false,
+    status: 400,
+    code: "QUERY_REQUIRED",
+    error: "Either run_id or chat_id query parameter is required"
+  };
+}
+
+export async function saveRevisionDraft(
+  db: ShipQueueDb,
+  runnerId: string,
+  input: z.infer<typeof saveRevisionDraftBodySchema>
+): Promise<
+  | { ok: true; draft: RevisionDraftDto }
+  | { ok: false; status: number; code: string; error: string }
+> {
+  const now = new Date();
+  const sanitizedIncoming = input.items.map((item) => {
+    const redacted = defaultSecretRedactor.redactValue(item);
+    return {
+      ...redacted,
+      at: redacted.at ?? now.toISOString()
+    };
+  });
+
+  return db.transaction(async (tx) => {
+    const [run] = await tx
+      .select({ id: runs.id, runnerId: runs.runnerId, status: runs.status })
+      .from(runs)
+      .where(eq(runs.id, input.run_id))
+      .limit(1);
+
+    if (!run) {
+      return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found" };
+    }
+    if (run.runnerId !== null && run.runnerId !== runnerId) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "RUNNER_MISMATCH",
+        error: "Run is owned by a different runner"
+      };
+    }
+    if (!REVISION_DRAFT_MUTABLE_STATES.includes(run.status)) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "INVALID_STATE_FOR_OPERATION",
+        error: `Revision drafts cannot be modified in run status ${run.status}`
+      };
+    }
+
+    let nextItems: unknown[] = sanitizedIncoming;
+    if (input.append) {
+      const [existing] = await tx
+        .select()
+        .from(revisionDrafts)
+        .where(eq(revisionDrafts.runId, input.run_id))
+        .for("update");
+      const prevItems = Array.isArray(existing?.itemsJson) ? existing.itemsJson : [];
+      nextItems = [...prevItems, ...sanitizedIncoming];
+    }
+
+    const [saved] = await tx
+      .insert(revisionDrafts)
+      .values({
+        runId: input.run_id,
+        chatId: input.chat_id,
+        itemsJson: nextItems,
+        updatedAt: now
+      })
+      .onConflictDoUpdate({
+        target: revisionDrafts.runId,
+        set: {
+          chatId: input.chat_id,
+          itemsJson: nextItems,
+          updatedAt: now
+        }
+      })
+      .returning();
+
+    if (!saved) {
+      return {
+        ok: false as const,
+        status: 500,
+        code: "DRAFT_SAVE_FAILED",
+        error: "Failed to persist revision draft"
+      };
+    }
+
+    return {
+      ok: true as const,
+      draft: {
+        run_id: saved.runId,
+        chat_id: saved.chatId,
+        items: Array.isArray(saved.itemsJson) ? saved.itemsJson : [],
+        updated_at: saved.updatedAt.toISOString()
+      }
+    };
+  });
+}
+
+export async function deleteRevisionDraft(
+  db: ShipQueueDb,
+  runnerId: string,
+  runId: string
+): Promise<
+  | { ok: true; deleted: boolean; run_id: string }
+  | { ok: false; status: number; code: string; error: string }
+> {
+  const [run] = await db
+    .select({ id: runs.id, runnerId: runs.runnerId, status: runs.status })
+    .from(runs)
+    .where(eq(runs.id, runId))
+    .limit(1);
+
+  if (!run) {
+    return { ok: false, status: 404, code: "RUN_NOT_FOUND", error: "Run not found" };
+  }
+  if (run.runnerId !== null && run.runnerId !== runnerId) {
+    return {
+      ok: false,
+      status: 409,
+      code: "RUNNER_MISMATCH",
+      error: "Run is owned by a different runner"
+    };
+  }
+  if (!REVISION_DRAFT_MUTABLE_STATES.includes(run.status)) {
+    return {
+      ok: false,
+      status: 409,
+      code: "INVALID_STATE_FOR_OPERATION",
+      error: `Revision drafts cannot be deleted in run status ${run.status}`
+    };
+  }
+
+  const removed = await db
+    .delete(revisionDrafts)
+    .where(eq(revisionDrafts.runId, runId))
+    .returning({ runId: revisionDrafts.runId });
+
+  return {
+    ok: true,
+    deleted: removed.length > 0,
+    run_id: runId
+  };
 }

@@ -1,0 +1,848 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import {
+  classifySqlMigrations,
+  type MigrationClassification,
+  type PublicPackageDto,
+  type PublicProjectDto,
+  type PublicRunDto
+} from "@shipqueue/contracts";
+import type { ProjectConfig } from "../config.js";
+import type { RunnerApiClient } from "../engine/api-client.js";
+import { getRefSha, rebaseOntoBase, runGit } from "../engine/git.js";
+import { SecretRedactor } from "../security/redactor.js";
+import {
+  createStepOutputFile,
+  readShipQueueOutputFile,
+  runTrustedCommand,
+  type ShipQueueOutputData
+} from "./shipqueue-output.js";
+
+const GIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
+
+const DEFAULT_MIGRATION_PATH_REGEXES: readonly RegExp[] = [
+  /(?:^|\/)migrations\/[^/]+\.sql$/i,
+  /(?:^|\/)migrations\/.+\.sql$/i
+];
+
+export type ShellProdShipOutcome =
+  | {
+      outcome: "ok";
+      rollbackTargetSha?: string;
+      deployStarted: boolean;
+      output: ShipQueueOutputData;
+      stdout: string;
+      stderr: string;
+      exitCode: number;
+    }
+  | {
+      outcome: "busy";
+      reason: string;
+      deployStarted: boolean;
+      output: ShipQueueOutputData;
+      stdout: string;
+      stderr: string;
+      exitCode: number;
+    }
+  | {
+      outcome: "migration_required";
+      reason: string;
+      deployStarted: boolean;
+      output: ShipQueueOutputData;
+      stdout: string;
+      stderr: string;
+      exitCode: number;
+    }
+  | {
+      outcome: "unknown";
+      reason: string;
+      deployStarted: boolean;
+      rollbackTargetSha?: string;
+      output: ShipQueueOutputData;
+      stdout: string;
+      stderr: string;
+      exitCode: number | null;
+    };
+
+export interface MigrationAnalysisResult {
+  files: string[];
+  hasMigrations: boolean;
+  classification: MigrationClassification;
+  hasContractMigration: boolean;
+  destructiveGate: boolean;
+  requiresExpandApproval: boolean;
+  reasons: string[];
+}
+
+function isDeployStartedFlag(output: ShipQueueOutputData): boolean {
+  const val = (output.DEPLOY_START ?? "").trim().toLowerCase();
+  return val !== "" && val !== "0" && val !== "false" && val !== "no";
+}
+
+function isMigrationFilePath(relPath: string, patterns: readonly RegExp[]): boolean {
+  const normalized = relPath.replace(/\\/g, "/");
+  return patterns.some((re) => re.test(normalized));
+}
+
+/**
+ * Inspects git diff <baseRef>...HEAD for SQL migration files and classifies them
+ * against @shipqueue/contracts ddl-allowlist (fail-closed on contract DDL or deleted/renamed migrations).
+ */
+export async function analyzePendingMigrations(options: {
+  worktreePath: string;
+  baseRef: string;
+  migrationPathRegexes?: readonly RegExp[];
+}): Promise<MigrationAnalysisResult> {
+  const patterns = options.migrationPathRegexes ?? DEFAULT_MIGRATION_PATH_REGEXES;
+  const diffRes = await runGit(options.worktreePath, [
+    "-c",
+    "core.quotepath=false",
+    "diff",
+    "--name-status",
+    "--no-renames",
+    `${options.baseRef}...HEAD`
+  ]);
+
+  const matchedFiles: Array<{ status: string; path: string }> = [];
+  for (const rawLine of diffRes.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split(/\t+/);
+    const status = (parts[0] ?? "").trim();
+    const filePath = (parts[1] ?? "").trim();
+    if (!status || !filePath) continue;
+    if (isMigrationFilePath(filePath, patterns)) {
+      matchedFiles.push({ status, path: filePath });
+    }
+  }
+
+  if (matchedFiles.length === 0) {
+    const emptyClassification = classifySqlMigrations([]);
+    return {
+      files: [],
+      hasMigrations: false,
+      classification: emptyClassification,
+      hasContractMigration: false,
+      destructiveGate: false,
+      requiresExpandApproval: false,
+      reasons: []
+    };
+  }
+
+  // Strictly fail-closed: only newly added ("A") SQL migration files may enter expand allowlist.
+  // Any modification ("M"), deletion ("D"), rename ("R"), or type change ("T") of an existing migration is contract/destructive.
+  const nonAddedFiles = matchedFiles.filter((f) => f.status !== "A");
+  if (nonAddedFiles.length > 0) {
+    const reasons = nonAddedFiles.map(
+      (f) =>
+        `${f.path}: existing SQL migration has diff status "${f.status}" (only newly added "A" migrations are allowed in expand flow; fail-closed)`
+    );
+    return {
+      files: matchedFiles.map((f) => f.path),
+      hasMigrations: true,
+      classification: {
+        safe: false,
+        has_contract_migration: true,
+        destructive_gate: true,
+        statements: [],
+        reasons
+      },
+      hasContractMigration: true,
+      destructiveGate: true,
+      requiresExpandApproval: false,
+      reasons
+    };
+  }
+
+  const loadedFiles: Array<{ path: string; sql: string }> = [];
+  for (const entry of matchedFiles) {
+    const fullPath = path.join(options.worktreePath, entry.path);
+    const sqlText = await fs.readFile(fullPath, "utf8");
+    loadedFiles.push({ path: entry.path, sql: sqlText });
+  }
+
+  const classification = classifySqlMigrations(loadedFiles);
+  return {
+    files: matchedFiles.map((f) => f.path),
+    hasMigrations: true,
+    classification,
+    hasContractMigration: classification.has_contract_migration,
+    destructiveGate: classification.destructive_gate,
+    requiresExpandApproval: classification.safe,
+    reasons: classification.reasons
+  };
+}
+
+/**
+ * Strictly checks rollback compatibility via async `git merge-base --is-ancestor`.
+ * Fail-closed when hasContractMigration is true, SHAs are missing/invalid, or commit is unknown.
+ */
+export async function isRollbackCompatible(
+  repoPath: string,
+  minCompatibleRollbackSha: string | null | undefined,
+  rollbackTargetSha: string | null | undefined,
+  hasContractMigration: boolean
+): Promise<boolean> {
+  if (hasContractMigration) {
+    return false;
+  }
+  const minSha = (minCompatibleRollbackSha ?? "").trim();
+  const targetSha = (rollbackTargetSha ?? "").trim();
+  if (!GIT_SHA_RE.test(minSha) || !GIT_SHA_RE.test(targetSha)) {
+    return false;
+  }
+
+  const res = await runGit(repoPath, ["merge-base", "--is-ancestor", minSha, targetSha], {
+    allowFailure: true
+  });
+  return res.exitCode === 0;
+}
+
+/**
+ * Neutral open-source ShellProdAdapter using the SHIPQUEUE_OUTPUT file protocol.
+ * Strictly async (0 spawnSync), never trusts stdout for status markers.
+ */
+export class ShellProdAdapter {
+  async runShip(options: {
+    scriptPath: string;
+    expectedSha256?: string;
+    worktreePath: string;
+    headCommitSha: string;
+    baseTrunkSha?: string | null;
+    baseRef: string;
+    runId: string;
+    projectSlug: string;
+    migrationsApplied?: boolean;
+    extraEnv?: Record<string, string>;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }): Promise<ShellProdShipOutcome> {
+    const outputHandle = await createStepOutputFile("sq-ship-out-");
+    try {
+      const env: NodeJS.ProcessEnv = {
+        SHIPQUEUE_OUTPUT: outputHandle.filePath,
+        SHIPQUEUE_WORKTREE_PATH: options.worktreePath,
+        SHIPQUEUE_HEAD_COMMIT_SHA: options.headCommitSha,
+        SHIPQUEUE_BASE_TRUNK_SHA: options.baseTrunkSha ?? "",
+        SHIPQUEUE_BASE_REF: options.baseRef,
+        SHIPQUEUE_RUN_ID: options.runId,
+        SHIPQUEUE_PROJECT_SLUG: options.projectSlug,
+        ...(options.migrationsApplied ? { SHIPQUEUE_MIGRATIONS_APPLIED: "1" } : {}),
+        ...(options.extraEnv ?? {})
+      };
+
+      const cmdRes = await runTrustedCommand({
+        scriptPath: options.scriptPath,
+        args: [options.worktreePath, options.headCommitSha],
+        cwd: path.dirname(options.scriptPath),
+        expectedSha256: options.expectedSha256,
+        worktreePathToExclude: options.worktreePath,
+        timeoutMs: options.timeoutMs ?? 900_000,
+        signal: options.signal,
+        env
+      });
+
+      const output = await readShipQueueOutputFile(outputHandle.filePath);
+      const deployStarted = isDeployStartedFlag(output);
+      const rollbackTargetSha = output.ROLLBACK_TARGET?.trim() || undefined;
+      const reason = output.REASON?.trim() || "";
+
+      if (cmdRes.exitCode === 0 && output.STATUS === "ok") {
+        return {
+          outcome: "ok",
+          rollbackTargetSha,
+          deployStarted,
+          output,
+          stdout: cmdRes.stdout,
+          stderr: cmdRes.stderr,
+          exitCode: 0
+        };
+      }
+
+      if (cmdRes.exitCode === 4 && reason === "ship_lock_busy") {
+        return {
+          outcome: "busy",
+          reason: "ship_lock_busy",
+          deployStarted,
+          output,
+          stdout: cmdRes.stdout,
+          stderr: cmdRes.stderr,
+          exitCode: 4
+        };
+      }
+
+      if (cmdRes.exitCode === 5) {
+        return {
+          outcome: "migration_required",
+          reason: reason || "migration_required",
+          deployStarted,
+          output,
+          stdout: cmdRes.stdout,
+          stderr: cmdRes.stderr,
+          exitCode: 5
+        };
+      }
+
+      const unknownReason =
+        cmdRes.exitCode === 0
+          ? "SHIPQUEUE_OUTPUT missing explicit STATUS=ok (stdout is never trusted)"
+          : reason ||
+            (cmdRes.timedOut
+              ? "ship_cmd timed out"
+              : `ship_cmd exited with code=${String(cmdRes.exitCode)} signal=${String(cmdRes.signal)}`);
+
+      return {
+        outcome: "unknown",
+        reason: unknownReason,
+        deployStarted,
+        rollbackTargetSha,
+        output,
+        stdout: cmdRes.stdout,
+        stderr: cmdRes.stderr,
+        exitCode: cmdRes.exitCode
+      };
+    } catch (err) {
+      const output = await readShipQueueOutputFile(outputHandle.filePath);
+      return {
+        outcome: "unknown",
+        reason: err instanceof Error ? err.message : String(err),
+        deployStarted: isDeployStartedFlag(output),
+        rollbackTargetSha: output.ROLLBACK_TARGET?.trim() || undefined,
+        output,
+        stdout: "",
+        stderr: "",
+        exitCode: null
+      };
+    } finally {
+      await outputHandle.cleanup();
+    }
+  }
+
+  async runMigrate(options: {
+    scriptPath: string;
+    expectedSha256?: string;
+    worktreePath: string;
+    headCommitSha: string;
+    migrationFiles: readonly string[];
+    runId: string;
+    projectSlug: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }): Promise<
+    | { ok: true; output: ShipQueueOutputData }
+    | {
+        ok: false;
+        reason: string;
+        deployStarted: boolean;
+        output: ShipQueueOutputData;
+        exitCode: number | null;
+      }
+  > {
+    const outputHandle = await createStepOutputFile("sq-migrate-out-");
+    try {
+      const cmdRes = await runTrustedCommand({
+        scriptPath: options.scriptPath,
+        args: [options.worktreePath, options.headCommitSha],
+        cwd: path.dirname(options.scriptPath),
+        expectedSha256: options.expectedSha256,
+        worktreePathToExclude: options.worktreePath,
+        timeoutMs: options.timeoutMs ?? 600_000,
+        signal: options.signal,
+        env: {
+          SHIPQUEUE_OUTPUT: outputHandle.filePath,
+          SHIPQUEUE_WORKTREE_PATH: options.worktreePath,
+          SHIPQUEUE_HEAD_COMMIT_SHA: options.headCommitSha,
+          SHIPQUEUE_MIGRATION_FILES: options.migrationFiles.join("\n"),
+          SHIPQUEUE_RUN_ID: options.runId,
+          SHIPQUEUE_PROJECT_SLUG: options.projectSlug
+        }
+      });
+
+      const output = await readShipQueueOutputFile(outputHandle.filePath);
+      if (cmdRes.exitCode === 0 && output.STATUS === "ok") {
+        return { ok: true, output };
+      }
+      return {
+        ok: false,
+        reason:
+          output.REASON?.trim() ||
+          (cmdRes.exitCode === 0
+            ? "migrate_cmd missing STATUS=ok in SHIPQUEUE_OUTPUT"
+            : `migrate_cmd exited with ${String(cmdRes.exitCode)}`),
+        deployStarted: isDeployStartedFlag(output),
+        output,
+        exitCode: cmdRes.exitCode
+      };
+    } catch (err) {
+      const output = await readShipQueueOutputFile(outputHandle.filePath);
+      return {
+        ok: false,
+        reason: err instanceof Error ? err.message : String(err),
+        deployStarted: isDeployStartedFlag(output),
+        output,
+        exitCode: null
+      };
+    } finally {
+      await outputHandle.cleanup();
+    }
+  }
+
+  async runPostShip(options: {
+    scriptPath: string;
+    expectedSha256?: string;
+    worktreePath: string;
+    headCommitSha: string;
+    runId: string;
+    projectSlug: string;
+    rollbackTargetSha?: string | null;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }): Promise<{ ok: true; output: ShipQueueOutputData } | { ok: false; warning: string }> {
+    const outputHandle = await createStepOutputFile("sq-postship-out-");
+    try {
+      const cmdRes = await runTrustedCommand({
+        scriptPath: options.scriptPath,
+        args: [options.worktreePath, options.headCommitSha],
+        cwd: path.dirname(options.scriptPath),
+        expectedSha256: options.expectedSha256,
+        worktreePathToExclude: options.worktreePath,
+        timeoutMs: options.timeoutMs ?? 300_000,
+        signal: options.signal,
+        env: {
+          SHIPQUEUE_OUTPUT: outputHandle.filePath,
+          SHIPQUEUE_WORKTREE_PATH: options.worktreePath,
+          SHIPQUEUE_HEAD_COMMIT_SHA: options.headCommitSha,
+          SHIPQUEUE_RUN_ID: options.runId,
+          SHIPQUEUE_PROJECT_SLUG: options.projectSlug,
+          SHIPQUEUE_ROLLBACK_TARGET: options.rollbackTargetSha ?? ""
+        }
+      });
+      const output = await readShipQueueOutputFile(outputHandle.filePath);
+      if (cmdRes.exitCode === 0) {
+        return { ok: true, output };
+      }
+      return {
+        ok: false,
+        warning: `post_ship_cmd exited with ${String(cmdRes.exitCode)}: ${cmdRes.stderr.trim().slice(0, 300)}`
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        warning: `post_ship_cmd error: ${err instanceof Error ? err.message : String(err)}`
+      };
+    } finally {
+      await outputHandle.cleanup();
+    }
+  }
+}
+
+export interface ExecuteShipFlowInput {
+  apiClient: RunnerApiClient;
+  prodAdapter?: ShellProdAdapter;
+  project: PublicProjectDto;
+  pkg: PublicPackageDto;
+  run: PublicRunDto;
+  projectConfig: ProjectConfig;
+  worktreePath: string;
+  ownerApprovedExpandMigrations?: boolean;
+  migrationPathRegexes?: readonly RegExp[];
+  redactor?: SecretRedactor;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  beforePostShipHook?: () => Promise<void>;
+}
+
+export type ExecuteShipFlowResult =
+  | {
+      outcome: "shipped";
+      status: "SHIPPED";
+      rollbackTargetSha?: string;
+      postShipWarning?: string;
+    }
+  | {
+      outcome: "conflict_blocked";
+      status: "CONFLICT_BLOCKED";
+      latestBaseSha: string;
+      stderr: string;
+    }
+  | {
+      outcome: "rebased_needs_reverify";
+      status: "VERIFYING";
+      newHeadCommitSha: string;
+      newBaseTrunkSha: string;
+    }
+  | {
+      outcome: "awaiting_owner_migration";
+      status: "AWAITING_OWNER_MIGRATION";
+      migrationFiles: string[];
+    }
+  | {
+      outcome: "contract_migration_blocked";
+      status: "BLOCKED";
+      migrationFiles: string[];
+      reasons: string[];
+    }
+  | {
+      outcome: "ship_lock_busy";
+      status: "SHIP_LOCK_BUSY";
+      reason: string;
+    }
+  | {
+      outcome: "deploy_unknown";
+      status: "DEPLOY_UNKNOWN";
+      deployStarted: boolean;
+      rollbackTargetSha?: string;
+      reason: string;
+    };
+
+/**
+ * Orchestrates production shipping:
+ * 1. Checks base_ref drift against base_trunk_sha (rebase -> CONFLICT_BLOCKED or re-verify).
+ * 2. Analyzes pending SQL migrations (expand -> AWAITING_OWNER_MIGRATION -> migrate_cmd; contract -> blocked).
+ * 3. Runs trusted ship_cmd via ShellProdAdapter.
+ * 4. Calls completeShip (single SQL transaction: SHIPPED + active_staging_run_id = NULL).
+ * 5. Runs post_ship_cmd as a separate recoverable post-step (never rolls back SHIPPED or re-locks staging).
+ */
+export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<ExecuteShipFlowResult> {
+  const adapter = input.prodAdapter ?? new ShellProdAdapter();
+  const redactor = input.redactor ?? new SecretRedactor();
+
+  // 1. Check base_ref drift against base_trunk_sha
+  if (input.projectConfig.has_remote) {
+    await runGit(input.projectConfig.repo_path, ["fetch", "--prune", "origin"], {
+      allowFailure: true
+    });
+  }
+
+  const latestBaseSha = await getRefSha(
+    input.projectConfig.repo_path,
+    input.projectConfig.base_ref
+  );
+
+  if (input.run.base_trunk_sha && latestBaseSha !== input.run.base_trunk_sha) {
+    const rebased = await rebaseOntoBase(input.worktreePath, input.projectConfig.base_ref);
+    if (!rebased.ok) {
+      const safeStderr = redactor.redactString(rebased.stderr);
+      await input.apiClient.appendEvent({
+        run_id: input.run.id,
+        project_id: input.project.id,
+        event_type: "ship.rebase.conflict",
+        level: "error",
+        message: `Rebase conflict onto ${input.projectConfig.base_ref} during ship`,
+        payload_json: { latest_base_sha: latestBaseSha, stderr: safeStderr }
+      });
+      await input.apiClient.transition({
+        run_id: input.run.id,
+        to_status: "CONFLICT_BLOCKED",
+        head_commit_sha: input.run.head_commit_sha,
+        base_trunk_sha: latestBaseSha,
+        reason: "REBASE_CONFLICT_ON_SHIP"
+      });
+      return {
+        outcome: "conflict_blocked",
+        status: "CONFLICT_BLOCKED",
+        latestBaseSha,
+        stderr: safeStderr
+      };
+    }
+
+    await input.apiClient.appendEvent({
+      run_id: input.run.id,
+      project_id: input.project.id,
+      event_type: "ship.rebased.reverify_required",
+      level: "warn",
+      message: `Trunk ${input.projectConfig.base_ref} moved; clean rebase requires re-running VERIFYING/PREMERGE/STAGING`,
+      payload_json: {
+        previous_base_sha: input.run.base_trunk_sha,
+        new_base_sha: latestBaseSha,
+        new_head_sha: rebased.headSha
+      }
+    });
+    await input.apiClient.transition({
+      run_id: input.run.id,
+      to_status: "VERIFYING",
+      head_commit_sha: rebased.headSha,
+      base_trunk_sha: latestBaseSha,
+      reason: "REBASED_NEEDS_REVERIFY"
+    });
+    return {
+      outcome: "rebased_needs_reverify",
+      status: "VERIFYING",
+      newHeadCommitSha: rebased.headSha,
+      newBaseTrunkSha: latestBaseSha
+    };
+  }
+
+  // 2. Analyze pending SQL migrations via @shipqueue/contracts ddl-allowlist
+  const migrationAnalysis = await analyzePendingMigrations({
+    worktreePath: input.worktreePath,
+    baseRef: input.projectConfig.base_ref,
+    migrationPathRegexes: input.migrationPathRegexes
+  });
+
+  if (migrationAnalysis.hasContractMigration || input.run.has_contract_migration) {
+    const reasons =
+      migrationAnalysis.reasons.length > 0
+        ? migrationAnalysis.reasons
+        : ["Run flagged with has_contract_migration=true (manual runbook required)"];
+    await input.apiClient.appendEvent({
+      run_id: input.run.id,
+      project_id: input.project.id,
+      event_type: "ship.contract_migration.blocked",
+      level: "error",
+      message: "Contract SQL migration detected; auto migrate_cmd and simple rollback are blocked",
+      payload_json: { files: migrationAnalysis.files, reasons }
+    });
+    if (input.run.status !== "BLOCKED") {
+      await input.apiClient.transition({
+        run_id: input.run.id,
+        to_status: "BLOCKED",
+        has_contract_migration: true,
+        reason: `CONTRACT_MIGRATION_MANUAL_ONLY: ${reasons.join("; ")}`
+      });
+    }
+    return {
+      outcome: "contract_migration_blocked",
+      status: "BLOCKED",
+      migrationFiles: migrationAnalysis.files,
+      reasons
+    };
+  }
+
+  let migrationsApplied = false;
+  if (migrationAnalysis.requiresExpandApproval) {
+    if (!input.ownerApprovedExpandMigrations) {
+      await input.apiClient.appendEvent({
+        run_id: input.run.id,
+        project_id: input.project.id,
+        event_type: "ship.expand_migration.awaiting_owner",
+        level: "info",
+        message: `Safe expand SQL migrations detected: ${migrationAnalysis.files.join(", ")}`,
+        payload_json: { files: migrationAnalysis.files }
+      });
+      if (input.run.status !== "AWAITING_OWNER_MIGRATION") {
+        await input.apiClient.transition({
+          run_id: input.run.id,
+          to_status: "AWAITING_OWNER_MIGRATION",
+          has_contract_migration: false,
+          checkpoint: {
+            step_key: "expand_migrations",
+            commit_sha: input.run.head_commit_sha,
+            payload_json: { files: migrationAnalysis.files }
+          }
+        });
+      }
+      return {
+        outcome: "awaiting_owner_migration",
+        status: "AWAITING_OWNER_MIGRATION",
+        migrationFiles: migrationAnalysis.files
+      };
+    }
+
+    const migrateCmd = input.projectConfig.trusted_scripts?.migrate_cmd;
+    if (!migrateCmd) {
+      await input.apiClient.transition({
+        run_id: input.run.id,
+        to_status: "DEPLOY_UNKNOWN",
+        reason: "MIGRATE_CMD_NOT_CONFIGURED"
+      });
+      return {
+        outcome: "deploy_unknown",
+        status: "DEPLOY_UNKNOWN",
+        deployStarted: false,
+        reason: "MIGRATE_CMD_NOT_CONFIGURED"
+      };
+    }
+
+    const migRes = await adapter.runMigrate({
+      scriptPath: migrateCmd,
+      expectedSha256: input.projectConfig.trusted_scripts?.migrate_cmd_sha256,
+      worktreePath: input.worktreePath,
+      headCommitSha: input.run.head_commit_sha ?? latestBaseSha,
+      migrationFiles: migrationAnalysis.files,
+      runId: input.run.id,
+      projectSlug: input.project.slug,
+      timeoutMs: input.timeoutMs,
+      signal: input.signal
+    });
+
+    if (!migRes.ok) {
+      const safeReason = redactor.redactString(migRes.reason);
+      await input.apiClient.appendEvent({
+        run_id: input.run.id,
+        project_id: input.project.id,
+        event_type: "ship.migrate.failed",
+        level: "error",
+        message: safeReason
+      });
+      await input.apiClient.transition({
+        run_id: input.run.id,
+        to_status: "DEPLOY_UNKNOWN",
+        reason: safeReason
+      });
+      return {
+        outcome: "deploy_unknown",
+        status: "DEPLOY_UNKNOWN",
+        deployStarted: migRes.deployStarted,
+        reason: safeReason
+      };
+    }
+    migrationsApplied = true;
+  }
+
+  // 3. Run trusted ship_cmd via ShellProdAdapter
+  const shipCmd = input.projectConfig.trusted_scripts?.ship_cmd;
+  if (!shipCmd) {
+    await input.apiClient.transition({
+      run_id: input.run.id,
+      to_status: "DEPLOY_UNKNOWN",
+      reason: "SHIP_CMD_NOT_CONFIGURED"
+    });
+    return {
+      outcome: "deploy_unknown",
+      status: "DEPLOY_UNKNOWN",
+      deployStarted: false,
+      reason: "SHIP_CMD_NOT_CONFIGURED"
+    };
+  }
+
+  const headCommitSha = input.run.head_commit_sha ?? latestBaseSha;
+  const shipRes = await adapter.runShip({
+    scriptPath: shipCmd,
+    expectedSha256: input.projectConfig.trusted_scripts?.ship_cmd_sha256,
+    worktreePath: input.worktreePath,
+    headCommitSha,
+    baseTrunkSha: input.run.base_trunk_sha ?? latestBaseSha,
+    baseRef: input.projectConfig.base_ref,
+    runId: input.run.id,
+    projectSlug: input.project.slug,
+    migrationsApplied,
+    timeoutMs: input.timeoutMs,
+    signal: input.signal
+  });
+
+  if (shipRes.outcome === "busy") {
+    await input.apiClient.appendEvent({
+      run_id: input.run.id,
+      project_id: input.project.id,
+      event_type: "ship.lock_busy",
+      level: "warn",
+      message: `Ship lock is busy: ${shipRes.reason}`
+    });
+    await input.apiClient.transition({
+      run_id: input.run.id,
+      to_status: "SHIP_LOCK_BUSY",
+      reason: shipRes.reason
+    });
+    return {
+      outcome: "ship_lock_busy",
+      status: "SHIP_LOCK_BUSY",
+      reason: shipRes.reason
+    };
+  }
+
+  if (shipRes.outcome === "migration_required") {
+    await input.apiClient.appendEvent({
+      run_id: input.run.id,
+      project_id: input.project.id,
+      event_type: "ship.migration_required",
+      level: "warn",
+      message: `ship_cmd signaled migration_required (exit 5): ${shipRes.reason}`
+    });
+    await input.apiClient.transition({
+      run_id: input.run.id,
+      to_status: "AWAITING_OWNER_MIGRATION",
+      has_contract_migration: false,
+      reason: shipRes.reason
+    });
+    return {
+      outcome: "awaiting_owner_migration",
+      status: "AWAITING_OWNER_MIGRATION",
+      migrationFiles: migrationAnalysis.files
+    };
+  }
+
+  if (shipRes.outcome === "unknown") {
+    const safeReason = redactor.redactString(shipRes.reason);
+    await input.apiClient.appendEvent({
+      run_id: input.run.id,
+      project_id: input.project.id,
+      event_type: "ship.deploy_unknown",
+      level: "error",
+      message: `Production deploy outcome unknown (never auto-retried): ${safeReason}`,
+      payload_json: {
+        deploy_started: shipRes.deployStarted,
+        rollback_target_sha: shipRes.rollbackTargetSha ?? null
+      }
+    });
+    await input.apiClient.transition({
+      run_id: input.run.id,
+      to_status: "DEPLOY_UNKNOWN",
+      rollback_target_sha: shipRes.rollbackTargetSha ?? null,
+      reason: safeReason
+    });
+    return {
+      outcome: "deploy_unknown",
+      status: "DEPLOY_UNKNOWN",
+      deployStarted: shipRes.deployStarted,
+      rollbackTargetSha: shipRes.rollbackTargetSha,
+      reason: safeReason
+    };
+  }
+
+  // 4. Atomic SQL transaction: SHIPPED + release active_staging_run_id = NULL
+  await input.apiClient.completeShip({
+    run_id: input.run.id,
+    project_id: input.project.id,
+    package_id: input.pkg.id,
+    rollback_target_sha: shipRes.rollbackTargetSha ?? null
+  });
+
+  // 5. Independent recoverable post_ship_cmd: crash or failure NEVER rolls back SHIPPED or re-locks staging
+  let postShipWarning: string | undefined;
+  try {
+    if (input.beforePostShipHook) {
+      await input.beforePostShipHook();
+    }
+    const postShipCmd = input.projectConfig.trusted_scripts?.post_ship_cmd;
+    if (postShipCmd) {
+      const postRes = await adapter.runPostShip({
+        scriptPath: postShipCmd,
+        expectedSha256: input.projectConfig.trusted_scripts?.post_ship_cmd_sha256,
+        worktreePath: input.worktreePath,
+        headCommitSha,
+        runId: input.run.id,
+        projectSlug: input.project.slug,
+        rollbackTargetSha: shipRes.rollbackTargetSha ?? null,
+        timeoutMs: input.timeoutMs,
+        signal: input.signal
+      });
+      if (!postRes.ok) {
+        postShipWarning = redactor.redactString(postRes.warning);
+      }
+    }
+  } catch (err) {
+    postShipWarning = redactor.redactString(
+      `post_ship_cmd interrupted after SHIPPED commit: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  if (postShipWarning) {
+    await input.apiClient
+      .appendEvent({
+        run_id: input.run.id,
+        project_id: input.project.id,
+        event_type: "ship.post_ship.warning",
+        level: "warn",
+        message: postShipWarning
+      })
+      .catch(() => undefined);
+  }
+
+  return {
+    outcome: "shipped",
+    status: "SHIPPED",
+    rollbackTargetSha: shipRes.rollbackTargetSha,
+    postShipWarning
+  };
+}

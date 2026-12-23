@@ -1,6 +1,8 @@
+import crypto from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import {
   canTransition,
+  defaultSecretRedactor,
   importPackagesPayloadSchema,
   isPremergeGreen,
   isStagingLockReleasedOnTransition,
@@ -21,11 +23,27 @@ import {
   releaseStagingLock,
   revisionDrafts,
   runs,
+  stepCheckpoints,
   type ShipQueueDb
 } from "@shipqueue/db";
 import { z } from "zod";
 
 const DESTRUCTIVE_MARKER_RE = /\b(?:DROP|IRREVERSIBLE)\b|НЕОБРАТИМ/iu;
+const DESTRUCTIVE_SHIP_NONCE_STEP_KEY = "destructive_ship_nonce";
+const DESTRUCTIVE_SHIP_NONCE_TTL_MS = 120_000;
+
+function sha256Hex(value: string): string {
+  return crypto.createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function timingSafeEqualHex(aHex: string, bHex: string): boolean {
+  if (!/^[0-9a-f]+$/i.test(aHex) || !/^[0-9a-f]+$/i.test(bHex) || aHex.length !== bHex.length) {
+    return false;
+  }
+  const a = Buffer.from(aHex, "hex");
+  const b = Buffer.from(bHex, "hex");
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 
 export const registerProjectBodySchema = z
   .object({
@@ -54,7 +72,12 @@ export const decideActionSchema = z.enum([
   "approve_protected_paths",
   "retry",
   "rescope_restart",
-  "request_revision"
+  "request_revision",
+  "ship",
+  "apply_expand_migrations",
+  "mark_shipped",
+  "submit_owner_input",
+  "rollback"
 ]);
 
 export const decideRunBodySchema = z
@@ -66,7 +89,11 @@ export const decideRunBodySchema = z
     target_status: packageRunStatusSchema.optional(),
     actor: z.string().trim().min(1).optional(),
     source: z.string().trim().min(1).default("cli"),
-    comment: z.string().nullable().optional()
+    comment: z.string().nullable().optional(),
+    confirm_nonce: z.string().trim().min(1).nullable().optional(),
+    confirm_nonce_expires_at: z.string().trim().min(1).nullable().optional(),
+    requires_expand_migration: z.boolean().optional(),
+    rollback_target_sha: z.string().trim().min(1).nullable().optional()
   })
   .strict();
 
@@ -374,6 +401,17 @@ export async function satisfyExternalGate(
   };
 }
 
+class DecideTransactionAbort extends Error {
+  readonly status: number;
+  readonly body: Record<string, unknown>;
+
+  constructor(status: number, body: Record<string, unknown>) {
+    super(String(body.code ?? "DECIDE_ABORT"));
+    this.status = status;
+    this.body = body;
+  }
+}
+
 export async function decideRun(
   db: ShipQueueDb,
   input: z.infer<typeof decideRunBodySchema>,
@@ -401,7 +439,8 @@ export async function decideRun(
 > {
   const now = new Date();
 
-  return db.transaction(async (tx) => {
+  try {
+    return await db.transaction(async (tx) => {
     const [run] = await tx
       .select()
       .from(runs)
@@ -448,13 +487,16 @@ export async function decideRun(
       };
     }
 
-    if (input.action === "approve_protected_paths" && !input.expected_commit_sha) {
+    if (
+      (input.action === "approve_protected_paths" || input.action === "ship") &&
+      !input.expected_commit_sha
+    ) {
       return {
         ok: false as const,
         status: 400,
         body: {
           code: "COMMIT_SHA_REQUIRED",
-          error: "approve_protected_paths requires expected_commit_sha matching run head_commit_sha"
+          error: `${input.action} requires expected_commit_sha matching run head_commit_sha`
         }
       };
     }
@@ -483,6 +525,237 @@ export async function decideRun(
           }
         };
       }
+    } else if (input.action === "ship") {
+      if (run.status !== "AWAITING_ACCEPTANCE") {
+        return {
+          ok: false as const,
+          status: 400,
+          body: {
+            code: "INVALID_TRANSITION",
+            error: `ship requires AWAITING_ACCEPTANCE status, got ${run.status}`
+          }
+        };
+      }
+      if (run.hasContractMigration) {
+        return {
+          ok: false as const,
+          status: 409,
+          body: {
+            code: "CONTRACT_MIGRATION_MANUAL_ONLY",
+            error: "Cannot auto-ship a run with contract migration; follow the manual runbook"
+          }
+        };
+      }
+      if (!run.stageVerifiedSha || run.stageVerifiedSha !== run.headCommitSha) {
+        return {
+          ok: false as const,
+          status: 409,
+          body: {
+            code: "STAGING_NOT_VERIFIED",
+            error: "Run must have stage_verified_sha matching head_commit_sha before shipping"
+          }
+        };
+      }
+      if (!run.premergeVerdictJson || !isPremergeGreen(run.premergeVerdictJson)) {
+        return {
+          ok: false as const,
+          status: 400,
+          body: {
+            code: "PREMERGE_NOT_GREEN",
+            error: "ship requires a green premerge_verdict_json"
+          }
+        };
+      }
+      const [pkg] = await tx
+        .select({ destructiveGate: packages.destructiveGate })
+        .from(packages)
+        .where(eq(packages.id, run.packageId))
+        .limit(1);
+      if (pkg?.destructiveGate) {
+        const actor = input.actor ?? defaultActor;
+        if (!input.confirm_nonce) {
+          // Server-side cryptographic nonce issuance persisted in step_checkpoints
+          const nonce = crypto.randomBytes(8).toString("hex");
+          const nonceHash = sha256Hex(nonce);
+          const expiresAt = new Date(now.getTime() + DESTRUCTIVE_SHIP_NONCE_TTL_MS).toISOString();
+          await tx
+            .insert(stepCheckpoints)
+            .values({
+              runId: run.id,
+              stepKey: DESTRUCTIVE_SHIP_NONCE_STEP_KEY,
+              commitSha: run.headCommitSha,
+              payloadJson: {
+                nonce_hash: nonceHash,
+                commit_sha: run.headCommitSha,
+                actor,
+                expires_at: expiresAt
+              }
+            })
+            .onConflictDoUpdate({
+              target: [stepCheckpoints.runId, stepCheckpoints.stepKey],
+              set: {
+                commitSha: run.headCommitSha,
+                payloadJson: {
+                  nonce_hash: nonceHash,
+                  commit_sha: run.headCommitSha,
+                  actor,
+                  expires_at: expiresAt
+                }
+              }
+            });
+          return {
+            ok: false as const,
+            status: 409,
+            body: {
+              code: "DESTRUCTIVE_CONFIRMATION_REQUIRED",
+              error: "Destructive gate requires a server-issued 2-step confirm_nonce",
+              confirm_nonce: nonce,
+              expires_at: expiresAt
+            }
+          };
+        }
+
+        // Verify server-stored nonce strictly against server clock (ignoring any client confirm_nonce_expires_at)
+        const [checkpoint] = await tx
+          .select()
+          .from(stepCheckpoints)
+          .where(
+            and(
+              eq(stepCheckpoints.runId, run.id),
+              eq(stepCheckpoints.stepKey, DESTRUCTIVE_SHIP_NONCE_STEP_KEY)
+            )
+          )
+          .for("update");
+
+        const payload = checkpoint?.payloadJson ?? null;
+        const storedHash = typeof payload?.nonce_hash === "string" ? payload.nonce_hash : "";
+        const storedCommitSha = typeof payload?.commit_sha === "string" ? payload.commit_sha : "";
+        const storedActor = typeof payload?.actor === "string" ? payload.actor : "";
+        const storedExpiresAt = typeof payload?.expires_at === "string" ? payload.expires_at : "";
+
+        if (!checkpoint || !storedHash || !storedExpiresAt) {
+          return {
+            ok: false as const,
+            status: 409,
+            body: {
+              code: "DESTRUCTIVE_CONFIRMATION_INVALID",
+              error: "No pending server confirmation nonce found for this run"
+            }
+          };
+        }
+
+        const serverExpiresMs = Date.parse(storedExpiresAt);
+        if (Number.isNaN(serverExpiresMs) || serverExpiresMs < now.getTime()) {
+          await tx
+            .delete(stepCheckpoints)
+            .where(
+              and(
+                eq(stepCheckpoints.runId, run.id),
+                eq(stepCheckpoints.stepKey, DESTRUCTIVE_SHIP_NONCE_STEP_KEY)
+              )
+            );
+          return {
+            ok: false as const,
+            status: 409,
+            body: {
+              code: "DESTRUCTIVE_CONFIRMATION_EXPIRED",
+              error: "Server confirmation nonce has expired"
+            }
+          };
+        }
+
+        const providedHash = sha256Hex(input.confirm_nonce);
+        const hashMatches = timingSafeEqualHex(providedHash, storedHash);
+        if (!hashMatches || storedCommitSha !== run.headCommitSha || storedActor !== actor) {
+          return {
+            ok: false as const,
+            status: 409,
+            body: {
+              code: "DESTRUCTIVE_CONFIRMATION_INVALID",
+              error: "Invalid or mismatched confirmation nonce"
+            }
+          };
+        }
+
+        // Single-use: atomically consume checkpoint inside the same SQL transaction
+        await tx
+          .delete(stepCheckpoints)
+          .where(
+            and(
+              eq(stepCheckpoints.runId, run.id),
+              eq(stepCheckpoints.stepKey, DESTRUCTIVE_SHIP_NONCE_STEP_KEY)
+            )
+          );
+      }
+      targetStatus = input.requires_expand_migration ? "AWAITING_OWNER_MIGRATION" : "SHIPPING";
+    } else if (input.action === "apply_expand_migrations") {
+      if (run.status !== "AWAITING_OWNER_MIGRATION") {
+        return {
+          ok: false as const,
+          status: 400,
+          body: {
+            code: "INVALID_TRANSITION",
+            error: `apply_expand_migrations requires AWAITING_OWNER_MIGRATION status, got ${run.status}`
+          }
+        };
+      }
+      if (run.hasContractMigration) {
+        return {
+          ok: false as const,
+          status: 409,
+          body: {
+            code: "CONTRACT_MIGRATION_MANUAL_ONLY",
+            error: "Contract migrations cannot be auto-applied; follow the manual runbook"
+          }
+        };
+      }
+      targetStatus = "SHIPPING";
+    } else if (input.action === "mark_shipped") {
+      if (run.status !== "DEPLOY_UNKNOWN") {
+        return {
+          ok: false as const,
+          status: 400,
+          body: {
+            code: "INVALID_TRANSITION",
+            error: `mark_shipped requires DEPLOY_UNKNOWN status, got ${run.status}`
+          }
+        };
+      }
+      targetStatus = "SHIPPED";
+    } else if (input.action === "submit_owner_input") {
+      if (run.status !== "AWAITING_OWNER_INPUT") {
+        return {
+          ok: false as const,
+          status: 400,
+          body: {
+            code: "INVALID_TRANSITION",
+            error: `submit_owner_input requires AWAITING_OWNER_INPUT status, got ${run.status}`
+          }
+        };
+      }
+      targetStatus = "AUDITING";
+    } else if (input.action === "rollback") {
+      if (run.status !== "DEPLOY_UNKNOWN") {
+        return {
+          ok: false as const,
+          status: 400,
+          body: {
+            code: "INVALID_TRANSITION",
+            error: `rollback requires DEPLOY_UNKNOWN status, got ${run.status}`
+          }
+        };
+      }
+      if (run.hasContractMigration) {
+        return {
+          ok: false as const,
+          status: 409,
+          body: {
+            code: "ROLLBACK_BLOCKED_CONTRACT_MIGRATION",
+            error: "Simple rollback is blocked because has_contract_migration is true"
+          }
+        };
+      }
+      targetStatus = input.target_status === "BLOCKED" ? "BLOCKED" : "FAILED";
     } else if (input.action !== "release_staging") {
       switch (input.action) {
         case "pause":
@@ -491,20 +764,99 @@ export async function decideRun(
         case "cancel":
           targetStatus = "CANCELLED";
           break;
-        case "approve_protected_paths":
-          targetStatus = input.target_status ?? "VERIFYING";
+        case "approve_protected_paths": {
+          if (run.status !== "BLOCKED") {
+            return {
+              ok: false as const,
+              status: 400,
+              body: {
+                code: "INVALID_TRANSITION",
+                error: `approve_protected_paths requires BLOCKED status, got ${run.status}`
+              }
+            };
+          }
+          const requestedTarget = input.target_status ?? "VERIFYING";
+          if (requestedTarget !== "VERIFYING" && requestedTarget !== "EXECUTING") {
+            return {
+              ok: false as const,
+              status: 400,
+              body: {
+                code: "INVALID_TRANSITION",
+                error: `approve_protected_paths target_status must be VERIFYING or EXECUTING, got ${requestedTarget}`
+              }
+            };
+          }
+          targetStatus = requestedTarget;
           break;
+        }
         case "request_revision":
           targetStatus = "REVISION_QUEUED";
           break;
         case "retry":
-          targetStatus =
-            input.target_status ?? (canTransition(run.status, "QUEUED") ? "QUEUED" : "EXECUTING");
+        case "resume": {
+          if (run.status === "DEPLOY_UNKNOWN") {
+            return {
+              ok: false as const,
+              status: 400,
+              body: {
+                code: "INVALID_TRANSITION",
+                error: "Cannot exit DEPLOY_UNKNOWN via resume/retry; use mark_shipped, rollback, or cancel"
+              }
+            };
+          }
+          if (run.status === "AWAITING_OWNER_MIGRATION") {
+            return {
+              ok: false as const,
+              status: 400,
+              body: {
+                code: "INVALID_TRANSITION",
+                error:
+                  "Cannot exit AWAITING_OWNER_MIGRATION via resume/retry; use apply_expand_migrations or cancel"
+              }
+            };
+          }
+
+          if (input.target_status) {
+            targetStatus = input.target_status;
+          } else if (run.status === "SHIP_LOCK_BUSY") {
+            targetStatus = "SHIPPING";
+          } else if (input.action === "retry") {
+            targetStatus = canTransition(run.status, "QUEUED") ? "QUEUED" : "EXECUTING";
+          } else {
+            targetStatus = canTransition(run.status, "EXECUTING") ? "EXECUTING" : "AUDITING";
+          }
+
+          const isProtectedShipTarget =
+            targetStatus === "SHIPPING" ||
+            targetStatus === "AWAITING_OWNER_MIGRATION" ||
+            targetStatus === "SHIPPED";
+
+          if (isProtectedShipTarget) {
+            const isAllowedBusyRetry =
+              run.status === "SHIP_LOCK_BUSY" && targetStatus === "SHIPPING";
+            if (!isAllowedBusyRetry) {
+              return {
+                ok: false as const,
+                status: 400,
+                body: {
+                  code: "INVALID_TRANSITION",
+                  error: `Cannot transition to ${targetStatus} via ${input.action}; use dedicated ship/migration/mark_shipped action`
+                }
+              };
+            }
+            if (run.hasContractMigration) {
+              return {
+                ok: false as const,
+                status: 409,
+                body: {
+                  code: "CONTRACT_MIGRATION_MANUAL_ONLY",
+                  error: "Cannot resume SHIPPING while has_contract_migration is true"
+                }
+              };
+            }
+          }
           break;
-        case "resume":
-          targetStatus =
-            input.target_status ?? (canTransition(run.status, "EXECUTING") ? "EXECUTING" : "AUDITING");
-          break;
+        }
       }
 
       if (!canTransition(run.status, targetStatus)) {
@@ -532,6 +884,9 @@ export async function decideRun(
       }
     }
 
+    const safeComment =
+      input.comment != null ? defaultSecretRedactor.redactString(input.comment) : null;
+
     const recorded = await recordOwnerDecision(tx as unknown as ShipQueueDb, {
       runId: run.id,
       decisionType: input.action,
@@ -539,7 +894,7 @@ export async function decideRun(
       idempotencyKey: input.idempotency_key,
       actor: input.actor ?? defaultActor,
       source: input.source,
-      comment: input.comment ?? null
+      comment: safeComment
     });
 
     const decisionDto = {
@@ -629,26 +984,85 @@ export async function decideRun(
     if (shouldClearPremerge) {
       runUpdate.premergeVerdictJson = null;
     }
+    if (input.action === "mark_shipped" && input.rollback_target_sha !== undefined) {
+      runUpdate.rollbackTargetSha = input.rollback_target_sha;
+    }
 
-    const [nextRun] = await tx
-      .update(runs)
-      .set(runUpdate)
-      .where(eq(runs.id, run.id))
-      .returning();
+    let nextRun: typeof runs.$inferSelect | undefined;
+    try {
+      if (input.action === "ship") {
+        // Atomic SQL CAS on status='AWAITING_ACCEPTANCE' AND head_commit_sha=$expected
+        const [casUpdated] = await tx
+          .update(runs)
+          .set(runUpdate)
+          .where(
+            and(
+              eq(runs.id, run.id),
+              eq(runs.status, "AWAITING_ACCEPTANCE"),
+              eq(runs.headCommitSha, input.expected_commit_sha!)
+            )
+          )
+          .returning();
+        nextRun = casUpdated;
+        if (!nextRun) {
+          throw new DecideTransactionAbort(409, {
+            code: "CAS_CONFLICT",
+            error: "Run state or head_commit_sha changed concurrently"
+          });
+        }
+      } else {
+        const [updated] = await tx
+          .update(runs)
+          .set(runUpdate)
+          .where(eq(runs.id, run.id))
+          .returning();
+        nextRun = updated;
+      }
+    } catch (err) {
+      if (err instanceof DecideTransactionAbort) throw err;
+      const pgCode =
+        (err as { code?: string; cause?: { code?: string } })?.code ??
+        (err as { cause?: { code?: string } })?.cause?.code;
+      if (pgCode === "23505") {
+        throw new DecideTransactionAbort(409, {
+          code: "PROJECT_SHIPPING_BUSY",
+          error: "Another run in this project is already holding the shipping lock"
+        });
+      }
+      throw err;
+    }
 
     await tx
       .update(packages)
       .set({ status: nextStatus, updatedAt: now })
       .where(eq(packages.id, run.packageId));
 
-    if (input.action === "request_revision" && input.comment) {
+    if (input.action === "submit_owner_input" && safeComment) {
+      await tx
+        .insert(stepCheckpoints)
+        .values({
+          runId: run.id,
+          stepKey: "owner_input",
+          commitSha: run.headCommitSha,
+          payloadJson: { response: safeComment, at: now.toISOString() }
+        })
+        .onConflictDoUpdate({
+          target: [stepCheckpoints.runId, stepCheckpoints.stepKey],
+          set: {
+            commitSha: run.headCommitSha,
+            payloadJson: { response: safeComment, at: now.toISOString() }
+          }
+        });
+    }
+
+    if (input.action === "request_revision" && safeComment) {
       const [existingDraft] = await tx
         .select()
         .from(revisionDrafts)
         .where(eq(revisionDrafts.runId, run.id))
         .limit(1);
       const items = Array.isArray(existingDraft?.itemsJson) ? existingDraft.itemsJson : [];
-      const nextItems = [...items, { type: "text", text: input.comment, at: now.toISOString() }];
+      const nextItems = [...items, { type: "text", text: safeComment, at: now.toISOString() }];
       await tx
         .insert(revisionDrafts)
         .values({
@@ -691,4 +1105,10 @@ export async function decideRun(
       }
     };
   });
+  } catch (err) {
+    if (err instanceof DecideTransactionAbort) {
+      return { ok: false as const, status: err.status, body: err.body };
+    }
+    throw err;
+  }
 }

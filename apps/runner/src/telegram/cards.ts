@@ -1,0 +1,502 @@
+import type {
+  PublicPackageDto,
+  PublicProjectDto,
+  PublicRunDto
+} from "@shipqueue/contracts";
+import type { AcceptanceBrief } from "../deploy/stage-adapter.js";
+import { SecretRedactor } from "../security/redactor.js";
+import type { InlineKeyboardButton, InlineKeyboardMarkup } from "./client.js";
+
+export type CallbackOp =
+  | "sh" // ship (AWAITING_ACCEPTANCE -> SHIPPING)
+  | "cs" // confirm_ship (2nd step destructive_gate with nonce)
+  | "rv" // start revision draft collection
+  | "rs" // submit revision draft to work
+  | "ps" // pause
+  | "cn" // cancel
+  | "mg" // apply_expand_migrations
+  | "rm" // resume / retry step
+  | "rl" // release_staging
+  | "ap" // approve_protected_paths (bound to head_commit_sha)
+  | "rr" // rescope_restart (from NEEDS_RESCOPE)
+  | "ck" // check prod status (DEPLOY_UNKNOWN)
+  | "rb" // rollback image (DEPLOY_UNKNOWN)
+  | "ms" // mark_shipped (DEPLOY_UNKNOWN)
+  | "gt"; // satisfy external gate
+
+export interface CallbackPayload {
+  op: CallbackOp;
+  id: string; // run_id or gate_id UUID
+  sha?: string; // head_commit_sha (encoded as 12-char prefix to fit Telegram's 64-byte limit)
+  nonce?: string; // 16-char confirmation nonce for destructive_gate
+}
+
+export interface RenderedTelegramCard {
+  text: string;
+  replyMarkup: InlineKeyboardMarkup;
+}
+
+const VALID_OPS = new Set<CallbackOp>([
+  "sh",
+  "cs",
+  "rv",
+  "rs",
+  "ps",
+  "cn",
+  "mg",
+  "rm",
+  "rl",
+  "ap",
+  "rr",
+  "ck",
+  "rb",
+  "ms",
+  "gt"
+]);
+
+function compactUuid(uuid: string): string {
+  const cleaned = uuid.replace(/-/g, "").toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(cleaned)) {
+    throw new Error(`Invalid UUID for Telegram callback_data: ${uuid}`);
+  }
+  return cleaned;
+}
+
+function expandUuid(hex32: string): string | null {
+  if (!/^[0-9a-f]{32}$/i.test(hex32)) return null;
+  const h = hex32.toLowerCase();
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+/**
+ * Encodes callback payload strictly within Telegram's 64-byte callback_data limit.
+ * Max length: sq:cs:<32-hex>:<16-hex> = 55 bytes.
+ */
+export function encodeCallbackData(payload: CallbackPayload): string {
+  const compactId = compactUuid(payload.id);
+  let encoded: string;
+  if (payload.op === "cs") {
+    const nonce = (payload.nonce ?? "").trim();
+    if (!/^[0-9a-f]{8,20}$/i.test(nonce)) {
+      throw new Error("Invalid nonce for confirm_ship callback_data");
+    }
+    encoded = `sq:cs:${compactId}:${nonce}`;
+  } else if (payload.op === "sh" || payload.op === "ap") {
+    const shaPrefix = (payload.sha ?? "").trim().toLowerCase().slice(0, 12);
+    if (!/^[0-9a-f]{7,12}$/.test(shaPrefix)) {
+      throw new Error(`Valid commit SHA required for ${payload.op} callback_data`);
+    }
+    encoded = `sq:${payload.op}:${compactId}:${shaPrefix}`;
+  } else {
+    encoded = `sq:${payload.op}:${compactId}`;
+  }
+
+  if (Buffer.byteLength(encoded, "utf8") > 64) {
+    throw new Error(`Encoded Telegram callback_data exceeds 64 bytes: ${encoded.length}`);
+  }
+  return encoded;
+}
+
+export function decodeCallbackData(raw: string): CallbackPayload | null {
+  const parts = raw.trim().split(":");
+  if (parts.length < 3 || parts.length > 4 || parts[0] !== "sq") {
+    return null;
+  }
+  const op = parts[1] as CallbackOp;
+  if (!VALID_OPS.has(op)) {
+    return null;
+  }
+  const id = expandUuid(parts[2] ?? "");
+  if (!id) {
+    return null;
+  }
+  if (op === "cs") {
+    const nonce = parts[3] ?? "";
+    if (!/^[0-9a-f]{8,20}$/i.test(nonce)) return null;
+    return { op, id, nonce };
+  }
+  if (op === "sh" || op === "ap") {
+    const sha = parts[3] ?? "";
+    if (!/^[0-9a-f]{7,12}$/i.test(sha)) return null;
+    return { op, id, sha: sha.toLowerCase() };
+  }
+  if (parts.length !== 3) {
+    return null;
+  }
+  return { op, id };
+}
+
+export interface CardRunBundle {
+  run: PublicRunDto;
+  package: PublicPackageDto;
+  project: PublicProjectDto;
+}
+
+/**
+ * 1. AWAITING_OWNER_INPUT card
+ */
+export function buildOwnerInputCard(
+  input: CardRunBundle & { openQuestions: readonly string[] },
+  redactor: SecretRedactor = new SecretRedactor()
+): RenderedTelegramCard {
+  const questions =
+    input.openQuestions.length > 0
+      ? input.openQuestions.map((q, idx) => `${idx + 1}. ${q}`).join("\n")
+      : "Требуется уточнение владельца по плану.";
+
+  const text = redactor.redactString(
+    [
+      `[${input.project.name}] Нужен ответ владельца - ${input.package.key}: ${input.package.title}`,
+      "",
+      "Вопросы аудита:",
+      questions,
+      "",
+      "Отправьте ответ текстовым сообщением в этот чат - аудит запустится повторно."
+    ].join("\n")
+  );
+
+  return {
+    text,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          { text: "Пауза", callback_data: encodeCallbackData({ op: "ps", id: input.run.id }) },
+          { text: "Отменить", callback_data: encodeCallbackData({ op: "cn", id: input.run.id }) }
+        ]
+      ]
+    }
+  };
+}
+
+/**
+ * 2a. AWAITING_ACCEPTANCE card (Acceptance Brief + buttons bound to run_id + head_commit_sha)
+ */
+export function buildAcceptanceCard(
+  input: CardRunBundle & { brief: AcceptanceBrief },
+  redactor: SecretRedactor = new SecretRedactor()
+): RenderedTelegramCard {
+  const commitSha = input.run.head_commit_sha ?? input.brief.stageVerifiedSha;
+  const rows: InlineKeyboardButton[][] = [
+    [
+      {
+        text: "В прод",
+        callback_data: encodeCallbackData({ op: "sh", id: input.run.id, sha: commitSha })
+      },
+      {
+        text: "Есть правки",
+        callback_data: encodeCallbackData({ op: "rv", id: input.run.id })
+      }
+    ],
+    [
+      { text: "Пауза", callback_data: encodeCallbackData({ op: "ps", id: input.run.id }) },
+      { text: "Отменить", callback_data: encodeCallbackData({ op: "cn", id: input.run.id }) }
+    ]
+  ];
+
+  return {
+    text: redactor.redactString(input.brief.text),
+    replyMarkup: { inline_keyboard: rows }
+  };
+}
+
+/**
+ * 2b. 2-step confirmation card for destructive_gate = true
+ */
+export function buildDestructiveConfirmCard(
+  input: CardRunBundle & { nonce: string; ttlSec: number },
+  redactor: SecretRedactor = new SecretRedactor()
+): RenderedTelegramCard {
+  const shortSha = (input.run.head_commit_sha ?? "unknown").slice(0, 12);
+  const text = redactor.redactString(
+    [
+      `[${input.project.name}] Подтверждение необратимого выката (destructive_gate=true)`,
+      `Пакет: ${input.package.key} - ${input.package.title}`,
+      `Коммит: ${shortSha}`,
+      `Подтверждение действует ${input.ttlSec} сек. Нажмите кнопку ниже, чтобы подтвердить выкат в прод.`
+    ].join("\n")
+  );
+
+  return {
+    text,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          {
+            text: "Подтвердить выкат в прод",
+            callback_data: encodeCallbackData({ op: "cs", id: input.run.id, nonce: input.nonce })
+          }
+        ],
+        [{ text: "Отменить", callback_data: encodeCallbackData({ op: "cn", id: input.run.id }) }]
+      ]
+    }
+  };
+}
+
+/**
+ * 2c. Revision draft collection card
+ */
+export function buildRevisionDraftCard(
+  input: CardRunBundle & { itemCount: number },
+  redactor: SecretRedactor = new SecretRedactor()
+): RenderedTelegramCard {
+  const text = redactor.redactString(
+    [
+      `[${input.project.name}] Режим сбора правок - ${input.package.key}`,
+      `Собрано пунктов в черновике: ${input.itemCount}.`,
+      "Присылайте текстовые сообщения и скриншоты (фото). Черновик сохраняется в БД и переживает рестарт раннера.",
+      "Когда закончите, нажмите «Отправить правки в работу»."
+    ].join("\n")
+  );
+
+  return {
+    text,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          {
+            text: "Отправить правки в работу",
+            callback_data: encodeCallbackData({ op: "rs", id: input.run.id })
+          }
+        ],
+        [{ text: "Отменить", callback_data: encodeCallbackData({ op: "cn", id: input.run.id }) }]
+      ]
+    }
+  };
+}
+
+/**
+ * 3. AWAITING_OWNER_MIGRATION card (strictly NO auto-migrate button when has_contract_migration=true)
+ */
+export function buildOwnerMigrationCard(
+  input: CardRunBundle & { migrationFiles: readonly string[]; reasons?: readonly string[] },
+  redactor: SecretRedactor = new SecretRedactor()
+): RenderedTelegramCard {
+  const fileList =
+    input.migrationFiles.length > 0
+      ? input.migrationFiles.map((f) => `- ${f}`).join("\n")
+      : "- (список файлов не передан)";
+
+  if (input.run.has_contract_migration) {
+    const reasonsText =
+      input.reasons && input.reasons.length > 0
+        ? `\nПричины блокировки:\n${input.reasons.map((r) => `- ${r}`).join("\n")}`
+        : "";
+    const text = redactor.redactString(
+      [
+        `[${input.project.name}] Контрактная SQL-миграция - только ручной runbook`,
+        `Пакет: ${input.package.key} - ${input.package.title}`,
+        "Файлы миграций:",
+        fileList,
+        reasonsText,
+        "",
+        "Автоматическое применение миграций (migrate_cmd) и простой откат ЗАБЛОКИРОВАНЫ. Выполните ручной runbook."
+      ].join("\n")
+    );
+    return {
+      text,
+      replyMarkup: {
+        inline_keyboard: [
+          [{ text: "Отменить", callback_data: encodeCallbackData({ op: "cn", id: input.run.id }) }]
+        ]
+      }
+    };
+  }
+
+  const text = redactor.redactString(
+    [
+      `[${input.project.name}] Подтверждение expand-миграций - ${input.package.key}`,
+      `Пакет: ${input.package.title}`,
+      "Безопасные expand SQL-файлы (прошли ddl-allowlist):",
+      fileList
+    ].join("\n")
+  );
+
+  return {
+    text,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          {
+            text: "Применить expand-миграции и выкатить",
+            callback_data: encodeCallbackData({ op: "mg", id: input.run.id })
+          }
+        ],
+        [{ text: "Отменить", callback_data: encodeCallbackData({ op: "cn", id: input.run.id }) }]
+      ]
+    }
+  };
+}
+
+/**
+ * 4. Attention card for PAUSED_RECOVERY, PAUSED, PAUSED_BUDGET, BLOCKED, CONFLICT_BLOCKED, SHIP_LOCK_BUSY
+ */
+export function buildAttentionCard(
+  input: CardRunBundle & { reason: string; protectedPaths?: readonly string[] },
+  redactor: SecretRedactor = new SecretRedactor()
+): RenderedTelegramCard {
+  const lines = [
+    `[${input.project.name}] Требуется решение владельца (${input.run.status})`,
+    `Пакет: ${input.package.key} - ${input.package.title}`,
+    `Причина: ${input.reason}`
+  ];
+
+  const rows: InlineKeyboardButton[][] = [
+    [
+      {
+        text: "Возобновить / Повторить шаг",
+        callback_data: encodeCallbackData({ op: "rm", id: input.run.id })
+      }
+    ],
+    [
+      {
+        text: "Освободить стенд",
+        callback_data: encodeCallbackData({ op: "rl", id: input.run.id })
+      },
+      {
+        text: "Отменить",
+        callback_data: encodeCallbackData({ op: "cn", id: input.run.id })
+      }
+    ]
+  ];
+
+  if (
+    input.run.status === "BLOCKED" &&
+    input.protectedPaths &&
+    input.protectedPaths.length > 0 &&
+    input.run.head_commit_sha
+  ) {
+    lines.push("");
+    lines.push("Задетые защищённые пути (protected_paths):");
+    for (const p of input.protectedPaths) {
+      lines.push(`- ${p}`);
+    }
+    lines.push(`Коммит: ${input.run.head_commit_sha.slice(0, 12)}`);
+    rows.unshift([
+      {
+        text: "Одобрить protected_paths (approve_protected_paths)",
+        callback_data: encodeCallbackData({
+          op: "ap",
+          id: input.run.id,
+          sha: input.run.head_commit_sha
+        })
+      }
+    ]);
+  }
+
+  return {
+    text: redactor.redactString(lines.join("\n")),
+    replyMarkup: { inline_keyboard: rows }
+  };
+}
+
+/**
+ * 5. NEEDS_RESCOPE card
+ */
+export function buildNeedsRescopeCard(
+  input: CardRunBundle & { reason: string },
+  redactor: SecretRedactor = new SecretRedactor()
+): RenderedTelegramCard {
+  const text = redactor.redactString(
+    [
+      `[${input.project.name}] Требуется пересмотр плана (NEEDS_RESCOPE)`,
+      `Пакет: ${input.package.key} - ${input.package.title}`,
+      `Причина: ${input.reason}`,
+      "Обновите план и перезапустите пакет новым запуском."
+    ].join("\n")
+  );
+
+  return {
+    text,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          {
+            text: "Перезапустить по обновлённому плану",
+            callback_data: encodeCallbackData({ op: "rr", id: input.run.id })
+          }
+        ],
+        [{ text: "Отменить", callback_data: encodeCallbackData({ op: "cn", id: input.run.id }) }]
+      ]
+    }
+  };
+}
+
+/**
+ * 6. DEPLOY_UNKNOWN card (rollback button shown ONLY when !has_contract_migration && rollbackCompatible)
+ */
+export function buildDeployUnknownCard(
+  input: CardRunBundle & { rollbackCompatible: boolean; reason?: string },
+  redactor: SecretRedactor = new SecretRedactor()
+): RenderedTelegramCard {
+  const canRollback = !input.run.has_contract_migration && input.rollbackCompatible;
+  const lines = [
+    `[${input.project.name}] Неизвестный статус прод-выката (DEPLOY_UNKNOWN)`,
+    `Пакет: ${input.package.key} - ${input.package.title}`,
+    input.reason ? `Детали: ${input.reason}` : "Автоповтор отключён. Проверьте состояние прода вручную.",
+    `Откат: ${
+      canRollback
+        ? `доступен (rollback_target=${(input.run.rollback_target_sha ?? "").slice(0, 12)})`
+        : "заблокирован (has_contract_migration или несовместимый rollback_target)"
+    }`
+  ];
+
+  const rows: InlineKeyboardButton[][] = [
+    [
+      {
+        text: "Проверить состояние прода",
+        callback_data: encodeCallbackData({ op: "ck", id: input.run.id })
+      }
+    ]
+  ];
+
+  if (canRollback) {
+    rows.push([
+      {
+        text: "Откатить образ",
+        callback_data: encodeCallbackData({ op: "rb", id: input.run.id })
+      }
+    ]);
+  }
+
+  rows.push([
+    {
+      text: "Пометить выкаченным",
+      callback_data: encodeCallbackData({ op: "ms", id: input.run.id })
+    }
+  ]);
+
+  return {
+    text: redactor.redactString(lines.join("\n")),
+    replyMarkup: { inline_keyboard: rows }
+  };
+}
+
+/**
+ * 7. external_gates card
+ */
+export function buildExternalGateCard(
+  input: { gateId: string; projectName?: string; packageKey: string; label: string },
+  redactor: SecretRedactor = new SecretRedactor()
+): RenderedTelegramCard {
+  const prefix = input.projectName ? `[${input.projectName}] ` : "";
+  const text = redactor.redactString(
+    [
+      `${prefix}Ожидается ручной гейт для пакета ${input.packageKey}`,
+      `Условие: ${input.label}`
+    ].join("\n")
+  );
+
+  return {
+    text,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          {
+            text: "Закрыть гейт",
+            callback_data: encodeCallbackData({ op: "gt", id: input.gateId })
+          }
+        ]
+      ]
+    }
+  };
+}

@@ -36,6 +36,8 @@ export interface TransitionRequest {
   stage_verified_sha?: string | null;
   plan_sha256?: string | null;
   stage_url?: string | null;
+  rollback_target_sha?: string | null;
+  min_compatible_rollback_sha?: string | null;
   premerge_verdict_json?: PremergeVerdict | null;
   has_contract_migration?: boolean;
   phase?: {
@@ -109,14 +111,17 @@ export class HttpRunnerApiClient implements RunnerApiClient {
     this.fetchImpl = options.fetchImpl ?? fetch;
   }
 
-  private async postJson<T>(urlPath: string, body: unknown): Promise<T> {
+  private async requestJson<T>(method: string, urlPath: string, body?: unknown): Promise<T> {
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${this.token}`
+    };
+    if (body !== undefined) {
+      headers["content-type"] = "application/json";
+    }
     const res = await this.fetchImpl(`${this.baseUrl}${urlPath}`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${this.token}`
-      },
-      body: JSON.stringify(body)
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined
     });
 
     const text = await res.text();
@@ -132,6 +137,10 @@ export class HttpRunnerApiClient implements RunnerApiClient {
     }
 
     return parsed as T;
+  }
+
+  private postJson<T>(urlPath: string, body: unknown): Promise<T> {
+    return this.requestJson<T>("POST", urlPath, body);
   }
 
   reconcile(): Promise<ReconcileResponse> {
@@ -181,5 +190,37 @@ export class HttpRunnerApiClient implements RunnerApiClient {
     rollback_target_sha?: string | null;
   }): Promise<{ run_id: string; package_id: string; staging_lock_released: boolean }> {
     return this.postJson("/api/runner/ship-complete", input);
+  }
+
+  getRevisionDraft(query: {
+    run_id?: string;
+    chat_id?: string;
+  }): Promise<{ run_id: string; chat_id: string | null; items: unknown[]; updated_at: string | null }> {
+    const params = new URLSearchParams();
+    if (query.run_id) params.set("run_id", query.run_id);
+    if (query.chat_id) params.set("chat_id", query.chat_id);
+    return this.requestJson("GET", `/api/runner/revision-drafts?${params.toString()}`);
+  }
+
+  putRevisionDraft(input: {
+    run_id: string;
+    chat_id: string;
+    items: unknown[];
+    append?: boolean;
+  }): Promise<{ run_id: string; chat_id: string | null; items: unknown[]; updated_at: string | null }> {
+    return this.requestJson("PUT", "/api/runner/revision-drafts", input);
+  }
+
+  deleteRevisionDraft(runId: string): Promise<{ deleted: boolean; run_id: string }> {
+    const params = new URLSearchParams({ run_id: runId });
+    return this.requestJson("DELETE", `/api/runner/revision-drafts?${params.toString()}`);
+  }
+
+  decideRun(input: Record<string, unknown>): Promise<unknown> {
+    return this.postJson("/api/cli/runs/decide", input);
+  }
+
+  satisfyGate(input: { gate_id: string; satisfied_by?: string }): Promise<unknown> {
+    return this.postJson("/api/cli/gates/satisfy", input);
   }
 }
