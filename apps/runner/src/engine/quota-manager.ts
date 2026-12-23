@@ -1,0 +1,405 @@
+import { parseAgyUsageJson } from "../adapters/agy.js";
+import { resolvePoolFamily, resolvePoolHostEnv, type ProviderPoolConfig } from "../config.js";
+import { SecretRedactor } from "../security/redactor.js";
+import { runInSandbox } from "../security/sandbox.js";
+import type { RunnerApiClient } from "./api-client.js";
+import type { ProviderHealthState } from "./model-router.js";
+import type { QuotaErrorClassification } from "./quota-patterns.js";
+
+export interface QuotaManagerOptions {
+  pools: readonly ProviderPoolConfig[];
+  apiClient?: RunnerApiClient;
+  agentHomeBaseDir?: string;
+  sandboxUser?: string;
+  redactor?: SecretRedactor;
+  hostEnv?: NodeJS.ProcessEnv;
+  runAgyUsage?: (pool: ProviderPoolConfig) => Promise<string>;
+  fetchImpl?: typeof fetch;
+}
+
+export interface PoolProbeOutcome {
+  poolId: string;
+  recovered: boolean;
+  status: ProviderHealthState["status"];
+}
+
+export class QuotaManager {
+  private readonly poolsById: Map<string, ProviderPoolConfig>;
+  private readonly pools: readonly ProviderPoolConfig[];
+  private readonly healthMap = new Map<string, ProviderHealthState>();
+  private readonly apiClient?: RunnerApiClient;
+  private readonly agentHomeBaseDir?: string;
+  private readonly sandboxUser?: string;
+  private readonly redactor: SecretRedactor;
+  private readonly hostEnv: NodeJS.ProcessEnv;
+  private readonly runAgyUsageImpl?: (pool: ProviderPoolConfig) => Promise<string>;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(options: QuotaManagerOptions) {
+    this.pools = [...options.pools];
+    this.poolsById = new Map(this.pools.map((p) => [p.id, p]));
+    this.apiClient = options.apiClient;
+    this.agentHomeBaseDir = options.agentHomeBaseDir;
+    this.sandboxUser = options.sandboxUser;
+    this.redactor = options.redactor ?? new SecretRedactor();
+    this.hostEnv = options.hostEnv ?? process.env;
+    this.runAgyUsageImpl = options.runAgyUsage;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+
+    for (const pool of this.pools) {
+      this.healthMap.set(pool.id, {
+        pool_id: pool.id,
+        adapter: pool.adapter,
+        family: resolvePoolFamily(pool),
+        status: "healthy",
+        cooldown_until: null,
+        remaining_5h_pct: null,
+        remaining_weekly_pct: null,
+        consecutive_failures: 0,
+        last_error: null,
+        last_probe_at: null,
+        probe_requested_at: null
+      });
+    }
+  }
+
+  getHealth(poolId: string): ProviderHealthState | undefined {
+    return this.healthMap.get(poolId);
+  }
+
+  getHealthMap(): ReadonlyMap<string, ProviderHealthState> {
+    return this.healthMap;
+  }
+
+  areAllCloudPoolsExhausted(): boolean {
+    const cloudPools = this.pools.filter((p) => !p.local_fallback);
+    const activeCloud = cloudPools.filter(
+      (p) => (this.healthMap.get(p.id)?.status ?? "healthy") !== "disabled"
+    );
+    return (
+      activeCloud.length > 0 &&
+      activeCloud.every((p) => this.healthMap.get(p.id)?.status === "exhausted")
+    );
+  }
+
+  async syncFromServer(): Promise<void> {
+    if (!this.apiClient?.listProviders) return;
+    const { providers } = await this.apiClient.listProviders();
+    for (const p of providers) {
+      if (!this.poolsById.has(p.pool_id)) continue;
+      this.healthMap.set(p.pool_id, {
+        pool_id: p.pool_id,
+        adapter: p.adapter,
+        family: p.family,
+        status: p.status,
+        cooldown_until: p.cooldown_until,
+        remaining_5h_pct: p.remaining_5h_pct,
+        remaining_weekly_pct: p.remaining_weekly_pct,
+        consecutive_failures: p.consecutive_failures,
+        last_error: p.last_error,
+        last_probe_at: p.last_probe_at,
+        probe_requested_at: p.probe_requested_at
+      });
+    }
+  }
+
+  private async persistHealth(
+    state: ProviderHealthState,
+    clearProbeRequest = false
+  ): Promise<void> {
+    this.healthMap.set(state.pool_id, state);
+    if (!this.apiClient?.upsertProviderHealth) return;
+    await this.apiClient
+      .upsertProviderHealth({
+        pool_id: state.pool_id,
+        adapter: state.adapter,
+        family: state.family,
+        status: state.status,
+        cooldown_until: state.cooldown_until,
+        remaining_5h_pct: state.remaining_5h_pct,
+        remaining_weekly_pct: state.remaining_weekly_pct,
+        consecutive_failures: state.consecutive_failures,
+        last_error: state.last_error,
+        last_probe_at: state.last_probe_at,
+        clear_probe_request: clearProbeRequest
+      })
+      .catch(() => undefined);
+  }
+
+  private async runAgyUsage(pool: ProviderPoolConfig): Promise<string> {
+    if (this.runAgyUsageImpl) {
+      return this.runAgyUsageImpl(pool);
+    }
+    const { env } = resolvePoolHostEnv(pool, this.hostEnv);
+    const res = await runInSandbox({
+      command: pool.binary ?? "agy",
+      args: ["usage", "--json"],
+      cwd: process.cwd(),
+      timeoutMs: 30_000,
+      agentHomeBaseDir: this.agentHomeBaseDir,
+      sandboxUser: this.sandboxUser,
+      extraEnv: env
+    });
+    if (res.exitCode !== 0) {
+      throw new Error(`agy usage --json exited ${res.exitCode}: ${res.stderr.trim()}`);
+    }
+    return res.stdout;
+  }
+
+  async markRateLimited(
+    pool: ProviderPoolConfig,
+    classification: QuotaErrorClassification,
+    rawError: string,
+    now: Date = new Date()
+  ): Promise<ProviderHealthState> {
+    const prev = this.healthMap.get(pool.id);
+    const failures = (prev?.consecutive_failures ?? 0) + 1;
+    let cooldownUntil: string | null = classification.resetAtIso ?? null;
+    let remaining5hPct = prev?.remaining_5h_pct ?? null;
+    let remainingWeeklyPct = prev?.remaining_weekly_pct ?? null;
+    let lastProbeAt = prev?.last_probe_at ?? null;
+
+    if (!cooldownUntil && pool.probe_kind === "agy_usage" && pool.usage_group) {
+      try {
+        const usageOut = await this.runAgyUsage(pool);
+        const parsed = parseAgyUsageJson(usageOut, pool.usage_group, pool.min_quota_pct);
+        remaining5hPct = parsed.remaining5hPct;
+        remainingWeeklyPct = parsed.remainingWeeklyPct;
+        lastProbeAt = now.toISOString();
+        if (parsed.effectiveResetTime) {
+          cooldownUntil = parsed.effectiveResetTime;
+        }
+      } catch {
+        // Fall back to retryAfterSec / exponential backoff
+      }
+    }
+
+    if (!cooldownUntil) {
+      const backoffSec =
+        classification.retryAfterSec ?? Math.min(3600, 60 * 2 ** Math.min(failures - 1, 5));
+      cooldownUntil = new Date(now.getTime() + backoffSec * 1000).toISOString();
+    }
+
+    const next: ProviderHealthState = {
+      pool_id: pool.id,
+      adapter: pool.adapter,
+      family: resolvePoolFamily(pool),
+      status: "cooldown",
+      cooldown_until: cooldownUntil,
+      remaining_5h_pct: remaining5hPct,
+      remaining_weekly_pct: remainingWeeklyPct,
+      consecutive_failures: failures,
+      last_error: this.redactor.redactString(rawError).slice(0, 1000),
+      last_probe_at: lastProbeAt,
+      probe_requested_at: prev?.probe_requested_at ?? null
+    };
+
+    await this.persistHealth(next);
+    return next;
+  }
+
+  async markExhausted(
+    pool: ProviderPoolConfig,
+    rawError: string,
+    now: Date = new Date()
+  ): Promise<ProviderHealthState> {
+    const prev = this.healthMap.get(pool.id);
+    const next: ProviderHealthState = {
+      pool_id: pool.id,
+      adapter: pool.adapter,
+      family: resolvePoolFamily(pool),
+      status: "exhausted",
+      cooldown_until: null,
+      remaining_5h_pct: prev?.remaining_5h_pct ?? null,
+      remaining_weekly_pct: prev?.remaining_weekly_pct ?? null,
+      consecutive_failures: (prev?.consecutive_failures ?? 0) + 1,
+      last_error: this.redactor.redactString(rawError).slice(0, 1000),
+      last_probe_at: now.toISOString(),
+      probe_requested_at: prev?.probe_requested_at ?? null
+    };
+
+    await this.persistHealth(next);
+    return next;
+  }
+
+  async probePool(
+    pool: ProviderPoolConfig,
+    now: Date = new Date()
+  ): Promise<PoolProbeOutcome> {
+    const current = this.healthMap.get(pool.id) ?? {
+      pool_id: pool.id,
+      adapter: pool.adapter,
+      family: resolvePoolFamily(pool),
+      status: "healthy" as const,
+      cooldown_until: null,
+      remaining_5h_pct: null,
+      remaining_weekly_pct: null,
+      consecutive_failures: 0,
+      last_error: null,
+      last_probe_at: null,
+      probe_requested_at: null
+    };
+
+    if (current.status === "disabled") {
+      return { poolId: pool.id, recovered: false, status: "disabled" };
+    }
+
+    const wasUnavailable = current.status !== "healthy";
+
+    if (pool.probe_kind === "agy_usage") {
+      if (!pool.usage_group) {
+        return { poolId: pool.id, recovered: false, status: current.status };
+      }
+      try {
+        const stdout = await this.runAgyUsage(pool);
+        const parsed = parseAgyUsageJson(stdout, pool.usage_group, pool.min_quota_pct);
+        const meetsThreshold = parsed.minPct >= pool.min_quota_pct;
+
+        if (meetsThreshold) {
+          const next: ProviderHealthState = {
+            ...current,
+            status: "healthy",
+            cooldown_until: null,
+            remaining_5h_pct: parsed.remaining5hPct,
+            remaining_weekly_pct: parsed.remainingWeeklyPct,
+            consecutive_failures: 0,
+            last_error: null,
+            last_probe_at: now.toISOString(),
+            probe_requested_at: null
+          };
+          await this.persistHealth(next, true);
+          return { poolId: pool.id, recovered: wasUnavailable, status: "healthy" };
+        }
+
+        const nextStatus = current.status === "exhausted" ? "exhausted" : "cooldown";
+        const next: ProviderHealthState = {
+          ...current,
+          status: nextStatus,
+          cooldown_until:
+            nextStatus === "cooldown"
+              ? (parsed.effectiveResetTime ?? current.cooldown_until)
+              : null,
+          remaining_5h_pct: parsed.remaining5hPct,
+          remaining_weekly_pct: parsed.remainingWeeklyPct,
+          last_probe_at: now.toISOString(),
+          probe_requested_at: null
+        };
+        await this.persistHealth(next, true);
+        return { poolId: pool.id, recovered: false, status: nextStatus };
+      } catch (err) {
+        const next: ProviderHealthState = {
+          ...current,
+          last_error: this.redactor.redactString(
+            err instanceof Error ? err.message : String(err)
+          ),
+          last_probe_at: now.toISOString(),
+          probe_requested_at: null
+        };
+        await this.persistHealth(next, true);
+        return { poolId: pool.id, recovered: false, status: current.status };
+      }
+    }
+
+    if (pool.probe_kind === "http_models") {
+      // Exhausted (402) does not auto-recover on timer
+      if (current.status === "exhausted") {
+        return { poolId: pool.id, recovered: false, status: "exhausted" };
+      }
+      const cooldownTs = current.cooldown_until ? Date.parse(current.cooldown_until) : 0;
+      const cooldownElapsed =
+        !current.cooldown_until || Number.isNaN(cooldownTs) || now.getTime() >= cooldownTs;
+      if (!cooldownElapsed) {
+        return { poolId: pool.id, recovered: false, status: current.status };
+      }
+      if (!pool.probe_url) {
+        return { poolId: pool.id, recovered: false, status: current.status };
+      }
+      try {
+        const res = await this.fetchImpl(pool.probe_url, { method: "GET" });
+        if (res.status === 200) {
+          const next: ProviderHealthState = {
+            ...current,
+            status: "healthy",
+            cooldown_until: null,
+            consecutive_failures: 0,
+            last_error: null,
+            last_probe_at: now.toISOString(),
+            probe_requested_at: null
+          };
+          await this.persistHealth(next, true);
+          return { poolId: pool.id, recovered: wasUnavailable, status: "healthy" };
+        }
+        const next: ProviderHealthState = {
+          ...current,
+          last_error: `HTTP ${res.status} from ${pool.probe_url}`,
+          last_probe_at: now.toISOString(),
+          probe_requested_at: null
+        };
+        await this.persistHealth(next, true);
+        return { poolId: pool.id, recovered: false, status: current.status };
+      } catch (err) {
+        const next: ProviderHealthState = {
+          ...current,
+          last_error: this.redactor.redactString(
+            err instanceof Error ? err.message : String(err)
+          ),
+          last_probe_at: now.toISOString(),
+          probe_requested_at: null
+        };
+        await this.persistHealth(next, true);
+        return { poolId: pool.id, recovered: false, status: current.status };
+      }
+    }
+
+    // probe_kind === "none": exhausted never recovers by timer; cooldown recovers once now >= cooldown_until
+    if (current.status === "exhausted") {
+      return { poolId: pool.id, recovered: false, status: "exhausted" };
+    }
+    if (current.status === "cooldown" && current.cooldown_until) {
+      const ts = Date.parse(current.cooldown_until);
+      if (!Number.isNaN(ts) && now.getTime() >= ts) {
+        const next: ProviderHealthState = {
+          ...current,
+          status: "healthy",
+          cooldown_until: null,
+          consecutive_failures: 0,
+          last_error: null,
+          last_probe_at: now.toISOString(),
+          probe_requested_at: null
+        };
+        await this.persistHealth(next, true);
+        return { poolId: pool.id, recovered: true, status: "healthy" };
+      }
+    }
+
+    return { poolId: pool.id, recovered: false, status: current.status };
+  }
+
+  async probeAll(now: Date = new Date()): Promise<{
+    recoveredPoolIds: string[];
+    allCloudExhausted: boolean;
+  }> {
+    await this.syncFromServer().catch(() => undefined);
+
+    const recoveredPoolIds: string[] = [];
+    for (const pool of this.pools) {
+      const health = this.healthMap.get(pool.id);
+      const shouldProbe =
+        !health ||
+        health.status === "cooldown" ||
+        health.probe_requested_at !== null ||
+        (pool.probe_kind === "agy_usage" && health.last_probe_at === null);
+
+      if (!shouldProbe) continue;
+      const outcome = await this.probePool(pool, now);
+      if (outcome.recovered) {
+        recoveredPoolIds.push(pool.id);
+      }
+    }
+
+    return {
+      recoveredPoolIds,
+      allCloudExhausted: this.areAllCloudPoolsExhausted()
+    };
+  }
+}

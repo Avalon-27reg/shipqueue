@@ -8,6 +8,7 @@ import {
   premergeVerdictSchema,
   toPublicPackageDto,
   toPublicProjectDto,
+  toPublicProviderHealthDto,
   toPublicRunDto,
   WORKING_STATES_FOR_RECOVERY,
   type PackageRunStatus
@@ -19,6 +20,7 @@ import {
   packageDependencies,
   packages,
   projects,
+  providerHealth,
   revisionDrafts,
   runPhases,
   runners,
@@ -205,9 +207,41 @@ export const transitionBodySchema = z
     min_compatible_rollback_sha: z.string().nullable().optional(),
     premerge_verdict_json: premergeVerdictSchema.nullable().optional(),
     has_contract_migration: z.boolean().optional(),
+    resume_at: z.string().datetime({ offset: true }).nullable().optional(),
+    active_pool_id: z.string().trim().min(1).nullable().optional(),
+    active_model: z.string().trim().min(1).nullable().optional(),
+    executor_families_json: z.array(z.string().trim().min(1)).optional(),
+    scope_files_json: z.array(z.string().trim().min(1)).nullable().optional(),
+    tier: z.enum(["standard", "complex"]).optional(),
+    local_eligible: z.boolean().optional(),
     phase: runPhaseInputSchema.optional(),
     checkpoint: stepCheckpointInputSchema.optional(),
     reason: z.string().optional()
+  })
+  .strict();
+
+export const upsertProviderHealthBodySchema = z
+  .object({
+    pool_id: z.string().trim().min(1),
+    adapter: z.string().trim().min(1),
+    family: z.string().trim().min(1),
+    status: z.enum(["healthy", "cooldown", "exhausted", "disabled"]),
+    cooldown_until: z.string().datetime({ offset: true }).nullable().optional(),
+    remaining_5h_pct: z.number().int().min(0).max(100).nullable().optional(),
+    remaining_weekly_pct: z.number().int().min(0).max(100).nullable().optional(),
+    consecutive_failures: z.number().int().min(0).optional(),
+    last_error: z.string().nullable().optional(),
+    last_probe_at: z.string().datetime({ offset: true }).nullable().optional(),
+    clear_probe_request: z.boolean().optional()
+  })
+  .strict();
+
+export const wakeWaitingQuotaBodySchema = z
+  .object({
+    project_slugs: z.array(z.string().trim().min(1)).optional(),
+    recovered_pool_ids: z.array(z.string().trim().min(1)).optional(),
+    base_ref_sha_by_project: z.record(z.string().trim().min(1), z.string().trim().min(1)).optional(),
+    force: z.boolean().optional()
   })
   .strict();
 
@@ -449,6 +483,29 @@ async function fetchClaimExtras(db: ShipQueueDb, runId: string) {
   };
 }
 
+function normalizeScopePath(raw: string): string {
+  let s = raw.trim().replace(/\\/g, "/");
+  while (s.startsWith("./")) {
+    s = s.slice(2);
+  }
+  s = s.replace(/\/{2,}/g, "/");
+  if (s.length > 1 && s.endsWith("/")) {
+    s = s.slice(0, -1);
+  }
+  return s;
+}
+
+function collectNormalizedScopePaths(list: unknown): string[] {
+  if (!Array.isArray(list)) return [];
+  const out: string[] = [];
+  for (const item of list) {
+    if (typeof item !== "string") continue;
+    const norm = normalizeScopePath(item);
+    if (norm) out.push(norm);
+  }
+  return out;
+}
+
 export async function claimNextRun(
   db: ShipQueueDb,
   runnerId: string,
@@ -604,16 +661,35 @@ export async function claimNextRun(
         }
       }
 
+      // Reserve normalized scope_files_json of WAITING_QUOTA runs in this project against conflicting (c) and (d) claims
+      const waitingQuotaScopeRows = await tx
+        .select({ id: runs.id, scopeFilesJson: runs.scopeFilesJson })
+        .from(runs)
+        .where(and(eq(runs.projectId, project.id), eq(runs.status, "WAITING_QUOTA")));
+      const reservedQuotaFiles = new Set<string>();
+      for (const wq of waitingQuotaScopeRows) {
+        for (const norm of collectNormalizedScopePaths(wq.scopeFilesJson)) {
+          reservedQuotaFiles.add(norm);
+        }
+      }
+
       // (c) REVISION_QUEUED runs
-      const [revisionRun] = await tx
+      const revisionCandidates = await tx
         .select()
         .from(runs)
         .where(and(eq(runs.projectId, project.id), eq(runs.status, "REVISION_QUEUED")))
         .orderBy(asc(runs.updatedAt), asc(runs.id))
-        .limit(1)
         .for("update");
 
-      if (revisionRun) {
+      for (const revisionRun of revisionCandidates) {
+        if (
+          reservedQuotaFiles.size > 0 &&
+          collectNormalizedScopePaths(revisionRun.scopeFilesJson).some((f) =>
+            reservedQuotaFiles.has(f)
+          )
+        ) {
+          continue;
+        }
         const [pkg] = await tx
           .select()
           .from(packages)
@@ -672,6 +748,14 @@ export async function claimNextRun(
         ) {
           continue;
         }
+        if (
+          reservedQuotaFiles.size > 0 &&
+          collectNormalizedScopePaths(resumedRun.scopeFilesJson).some((f) =>
+            reservedQuotaFiles.has(f)
+          )
+        ) {
+          continue;
+        }
         const [pkg] = await tx
           .select()
           .from(packages)
@@ -693,9 +777,11 @@ export async function claimNextRun(
           const mode =
             updatedRun.status === "STAGING"
               ? ("stage" as const)
-              : updatedRun.revisionNo > 0
-                ? ("revision" as const)
-                : ("plan" as const);
+              : updatedRun.status === "AUDITING"
+                ? ("plan" as const)
+                : updatedRun.revisionNo > 0
+                  ? ("revision" as const)
+                  : ("plan" as const);
           return {
             run: updatedRun,
             pkg,
@@ -1254,7 +1340,15 @@ export async function transitionRun(
     }
 
     const sameStateMetadataUpdate =
-      run.status === input.to_status && (input.phase !== undefined || input.checkpoint !== undefined);
+      run.status === input.to_status &&
+      (input.phase !== undefined ||
+        input.checkpoint !== undefined ||
+        input.active_pool_id !== undefined ||
+        input.active_model !== undefined ||
+        input.executor_families_json !== undefined ||
+        input.scope_files_json !== undefined ||
+        input.tier !== undefined ||
+        input.local_eligible !== undefined);
 
     if (!sameStateMetadataUpdate && !canTransition(run.status, input.to_status)) {
       return {
@@ -1289,6 +1383,8 @@ export async function transitionRun(
       isWorkingStateForRecovery(input.to_status) || input.to_status === "SHIPPING";
     const releasesLeaseForReclaim =
       OWNER_GATED_OR_TERMINAL_STATES.has(input.to_status) ||
+      input.to_status === "WAITING_QUOTA" ||
+      input.to_status === "WAITING_SCOPE" ||
       (run.status === "SHIPPING" && input.to_status === "VERIFYING");
 
     const runUpdate: Partial<typeof runs.$inferInsert> = {
@@ -1306,6 +1402,25 @@ export async function transitionRun(
       // Entering an active working/shipping state from a waiting state refreshes lease
       runUpdate.leaseExpiresAt = new Date(now.getTime() + DEFAULT_LEASE_TTL_SEC * 1000);
     }
+    if (input.to_status === "WAITING_QUOTA") {
+      runUpdate.quotaOriginStatus = run.status === "WAITING_QUOTA" ? run.quotaOriginStatus : run.status;
+      runUpdate.resumeAt = input.resume_at ? new Date(input.resume_at) : null;
+    } else if (run.status === "WAITING_QUOTA") {
+      runUpdate.quotaOriginStatus = null;
+      runUpdate.resumeAt = null;
+    } else if (input.resume_at !== undefined) {
+      runUpdate.resumeAt = input.resume_at ? new Date(input.resume_at) : null;
+    }
+    if (input.active_pool_id !== undefined) runUpdate.activePoolId = input.active_pool_id;
+    if (input.active_model !== undefined) runUpdate.activeModel = input.active_model;
+    if (input.executor_families_json !== undefined) {
+      runUpdate.executorFamiliesJson = Array.from(
+        new Set(input.executor_families_json.map((f) => f.trim().toLowerCase()).filter(Boolean))
+      );
+    }
+    if (input.scope_files_json !== undefined) runUpdate.scopeFilesJson = input.scope_files_json;
+    if (input.tier !== undefined) runUpdate.tier = input.tier;
+    if (input.local_eligible !== undefined) runUpdate.localEligible = input.local_eligible;
     if (input.head_commit_sha !== undefined) runUpdate.headCommitSha = input.head_commit_sha;
     if (input.base_trunk_sha !== undefined) runUpdate.baseTrunkSha = input.base_trunk_sha;
     if (input.stage_verified_sha !== undefined) {
@@ -1993,4 +2108,270 @@ export async function listPendingCards(
   }
 
   return { cards, pending_gates: pendingGates };
+}
+
+export async function listProviderHealth(db: ShipQueueDb) {
+  const rows = await db.select().from(providerHealth).orderBy(asc(providerHealth.poolId));
+  return rows.map((row) =>
+    toPublicProviderHealthDto(row as unknown as Record<string, unknown>)
+  );
+}
+
+export async function upsertProviderHealth(
+  db: ShipQueueDb,
+  input: z.infer<typeof upsertProviderHealthBodySchema>
+) {
+  const now = new Date();
+  const redactor = getWebSecretRedactor();
+  const safeLastError =
+    input.last_error == null ? null : redactor.redactString(input.last_error).slice(0, 2000);
+
+  const insertValues: typeof providerHealth.$inferInsert = {
+    poolId: input.pool_id,
+    adapter: input.adapter,
+    family: input.family,
+    status: input.status,
+    cooldownUntil: input.cooldown_until ? new Date(input.cooldown_until) : null,
+    remaining5hPct: input.remaining_5h_pct ?? null,
+    remainingWeeklyPct: input.remaining_weekly_pct ?? null,
+    consecutiveFailures: input.consecutive_failures ?? 0,
+    lastError: safeLastError,
+    lastProbeAt: input.last_probe_at ? new Date(input.last_probe_at) : null,
+    probeRequestedAt: null,
+    updatedAt: now
+  };
+
+  const updateSet: Partial<typeof providerHealth.$inferInsert> = {
+    adapter: input.adapter,
+    family: input.family,
+    status: input.status,
+    updatedAt: now
+  };
+  if (input.cooldown_until !== undefined) {
+    updateSet.cooldownUntil = input.cooldown_until ? new Date(input.cooldown_until) : null;
+  }
+  if (input.remaining_5h_pct !== undefined) {
+    updateSet.remaining5hPct = input.remaining_5h_pct;
+  }
+  if (input.remaining_weekly_pct !== undefined) {
+    updateSet.remainingWeeklyPct = input.remaining_weekly_pct;
+  }
+  if (input.consecutive_failures !== undefined) {
+    updateSet.consecutiveFailures = input.consecutive_failures;
+  }
+  if (input.last_error !== undefined) {
+    updateSet.lastError = safeLastError;
+  }
+  if (input.last_probe_at !== undefined) {
+    updateSet.lastProbeAt = input.last_probe_at ? new Date(input.last_probe_at) : null;
+  }
+  if (input.clear_probe_request) {
+    updateSet.probeRequestedAt = null;
+  }
+
+  const [row] = await db
+    .insert(providerHealth)
+    .values(insertValues)
+    .onConflictDoUpdate({
+      target: providerHealth.poolId,
+      set: updateSet
+    })
+    .returning();
+
+  if (!row) {
+    throw new Error(`Failed to upsert provider_health for pool ${input.pool_id}`);
+  }
+
+  return toPublicProviderHealthDto(row as unknown as Record<string, unknown>);
+}
+
+export async function wakeWaitingQuotaRuns(
+  db: ShipQueueDb,
+  input: z.infer<typeof wakeWaitingQuotaBodySchema> = {}
+): Promise<{ woken_run_ids: string[]; re_audit_run_ids: string[] }> {
+  const now = new Date();
+  const hasRecoveredPools = Boolean(input.recovered_pool_ids && input.recovered_pool_ids.length > 0);
+  const wakeAllEligible = Boolean(input.force || hasRecoveredPools);
+
+  return db.transaction(async (tx) => {
+    const projectRows = input.project_slugs?.length
+      ? await tx
+          .select()
+          .from(projects)
+          .where(inArray(projects.slug, input.project_slugs))
+          .orderBy(asc(projects.id))
+      : await tx.select().from(projects).orderBy(asc(projects.id));
+
+    const wokenRunIds: string[] = [];
+    const reAuditRunIds: string[] = [];
+
+    for (const projMeta of projectRows) {
+      // Canonical lock order: projects first, then runs
+      const [project] = await tx
+        .select()
+        .from(projects)
+        .where(eq(projects.id, projMeta.id))
+        .for("update");
+      if (!project) continue;
+
+      const waitingRuns = await tx
+        .select()
+        .from(runs)
+        .where(and(eq(runs.projectId, project.id), eq(runs.status, "WAITING_QUOTA")))
+        .orderBy(asc(runs.updatedAt), asc(runs.id))
+        .for("update");
+
+      const currentBaseSha = input.base_ref_sha_by_project?.[project.slug];
+
+      for (const run of waitingRuns) {
+        // runs with resume_at IS NULL (e.g. exhausted / 402) only wake on explicit force or recovered_pool_ids
+        const resumeReady =
+          wakeAllEligible ||
+          (run.resumeAt !== null && run.resumeAt.getTime() <= now.getTime());
+        if (!resumeReady) continue;
+
+        const trunkMoved = Boolean(
+          currentBaseSha &&
+            run.baseTrunkSha &&
+            run.baseTrunkSha !== currentBaseSha
+        );
+
+        if (trunkMoved) {
+          if (run.revisionNo > 0) {
+            // Revision runs already have owner feedback & feature branch work: never wipe them; block for conflict resolution
+            await tx
+              .update(runs)
+              .set({
+                status: "CONFLICT_BLOCKED",
+                runnerId: null,
+                leaseExpiresAt: null,
+                activePgid: null,
+                quotaOriginStatus: null,
+                resumeAt: null,
+                updatedAt: now
+              })
+              .where(eq(runs.id, run.id));
+
+            await tx
+              .update(packages)
+              .set({ status: "CONFLICT_BLOCKED", updatedAt: now })
+              .where(eq(packages.id, run.packageId));
+
+            await appendRunEventTx(tx, {
+              runId: run.id,
+              projectId: project.id,
+              eventType: "quota.wake.revision_trunk_moved",
+              level: "warn",
+              message: `Moved revision run (revision_no=${run.revisionNo}) from WAITING_QUOTA to CONFLICT_BLOCKED because base_ref moved (${run.baseTrunkSha?.slice(0, 12)} -> ${currentBaseSha?.slice(0, 12)})`,
+              payloadJson: {
+                revision_no: run.revisionNo,
+                previous_base_sha: run.baseTrunkSha,
+                current_base_sha: currentBaseSha,
+                recovered_pool_ids: input.recovered_pool_ids ?? []
+              }
+            });
+
+            wokenRunIds.push(run.id);
+            continue;
+          }
+
+          await tx
+            .update(runs)
+            .set({
+              status: "AUDITING",
+              runnerId: null,
+              leaseExpiresAt: null,
+              activePgid: null,
+              quotaOriginStatus: null,
+              resumeAt: null,
+              baseTrunkSha: null,
+              headCommitSha: null,
+              planSha256: null,
+              premergeVerdictJson: null,
+              scopeFilesJson: null,
+              executorFamiliesJson: [],
+              stageVerifiedSha: null,
+              stageUrl: null,
+              hasContractMigration: false,
+              updatedAt: now
+            })
+            .where(eq(runs.id, run.id));
+
+          await tx
+            .update(packages)
+            .set({ status: "AUDITING", updatedAt: now })
+            .where(eq(packages.id, run.packageId));
+
+          // Clear stale audit and phase:* checkpoints when trunk moved
+          await tx
+            .delete(stepCheckpoints)
+            .where(
+              and(
+                eq(stepCheckpoints.runId, run.id),
+                sql`(${stepCheckpoints.stepKey} = 'audit' OR ${stepCheckpoints.stepKey} LIKE 'phase:%')`
+              )
+            );
+
+          await appendRunEventTx(tx, {
+            runId: run.id,
+            projectId: project.id,
+            eventType: "quota.wake.re_audit",
+            level: "info",
+            message: `Woke from WAITING_QUOTA into AUDITING because base_ref moved (${run.baseTrunkSha?.slice(0, 12)} -> ${currentBaseSha?.slice(0, 12)})`,
+            payloadJson: {
+              previous_base_sha: run.baseTrunkSha,
+              current_base_sha: currentBaseSha,
+              recovered_pool_ids: input.recovered_pool_ids ?? []
+            }
+          });
+
+          wokenRunIds.push(run.id);
+          reAuditRunIds.push(run.id);
+          continue;
+        }
+
+        const originStatus: PackageRunStatus =
+          run.quotaOriginStatus && canTransition("WAITING_QUOTA", run.quotaOriginStatus)
+            ? run.quotaOriginStatus
+            : "EXECUTING";
+
+        await tx
+          .update(runs)
+          .set({
+            status: originStatus,
+            runnerId: null,
+            leaseExpiresAt: null,
+            activePgid: null,
+            quotaOriginStatus: null,
+            resumeAt: null,
+            updatedAt: now
+          })
+          .where(eq(runs.id, run.id));
+
+        await tx
+          .update(packages)
+          .set({ status: originStatus, updatedAt: now })
+          .where(eq(packages.id, run.packageId));
+
+        await appendRunEventTx(tx, {
+          runId: run.id,
+          projectId: project.id,
+          eventType: "quota.wake.resumed",
+          level: "info",
+          message: `Woke from WAITING_QUOTA back to ${originStatus}`,
+          payloadJson: {
+            target_status: originStatus,
+            recovered_pool_ids: input.recovered_pool_ids ?? []
+          }
+        });
+
+        wokenRunIds.push(run.id);
+      }
+    }
+
+    return {
+      woken_run_ids: wokenRunIds,
+      re_audit_run_ids: reAuditRunIds
+    };
+  });
 }

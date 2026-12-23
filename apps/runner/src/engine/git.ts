@@ -210,6 +210,7 @@ export async function createCleanWorktree(params: {
   baseRef: string;
   branchName: string;
   hasRemote: boolean;
+  resetBranch?: boolean;
 }): Promise<{ baseSha: string }> {
   await fs.mkdir(path.dirname(params.worktreePath), { recursive: true });
 
@@ -241,6 +242,18 @@ export async function createCleanWorktree(params: {
       if (resolvedEntry === resolvedRepoPath) continue;
       await cleanupWorktree(params.repoPath, entry.worktreePath).catch(() => undefined);
     }
+  }
+
+  if (params.resetBranch) {
+    await runGit(params.repoPath, [
+      "worktree",
+      "add",
+      "-B",
+      params.branchName,
+      params.worktreePath,
+      baseSha
+    ]);
+    return { baseSha };
   }
 
   // Check if branch already exists (e.g. revision round resuming on feature branch)

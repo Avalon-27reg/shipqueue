@@ -416,3 +416,43 @@ export function parseClaudeJsonOutput(rawStdout: string): ParsedAgentStreamOutpu
 
   return { text: rawStdout };
 }
+
+/**
+ * Parses `agy --output-format json` output into text + token usage.
+ * Falls back cleanly to raw stdout when output is plain text.
+ */
+export function parseAgyJsonOutput(rawStdout: string): ParsedAgentStreamOutput {
+  const trimmed = rawStdout.trim();
+  if (!trimmed) return { text: "" };
+
+  const extractFromObj = (parsed: unknown): ParsedAgentStreamOutput | null => {
+    if (!isPlainObject(parsed) || typeof parsed.response !== "string") return null;
+    const usage = isPlainObject(parsed.usage) ? parsed.usage : null;
+    return {
+      text: parsed.response,
+      inputTokens: usage ? toFiniteNumber(usage.input_tokens) : undefined,
+      outputTokens: usage ? toFiniteNumber(usage.output_tokens) : undefined
+    };
+  };
+
+  try {
+    const direct = extractFromObj(JSON.parse(trimmed));
+    if (direct) return direct;
+  } catch {
+    // Try trailing JSON object / NDJSON lines
+  }
+
+  const lines = trimmed.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = (lines[i] ?? "").trim();
+    if (!line || !line.startsWith("{")) continue;
+    try {
+      const candidate = extractFromObj(JSON.parse(line));
+      if (candidate) return candidate;
+    } catch {
+      continue;
+    }
+  }
+
+  return { text: rawStdout };
+}

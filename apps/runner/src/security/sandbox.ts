@@ -104,11 +104,74 @@ export function buildSanitizedEnv(
 
   if (extraEnv) {
     for (const [k, v] of Object.entries(extraEnv)) {
+      if (k === "AGY_TOKEN_FILE") continue;
       env[k] = v;
     }
   }
 
   return env;
+}
+
+async function prepareAgyTokenSymlink(
+  ephemeralHome: string,
+  agyTokenFile: string,
+  sandboxUser?: string
+): Promise<void> {
+  let tokenStat;
+  try {
+    tokenStat = await fs.stat(agyTokenFile);
+  } catch (err) {
+    throw new Error(
+      `AGY_TOKEN_FILE "${agyTokenFile}" is not accessible: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (!tokenStat.isFile()) {
+    throw new Error(`AGY_TOKEN_FILE "${agyTokenFile}" must be a regular file`);
+  }
+
+  const cliDir = path.join(ephemeralHome, ".gemini", "antigravity-cli");
+  const tokenLink = path.join(cliDir, "antigravity-oauth-token");
+  if (sandboxUser) {
+    const safeUser = validateSandboxUser(sandboxUser);
+    const mk = await runSudoHelper([
+      "-n",
+      "-u",
+      safeUser,
+      "--",
+      "mkdir",
+      "-p",
+      "-m",
+      "0700",
+      "--",
+      cliDir
+    ]);
+    if (mk.exitCode !== 0) {
+      throw new Error(
+        `Failed to create AGY cli dir for ${safeUser}: ${mk.stderr.trim() || `exit ${mk.exitCode}`}`
+      );
+    }
+    const ln = await runSudoHelper([
+      "-n",
+      "-u",
+      safeUser,
+      "--",
+      "ln",
+      "-sfn",
+      "--",
+      agyTokenFile,
+      tokenLink
+    ]);
+    if (ln.exitCode !== 0) {
+      throw new Error(
+        `Failed to symlink AGY_TOKEN_FILE for ${safeUser}: ${ln.stderr.trim() || `exit ${ln.exitCode}`}`
+      );
+    }
+    return;
+  }
+  await fs.mkdir(cliDir, { recursive: true, mode: 0o700 });
+  await fs.chmod(path.join(ephemeralHome, ".gemini"), 0o700).catch(() => undefined);
+  await fs.chmod(cliDir, 0o700).catch(() => undefined);
+  await fs.symlink(agyTokenFile, tokenLink);
 }
 
 export function buildSandboxSpawnSpec(params: {
@@ -293,6 +356,7 @@ export async function runInSandbox(options: SandboxRunOptions): Promise<SandboxR
   const baseDir = options.agentHomeBaseDir ?? os.tmpdir();
   const { ephemeralHome, ownedBySandboxUser } = await createEphemeralAgentHome(baseDir, safeUser);
 
+  const agyTokenFile = options.extraEnv?.AGY_TOKEN_FILE?.trim();
   const sanitizedEnv = buildSanitizedEnv(ephemeralHome, options.extraEnv);
   const killGraceMs = options.killGraceMs ?? 1000;
   const { spawnCmd, spawnArgs } = buildSandboxSpawnSpec({
@@ -303,6 +367,10 @@ export async function runInSandbox(options: SandboxRunOptions): Promise<SandboxR
   });
 
   try {
+    if (agyTokenFile) {
+      await prepareAgyTokenSymlink(ephemeralHome, agyTokenFile, safeUser);
+    }
+
     if (options.signal?.aborted) {
       throw new SandboxAbortedError("Aborted before process spawn", null, "", "");
     }

@@ -4,10 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
-import { ADAPTER_ENV_ALLOWLIST, resolveModelFamily } from "./adapters/types.js";
+import {
+  ADAPTER_ENV_ALLOWLIST,
+  HOST_SECRET_ENV_ALLOWLIST,
+  resolveModelFamily
+} from "./adapters/types.js";
 import { SANDBOX_USER_RE } from "./security/sandbox.js";
 
 const ALLOWED_ADAPTER_ENV_KEY_SET = new Set<string>(ADAPTER_ENV_ALLOWLIST);
+const ALLOWED_HOST_SECRET_ENV_KEY_SET = new Set<string>(HOST_SECRET_ENV_ALLOWLIST);
 
 const adapterEnvEntrySchema = z
   .record(z.string().trim().min(1), z.string().trim().min(1))
@@ -38,6 +43,81 @@ export const modelsConfigSchema = z
     reviewer: modelRoleConfigSchema,
     auditor: modelRoleConfigSchema.optional(),
     premerge: modelRoleConfigSchema.optional()
+  })
+  .strict();
+
+export const providerPoolRoleSchema = z.enum(["implement", "audit", "review", "premerge"]);
+
+export const providerPoolModelsByTierSchema = z
+  .object({
+    standard: z.string().trim().min(1),
+    complex: z.string().trim().min(1).optional(),
+    review: z.string().trim().min(1).optional()
+  })
+  .strict();
+
+export const providerPoolSchema = z
+  .object({
+    id: z.string().trim().min(1),
+    adapter: z.string().trim().min(1),
+    family: z.string().trim().min(1).optional(),
+    models_by_tier: providerPoolModelsByTierSchema,
+    usage_group: z.string().trim().min(1).optional(),
+    binary: z.string().trim().min(1).optional(),
+    read_only_config_path: z.string().trim().min(1).optional(),
+    env: adapterEnvEntrySchema.optional(),
+    env_from_host: z.array(z.string().trim().min(1)).optional(),
+    max_concurrency: z.number().int().min(1).default(1),
+    roles: z.array(providerPoolRoleSchema).min(1),
+    priority: z.number().int().default(50),
+    local_fallback: z.boolean().default(false),
+    probe_kind: z.enum(["agy_usage", "http_models", "none"]).default("none"),
+    probe_url: z.string().url().optional(),
+    min_quota_pct: z.number().int().min(1).max(100).default(15)
+  })
+  .strict()
+  .superRefine((pool, ctx) => {
+    if (pool.env_from_host) {
+      for (let i = 0; i < pool.env_from_host.length; i += 1) {
+        const key = pool.env_from_host[i]!;
+        if (!ALLOWED_HOST_SECRET_ENV_KEY_SET.has(key)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["env_from_host", i],
+            message: `env_from_host key "${key}" is not allowed (allowed: ${HOST_SECRET_ENV_ALLOWLIST.join(", ")})`
+          });
+        }
+      }
+    }
+    if (pool.adapter === "opencode-deepseek" && pool.roles.includes("implement")) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["roles"],
+        message: 'Adapter "opencode-deepseek" is strictly read-only and cannot have implement role'
+      });
+    }
+    if (pool.probe_kind === "http_models" && !pool.probe_url) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["probe_url"],
+        message: 'probe_url is required when probe_kind is "http_models"'
+      });
+    }
+    if (pool.probe_kind === "agy_usage" && !pool.usage_group) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["usage_group"],
+        message: 'usage_group is required when probe_kind is "agy_usage"'
+      });
+    }
+  });
+
+export const routingConfigSchema = z
+  .object({
+    preferred_review_families: z.number().int().min(1).max(4).default(2),
+    min_independent_review_families: z.number().int().min(1).max(4).default(1),
+    max_quota_wait_minutes: z.number().positive().default(480),
+    escalation_after_failures: z.number().int().min(1).default(2)
   })
   .strict();
 
@@ -119,13 +199,41 @@ export const runnerConfigSchema = z
       })
       .strict()
       .optional(),
-    models: modelsConfigSchema,
+    models: modelsConfigSchema.optional(),
+    provider_pools: z.array(providerPoolSchema).min(1).optional(),
+    routing: routingConfigSchema.optional(),
     projects: z.record(z.string().min(1), projectConfigSchema)
   })
-  .strict();
+  .strict()
+  .superRefine((cfg, ctx) => {
+    if (!cfg.models && (!cfg.provider_pools || cfg.provider_pools.length === 0)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["provider_pools"],
+        message: "Either provider_pools or legacy models configuration must be provided"
+      });
+    }
+    if (cfg.provider_pools) {
+      const seenIds = new Set<string>();
+      for (let i = 0; i < cfg.provider_pools.length; i += 1) {
+        const pool = cfg.provider_pools[i]!;
+        if (seenIds.has(pool.id)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["provider_pools", i, "id"],
+            message: `Duplicate provider_pools id "${pool.id}"`
+          });
+        }
+        seenIds.add(pool.id);
+      }
+    }
+  });
 
 export type ModelRoleConfig = z.infer<typeof modelRoleConfigSchema>;
 export type ModelsConfig = z.infer<typeof modelsConfigSchema>;
+export type ProviderPoolRole = z.infer<typeof providerPoolRoleSchema>;
+export type ProviderPoolConfig = z.infer<typeof providerPoolSchema>;
+export type RoutingConfig = z.infer<typeof routingConfigSchema>;
 export type BudgetCapConfig = z.infer<typeof budgetCapSchema>;
 export type TrustedScriptsConfig = z.infer<typeof trustedScriptsSchema>;
 export type ProjectConfig = z.infer<typeof projectConfigSchema>;
@@ -202,6 +310,205 @@ export function validateZarubinModelSeparation(models: ModelsConfig): void {
   }
 }
 
+export function resolvePoolFamily(pool: Pick<ProviderPoolConfig, "family" | "models_by_tier">): string {
+  if (pool.family && pool.family.trim().length > 0) {
+    return pool.family.trim().toLowerCase();
+  }
+  return resolveModelFamily(pool.models_by_tier.standard);
+}
+
+/**
+ * Static Zarubin validation for provider_pools:
+ * - Rejects read-only adapter opencode-deepseek on implement
+ * - Requires >= 2 distinct model families in config
+ * - Guarantees that for every implement pool AND for the primary (non-reserve) cloud implement
+ *   failover chain, at least 1 independent cloud (!local_fallback) review/premerge family remains.
+ */
+export function validateProviderPoolsZarubin(pools: readonly ProviderPoolConfig[]): void {
+  if (pools.length === 0) {
+    throw new ZarubinViolationError("provider_pools must contain at least one pool");
+  }
+
+  for (const pool of pools) {
+    if (pool.adapter === "opencode-deepseek" && pool.roles.includes("implement")) {
+      throw new ZarubinViolationError(
+        `Pool "${pool.id}" uses read-only adapter "opencode-deepseek" on implement role`
+      );
+    }
+  }
+
+  const allFamilies = new Set(pools.map((p) => resolvePoolFamily(p)));
+  if (allFamilies.size < 2) {
+    throw new ZarubinViolationError(
+      `Zarubin violation: provider_pools must span at least 2 distinct model families (found: ${Array.from(allFamilies).join(", ")})`
+    );
+  }
+
+  const implementPools = pools.filter((p) => p.roles.includes("implement"));
+  const cloudReviewPools = pools.filter((p) => !p.local_fallback && p.roles.includes("review"));
+  const cloudPremergePools = pools.filter((p) => !p.local_fallback && p.roles.includes("premerge"));
+
+  if (implementPools.length === 0) {
+    return;
+  }
+
+  const cloudReviewFamilies = new Set(cloudReviewPools.map((p) => resolvePoolFamily(p)));
+  const cloudPremergeFamilies = new Set(cloudPremergePools.map((p) => resolvePoolFamily(p)));
+
+  for (const impl of implementPools) {
+    const implFam = resolvePoolFamily(impl);
+    const hasIndepReview = Array.from(cloudReviewFamilies).some((f) => f !== implFam);
+    const hasIndepPremerge = Array.from(cloudPremergeFamilies).some((f) => f !== implFam);
+    if (!hasIndepReview || !hasIndepPremerge) {
+      throw new ZarubinViolationError(
+        `Zarubin violation: implement pool "${impl.id}" (${implFam}) has no independent cloud review/premerge family`
+      );
+    }
+  }
+
+  // Primary (non-reserve, non-local) implement failover chain must leave >= 1 independent cloud review/premerge family
+  const primaryCloudImplement = implementPools.filter((p) => !p.local_fallback && p.priority < 80);
+  const failoverChain =
+    primaryCloudImplement.length > 0
+      ? primaryCloudImplement
+      : implementPools.filter((p) => !p.local_fallback);
+
+  const failoverFamilies = new Set(failoverChain.map((p) => resolvePoolFamily(p)));
+  const remainingReview = Array.from(cloudReviewFamilies).filter((f) => !failoverFamilies.has(f));
+  const remainingPremerge = Array.from(cloudPremergeFamilies).filter(
+    (f) => !failoverFamilies.has(f)
+  );
+
+  if (remainingReview.length < 1 || remainingPremerge.length < 1) {
+    throw new ZarubinViolationError(
+      `Zarubin violation: implement failover families [${Array.from(failoverFamilies).join(", ")}] leave 0 independent cloud review/premerge families`
+    );
+  }
+}
+
+export function normalizeProviderPools(config: RunnerConfig): ProviderPoolConfig[] {
+  if (config.provider_pools && config.provider_pools.length > 0) {
+    return [...config.provider_pools].sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+  }
+  if (!config.models) {
+    return [];
+  }
+
+  const pools: ProviderPoolConfig[] = [];
+  const { executor, reviewer, auditor, premerge } = config.models;
+
+  pools.push({
+    id: `legacy-executor-${executor.adapter}`,
+    adapter: executor.adapter,
+    family: resolveModelFamily(executor.model),
+    models_by_tier: {
+      standard: executor.model,
+      complex: executor.model
+    },
+    roles: ["implement"],
+    priority: 10,
+    max_concurrency: 1,
+    local_fallback: false,
+    probe_kind: "none",
+    min_quota_pct: 15
+  });
+
+  const reviewerRoles: ProviderPoolRole[] = ["review"];
+  if (!premerge) reviewerRoles.push("premerge");
+  if (!auditor) reviewerRoles.push("audit");
+
+  pools.push({
+    id: `legacy-reviewer-${reviewer.adapter}`,
+    adapter: reviewer.adapter,
+    family: resolveModelFamily(reviewer.model),
+    models_by_tier: {
+      standard: reviewer.model,
+      review: reviewer.model
+    },
+    roles: reviewerRoles,
+    priority: 20,
+    max_concurrency: 1,
+    local_fallback: false,
+    probe_kind: "none",
+    min_quota_pct: 15
+  });
+
+  if (premerge) {
+    pools.push({
+      id: `legacy-premerge-${premerge.adapter}`,
+      adapter: premerge.adapter,
+      family: resolveModelFamily(premerge.model),
+      models_by_tier: {
+        standard: premerge.model,
+        review: premerge.model
+      },
+      roles: ["premerge"],
+      priority: 25,
+      max_concurrency: 1,
+      local_fallback: false,
+      probe_kind: "none",
+      min_quota_pct: 15
+    });
+  }
+
+  if (auditor) {
+    pools.push({
+      id: `legacy-auditor-${auditor.adapter}`,
+      adapter: auditor.adapter,
+      family: resolveModelFamily(auditor.model),
+      models_by_tier: {
+        standard: auditor.model,
+        review: auditor.model
+      },
+      roles: ["audit"],
+      priority: 30,
+      max_concurrency: 1,
+      local_fallback: false,
+      probe_kind: "none",
+      min_quota_pct: 15
+    });
+  }
+
+  return pools;
+}
+
+export function validateRunnerConfigModels(config: RunnerConfig): void {
+  if (config.provider_pools && config.provider_pools.length > 0) {
+    validateProviderPoolsZarubin(config.provider_pools);
+  } else if (config.models) {
+    validateZarubinModelSeparation(config.models);
+  }
+}
+
+export function resolvePoolHostEnv(
+  pool: ProviderPoolConfig,
+  hostEnv: NodeJS.ProcessEnv = process.env
+): { env: Record<string, string>; secretValues: string[] } {
+  const env: Record<string, string> = {};
+  const secretValues: string[] = [];
+
+  if (pool.env) {
+    for (const [k, v] of Object.entries(pool.env)) {
+      if (ALLOWED_ADAPTER_ENV_KEY_SET.has(k) && v.length > 0) {
+        env[k] = v;
+      }
+    }
+  }
+
+  if (pool.env_from_host) {
+    for (const key of pool.env_from_host) {
+      if (!ALLOWED_HOST_SECRET_ENV_KEY_SET.has(key)) continue;
+      const val = hostEnv[key]?.trim();
+      if (val) {
+        env[key] = val;
+        secretValues.push(val);
+      }
+    }
+  }
+
+  return { env, secretValues };
+}
+
 /**
  * Verifies pinned SHA-256 of a trusted deploy/stage/migrate script before execution.
  */
@@ -247,7 +554,7 @@ export async function loadRunnerConfig(configPath = getDefaultConfigPath()): Pro
   const parsedYaml = parseYaml(rawYaml) as unknown;
   const config = runnerConfigSchema.parse(parsedYaml);
 
-  validateZarubinModelSeparation(config.models);
+  validateRunnerConfigModels(config);
 
   // Expand $HOME in local filesystem paths
   const expandedProjects: Record<string, ProjectConfig> = {};
@@ -289,8 +596,30 @@ export async function loadRunnerConfig(configPath = getDefaultConfigPath()): Pro
     }
   }
 
+  let expandedPools: ProviderPoolConfig[] | undefined;
+  if (config.provider_pools) {
+    expandedPools = config.provider_pools.map((pool) => {
+      let expandedPoolEnv: Record<string, string> | undefined;
+      if (pool.env) {
+        expandedPoolEnv = {};
+        for (const [k, v] of Object.entries(pool.env)) {
+          expandedPoolEnv[k] = expandHomePath(v);
+        }
+      }
+      return {
+        ...pool,
+        binary: pool.binary ? expandHomePath(pool.binary) : undefined,
+        read_only_config_path: pool.read_only_config_path
+          ? expandHomePath(pool.read_only_config_path)
+          : undefined,
+        env: expandedPoolEnv
+      };
+    });
+  }
+
   return {
     ...config,
+    provider_pools: expandedPools,
     runner: {
       ...config.runner,
       worktree_root: expandHomePath(config.runner.worktree_root),

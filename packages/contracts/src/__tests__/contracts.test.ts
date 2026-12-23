@@ -23,11 +23,15 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 describe("state-machine", () => {
-  it("contains all 24 Wave 1 statuses and classifies lock/recovery states accurately", () => {
-    expect(PACKAGE_RUN_STATUSES).toHaveLength(24);
+  it("contains all 26 Wave 1 + Phase 1A/1B statuses and classifies lock/recovery states accurately", () => {
+    expect(PACKAGE_RUN_STATUSES).toHaveLength(26);
+    expect(PACKAGE_RUN_STATUSES).toContain("WAITING_QUOTA");
+    expect(PACKAGE_RUN_STATUSES).toContain("WAITING_SCOPE");
     expect(isTerminalOrInactiveForPackage("SHIPPED")).toBe(true);
     expect(isTerminalOrInactiveForPackage("NEEDS_RESCOPE")).toBe(true);
     expect(isTerminalOrInactiveForPackage("EXECUTING")).toBe(false);
+    expect(isTerminalOrInactiveForPackage("WAITING_QUOTA")).toBe(false);
+    expect(isTerminalOrInactiveForPackage("WAITING_SCOPE")).toBe(false);
 
     expect(isShippingLockState("SHIPPING")).toBe(true);
     expect(isShippingLockState("AWAITING_OWNER_MIGRATION")).toBe(true);
@@ -42,6 +46,8 @@ describe("state-machine", () => {
     expect(isWorkingStateForRecovery("STAGING")).toBe(true);
     expect(isWorkingStateForRecovery("SHIPPING")).toBe(false);
     expect(isWorkingStateForRecovery("AWAITING_ACCEPTANCE")).toBe(false);
+    expect(isWorkingStateForRecovery("WAITING_QUOTA")).toBe(false);
+    expect(isWorkingStateForRecovery("WAITING_SCOPE")).toBe(false);
 
     expect(isStagingLockReleasedOnTransition("SHIPPED")).toBe(true);
     expect(isStagingLockReleasedOnTransition("CANCELLED")).toBe(true);
@@ -52,6 +58,10 @@ describe("state-machine", () => {
 
     expect(canTransition("AWAITING_ACCEPTANCE", "SHIPPING")).toBe(true);
     expect(canTransition("SHIPPED", "EXECUTING")).toBe(false);
+    expect(canTransition("EXECUTING", "WAITING_QUOTA")).toBe(true);
+    expect(canTransition("WAITING_QUOTA", "EXECUTING")).toBe(true);
+    expect(canTransition("WAITING_QUOTA", "PAUSED")).toBe(true);
+    expect(canTransition("WAITING_QUOTA", "CANCELLED")).toBe(true);
   });
 });
 

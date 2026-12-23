@@ -24,7 +24,9 @@ export const PACKAGE_RUN_STATUSES = [
   "DEPLOY_UNKNOWN",
   "BLOCKED",
   "FAILED",
-  "CANCELLED"
+  "CANCELLED",
+  "WAITING_QUOTA",
+  "WAITING_SCOPE"
 ] as const;
 
 export type PackageRunStatus = (typeof PACKAGE_RUN_STATUSES)[number];
@@ -37,6 +39,8 @@ export const ALLOWED_TRANSITIONS: Record<PackageRunStatus, readonly PackageRunSt
   AUDITING: [
     "AWAITING_OWNER_INPUT",
     "EXECUTING",
+    "WAITING_QUOTA",
+    "WAITING_SCOPE",
     "PAUSED",
     "PAUSED_BUDGET",
     "PAUSED_RECOVERY",
@@ -47,6 +51,8 @@ export const ALLOWED_TRANSITIONS: Record<PackageRunStatus, readonly PackageRunSt
   AWAITING_OWNER_INPUT: ["AUDITING", "PAUSED", "CANCELLED"],
   EXECUTING: [
     "VERIFYING",
+    "WAITING_QUOTA",
+    "WAITING_SCOPE",
     "PAUSED",
     "PAUSED_BUDGET",
     "PAUSED_RECOVERY",
@@ -59,6 +65,7 @@ export const ALLOWED_TRANSITIONS: Record<PackageRunStatus, readonly PackageRunSt
   VERIFYING: [
     "PREMERGE",
     "EXECUTING",
+    "WAITING_QUOTA",
     "PAUSED",
     "PAUSED_BUDGET",
     "PAUSED_RECOVERY",
@@ -69,6 +76,7 @@ export const ALLOWED_TRANSITIONS: Record<PackageRunStatus, readonly PackageRunSt
   PREMERGE: [
     "READY_FOR_STAGING",
     "STAGING",
+    "WAITING_QUOTA",
     "PAUSED",
     "PAUSED_BUDGET",
     "PAUSED_RECOVERY",
@@ -145,7 +153,17 @@ export const ALLOWED_TRANSITIONS: Record<PackageRunStatus, readonly PackageRunSt
     "CANCELLED"
   ],
   FAILED: ["QUEUED", "NEEDS_RESCOPE", "CANCELLED"],
-  CANCELLED: []
+  CANCELLED: [],
+  WAITING_QUOTA: [
+    "AUDITING",
+    "EXECUTING",
+    "VERIFYING",
+    "PREMERGE",
+    "CONFLICT_BLOCKED",
+    "PAUSED",
+    "CANCELLED"
+  ],
+  WAITING_SCOPE: ["AUDITING", "EXECUTING", "PAUSED", "CANCELLED"]
 };
 
 export const TERMINAL_OR_INACTIVE_FOR_PACKAGE: readonly PackageRunStatus[] = [

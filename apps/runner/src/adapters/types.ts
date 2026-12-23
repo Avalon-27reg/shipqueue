@@ -10,19 +10,34 @@ export const ADAPTER_ENV_ALLOWLIST = [
   "CODEX_HOME",
   "CLAUDE_CONFIG_DIR",
   "OPENCODE_CONFIG_DIR",
+  "OPENCODE_CONFIG",
+  "AGY_TOKEN_FILE",
   "XDG_CONFIG_HOME"
 ] as const;
 
+export const HOST_SECRET_ENV_ALLOWLIST = [
+  "LOCAL_LLM_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "GEMINI_API_KEY"
+] as const;
+
 const ALLOWED_ADAPTER_ENV_KEYS = new Set<string>(ADAPTER_ENV_ALLOWLIST);
+const ALLOWED_HOST_SECRET_ENV_KEYS = new Set<string>(HOST_SECRET_ENV_ALLOWLIST);
 
 export function filterAllowedAdapterEnv(
-  env?: Record<string, string>
+  env?: Record<string, string>,
+  options?: { includeHostSecrets?: boolean }
 ): Record<string, string> | undefined {
   if (!env) return undefined;
   const filtered: Record<string, string> = {};
   let hasAny = false;
   for (const [key, value] of Object.entries(env)) {
-    if (ALLOWED_ADAPTER_ENV_KEYS.has(key) && typeof value === "string" && value.length > 0) {
+    const allowed =
+      ALLOWED_ADAPTER_ENV_KEYS.has(key) ||
+      (Boolean(options?.includeHostSecrets) && ALLOWED_HOST_SECRET_ENV_KEYS.has(key));
+    if (allowed && typeof value === "string" && value.length > 0) {
       filtered[key] = value;
       hasAny = true;
     }
@@ -36,6 +51,9 @@ export interface AgentInvocationInput {
   cwd: string;
   prompt: string;
   readOnly: boolean;
+  jsonSchema?: string | Record<string, unknown>;
+  familyOverride?: string;
+  readOnlyConfigPath?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
   agentHomeBaseDir?: string;

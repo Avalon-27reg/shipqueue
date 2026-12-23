@@ -7,10 +7,12 @@ Do **NOT** modify, create, or delete any file in the repository (`git status --p
 
 1. Read the target package plan file and inspect the referenced source files in the repository.
 2. Verify whether the plan is concrete, unambiguous, and safe to execute as written.
-3. Identify every file path expected to be read or modified (`scope_files`).
-4. If critical owner decisions are missing, set `status` to `"needs_owner_input"` and list concise, concrete `open_questions`.
-5. If the plan violates repository constraints or cannot be safely executed, set `status` to `"blocked"` and explain why in `open_questions`.
-6. Otherwise set `status` to `"ready"` with an empty `open_questions` array.
+3. Identify every file path expected to be read or modified (`scope_files`). `scope_files` MUST contain at least 1 concrete relative path (empty `[]` is rejected fail-closed).
+4. Classify execution complexity (`tier`): `"standard"` for routine well-scoped changes, or `"complex"` for risky, cross-cutting, auth/billing/migration, or large (>500 LOC) changes.
+5. Classify local fallback eligibility (`local_eligible`): `true` only if the task is well-bounded, covered by automated tests, and safe for a local coding model fallback; otherwise `false`.
+6. If critical owner decisions are missing, set `status` to `"needs_owner_input"` and list concise, concrete `open_questions`.
+7. If the plan violates repository constraints or cannot be safely executed, set `status` to `"blocked"` and explain why in `open_questions`.
+8. Otherwise set `status` to `"ready"` with an empty `open_questions` array.
 
 ## Output Contract (STRICT JSON ONLY)
 
@@ -20,8 +22,10 @@ Respond with a single JSON object matching this exact schema and **no extra keys
 {
   "status": "ready" | "needs_owner_input" | "blocked",
   "plan_path": "<relative path to plan markdown file>",
-  "scope_files": ["<relative/file/path>"],
-  "open_questions": []
+  "scope_files": ["<at least one relative/file/path>"],
+  "open_questions": [],
+  "tier": "standard" | "complex",
+  "local_eligible": false
 }
 ```
 

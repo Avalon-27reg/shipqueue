@@ -3,6 +3,7 @@ import type {
   PremergeVerdict,
   PublicPackageDto,
   PublicProjectDto,
+  PublicProviderHealthDto,
   PublicRunDto
 } from "@shipqueue/contracts";
 
@@ -106,6 +107,13 @@ export interface TransitionRequest {
   min_compatible_rollback_sha?: string | null;
   premerge_verdict_json?: PremergeVerdict | null;
   has_contract_migration?: boolean;
+  resume_at?: string | null;
+  active_pool_id?: string | null;
+  active_model?: string | null;
+  executor_families_json?: string[];
+  scope_files_json?: string[] | null;
+  tier?: "standard" | "complex";
+  local_eligible?: boolean;
   phase?: {
     phase_index: number;
     title: string;
@@ -165,6 +173,26 @@ export interface RunnerApiClient {
   deleteRevisionDraft?(runId: string): Promise<{ deleted: boolean; run_id: string }>;
   decideRun?(input: Record<string, unknown>): Promise<unknown>;
   satisfyGate?(input: { gate_id: string; satisfied_by?: string }): Promise<unknown>;
+  listProviders?(): Promise<{ providers: PublicProviderHealthDto[] }>;
+  upsertProviderHealth?(input: {
+    pool_id: string;
+    adapter: string;
+    family: string;
+    status: "healthy" | "cooldown" | "exhausted" | "disabled";
+    cooldown_until?: string | null;
+    remaining_5h_pct?: number | null;
+    remaining_weekly_pct?: number | null;
+    consecutive_failures?: number;
+    last_error?: string | null;
+    last_probe_at?: string | null;
+    clear_probe_request?: boolean;
+  }): Promise<{ provider: PublicProviderHealthDto }>;
+  wakeWaitingQuota?(input: {
+    project_slugs?: string[];
+    recovered_pool_ids?: string[];
+    base_ref_sha_by_project?: Record<string, string>;
+    force?: boolean;
+  }): Promise<{ woken_run_ids: string[]; re_audit_run_ids: string[] }>;
 }
 
 export class HttpApiError extends Error {
@@ -363,5 +391,34 @@ export class HttpRunnerApiClient implements RunnerApiClient {
 
   satisfyGate(input: { gate_id: string; satisfied_by?: string }): Promise<unknown> {
     return this.postJson("/api/cli/gates/satisfy", input);
+  }
+
+  listProviders(): Promise<{ providers: PublicProviderHealthDto[] }> {
+    return this.requestJson("GET", "/api/runner/providers");
+  }
+
+  upsertProviderHealth(input: {
+    pool_id: string;
+    adapter: string;
+    family: string;
+    status: "healthy" | "cooldown" | "exhausted" | "disabled";
+    cooldown_until?: string | null;
+    remaining_5h_pct?: number | null;
+    remaining_weekly_pct?: number | null;
+    consecutive_failures?: number;
+    last_error?: string | null;
+    last_probe_at?: string | null;
+    clear_probe_request?: boolean;
+  }): Promise<{ provider: PublicProviderHealthDto }> {
+    return this.postJson("/api/runner/providers/health", input);
+  }
+
+  wakeWaitingQuota(input: {
+    project_slugs?: string[];
+    recovered_pool_ids?: string[];
+    base_ref_sha_by_project?: Record<string, string>;
+    force?: boolean;
+  }): Promise<{ woken_run_ids: string[]; re_audit_run_ids: string[] }> {
+    return this.postJson("/api/runner/providers/wake-waiting-quota", input);
   }
 }

@@ -6,7 +6,11 @@ import type {
   PublicRunDto
 } from "@shipqueue/contracts";
 import { createDefaultAdapterRegistry, type AgentAdapter } from "./adapters/index.js";
-import type { ProjectConfig, RunnerConfig } from "./config.js";
+import {
+  normalizeProviderPools,
+  type ProjectConfig,
+  type RunnerConfig
+} from "./config.js";
 import {
   executeShipFlow,
   isRollbackCompatible,
@@ -32,10 +36,12 @@ import {
   cleanupWorktree,
   createCleanWorktree,
   getHeadSha,
+  getRefSha,
   makeRunBranchAndWorktree
 } from "./engine/git.js";
 import { HarnessRunner, type HarnessRunOutcome } from "./engine/harness.js";
 import { HeartbeatController } from "./engine/heartbeat.js";
+import { QuotaManager } from "./engine/quota-manager.js";
 import { SecretRedactor } from "./security/redactor.js";
 import { runInSandbox } from "./security/sandbox.js";
 import {
@@ -66,6 +72,7 @@ export interface ShipQueueDaemonOptions {
   apiClient: RunnerApiClient;
   bridgeApiClient?: BridgeApiClient;
   adapters?: Map<string, AgentAdapter>;
+  quotaManager?: QuotaManager;
   stageAdapter?: StageAdapter;
   prodAdapter?: ShellProdAdapter;
   screenshotCapturer?: ScreenshotCapturer;
@@ -177,11 +184,14 @@ export class ShipQueueDaemon {
   private readonly apiClient: RunnerApiClient;
   private readonly bridgeApiClient: BridgeApiClient | null;
   private readonly harness: HarnessRunner;
+  private readonly quotaManager: QuotaManager;
   private readonly stageAdapter: StageAdapter;
   private readonly prodAdapter: ShellProdAdapter;
   private readonly screenshotCapturer?: ScreenshotCapturer;
   private readonly redactor: SecretRedactor;
   private readonly pollIntervalMs: number;
+  private readonly quotaProbeIntervalMs: number;
+  private lastQuotaProbeAtMs = 0;
   private readonly logger: DaemonLogger;
   private readonly telegramClient: TelegramBotClient | null;
   private readonly telegramBridge: TelegramAcceptanceBridge | null;
@@ -195,6 +205,7 @@ export class ShipQueueDaemon {
     this.apiClient = options.apiClient;
     this.bridgeApiClient = options.bridgeApiClient ?? null;
     this.pollIntervalMs = options.pollIntervalMs ?? 5_000;
+    this.quotaProbeIntervalMs = 60_000;
     this.maxSentCardKeys = Math.max(1, options.maxSentCardKeys ?? DEFAULT_MAX_SENT_CARD_KEYS);
     this.logger = options.logger ?? defaultLogger;
     this.screenshotCapturer = options.screenshotCapturer;
@@ -207,10 +218,23 @@ export class ShipQueueDaemon {
     }
     this.redactor = new SecretRedactor(secrets);
 
+    const normalizedPools = normalizeProviderPools(options.config);
+    this.quotaManager =
+      options.quotaManager ??
+      new QuotaManager({
+        pools: normalizedPools,
+        apiClient: options.apiClient,
+        agentHomeBaseDir: options.config.runner.agent_home,
+        sandboxUser: options.config.runner.sandbox_user,
+        redactor: this.redactor,
+        fetchImpl: options.fetchImpl
+      });
+
     this.harness = new HarnessRunner({
       apiClient: options.apiClient,
       config: options.config,
       adapters: options.adapters ?? createDefaultAdapterRegistry(),
+      quotaManager: this.quotaManager,
       secretsToRedact: secrets
     });
 
@@ -251,6 +275,70 @@ export class ShipQueueDaemon {
 
   getTelegramClient(): TelegramBotClient | null {
     return this.telegramClient;
+  }
+
+  getQuotaManager(): QuotaManager {
+    return this.quotaManager;
+  }
+
+  async checkQuotaAttentionAndNotify(): Promise<boolean> {
+    if (!this.telegramClient) return false;
+    const chatIds = this.getAllowedChatIds();
+    if (chatIds.length === 0) return false;
+
+    const exhaustedDedupKey = "quota:all_cloud_exhausted";
+    if (this.quotaManager.areAllCloudPoolsExhausted()) {
+      if (this.sentCardKeys.has(exhaustedDedupKey)) {
+        return false;
+      }
+      const exhaustedPools = Array.from(this.quotaManager.getHealthMap().values())
+        .filter((h) => h.status === "exhausted")
+        .map((h) => `- ${h.pool_id} (${h.family}): ${h.last_error ?? "exhausted (402)"}`);
+      const text = [
+        "[ShipQueue] Требуется внимание: все облачные пулы исчерпаны (exhausted / 402)",
+        "",
+        ...exhaustedPools,
+        "",
+        "Пополните баланс/квоты и включите пулы заново."
+      ].join("\n");
+      await this.notifyChatsText(text);
+      this.rememberSentCardKey(exhaustedDedupKey);
+      return true;
+    }
+
+    this.sentCardKeys.delete(exhaustedDedupKey);
+    return false;
+  }
+
+  async probeQuotasAndWake(now: Date = new Date()): Promise<{
+    recoveredPoolIds: string[];
+    wokenRunIds: string[];
+  }> {
+    const probe = await this.quotaManager.probeAll(now);
+    let wokenRunIds: string[] = [];
+
+    const hasHealthyPool = Array.from(this.quotaManager.getHealthMap().values()).some(
+      (h) => h.status === "healthy"
+    );
+
+    if (this.apiClient.wakeWaitingQuota && (probe.recoveredPoolIds.length > 0 || hasHealthyPool)) {
+      const baseRefShaByProject: Record<string, string> = {};
+      for (const [slug, projCfg] of Object.entries(this.config.projects)) {
+        const sha = await getRefSha(projCfg.repo_path, projCfg.base_ref).catch(() => null);
+        if (sha) baseRefShaByProject[slug] = sha;
+      }
+      const wakeRes = await this.apiClient
+        .wakeWaitingQuota({
+          project_slugs: Object.keys(this.config.projects),
+          recovered_pool_ids: probe.recoveredPoolIds,
+          base_ref_sha_by_project: baseRefShaByProject
+        })
+        .catch(() => ({ woken_run_ids: [], re_audit_run_ids: [] }));
+      wokenRunIds = wakeRes.woken_run_ids;
+    }
+
+    await this.checkQuotaAttentionAndNotify().catch(() => undefined);
+    return { recoveredPoolIds: probe.recoveredPoolIds, wokenRunIds };
   }
 
   private getAllowedChatIds(): Array<string | number> {
@@ -1126,6 +1214,17 @@ export class ShipQueueDaemon {
 
       while (!signal.aborted) {
         try {
+          if (Date.now() - this.lastQuotaProbeAtMs >= this.quotaProbeIntervalMs) {
+            this.lastQuotaProbeAtMs = Date.now();
+            await this.probeQuotasAndWake().catch((err) => {
+              this.logger.warn(
+                `Quota probe error: ${this.redactor.redactString(
+                  err instanceof Error ? err.message : String(err)
+                )}`
+              );
+            });
+          }
+
           const tick = await this.tickOnce(signal);
           if (tick.claimed) {
             this.logger.info(

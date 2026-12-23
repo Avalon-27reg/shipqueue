@@ -22,7 +22,7 @@ const STATUS_CHECK_SQL = sql`status IN (
   'PREMERGE','READY_FOR_STAGING','STAGING','AWAITING_ACCEPTANCE','REVISION_QUEUED',
   'AWAITING_OWNER_MIGRATION','SHIPPING','SHIPPED','PAUSED','PAUSED_BUDGET',
   'PAUSED_RECOVERY','CONFLICT_BLOCKED','NEEDS_RESCOPE','SHIP_LOCK_BUSY',
-  'DEPLOY_UNKNOWN','BLOCKED','FAILED','CANCELLED'
+  'DEPLOY_UNKNOWN','BLOCKED','FAILED','CANCELLED','WAITING_QUOTA','WAITING_SCOPE'
 )`;
 
 export const projects = pgTable("projects", {
@@ -137,6 +137,17 @@ export const runs = pgTable(
     minCompatibleRollbackSha: text("min_compatible_rollback_sha"),
     hasContractMigration: boolean("has_contract_migration").notNull().default(false),
     premergeVerdictJson: jsonb("premerge_verdict_json").$type<PremergeVerdict | null>(),
+    quotaOriginStatus: text("quota_origin_status").$type<PackageRunStatus | null>(),
+    resumeAt: timestamp("resume_at", { withTimezone: true }),
+    activePoolId: text("active_pool_id"),
+    activeModel: text("active_model"),
+    executorFamiliesJson: jsonb("executor_families_json")
+      .$type<string[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    scopeFilesJson: jsonb("scope_files_json").$type<string[] | null>(),
+    tier: text("tier").$type<"standard" | "complex">().notNull().default("standard"),
+    localEligible: boolean("local_eligible").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
   },
@@ -238,6 +249,32 @@ export const ownerDecisions = pgTable("owner_decisions", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
 });
 
+export const providerHealth = pgTable(
+  "provider_health",
+  {
+    poolId: text("pool_id").primaryKey(),
+    adapter: text("adapter").notNull(),
+    family: text("family").notNull(),
+    status: text("status")
+      .$type<"healthy" | "cooldown" | "exhausted" | "disabled">()
+      .notNull(),
+    cooldownUntil: timestamp("cooldown_until", { withTimezone: true }),
+    remaining5hPct: integer("remaining_5h_pct"),
+    remainingWeeklyPct: integer("remaining_weekly_pct"),
+    consecutiveFailures: integer("consecutive_failures").notNull().default(0),
+    lastError: text("last_error"),
+    lastProbeAt: timestamp("last_probe_at", { withTimezone: true }),
+    probeRequestedAt: timestamp("probe_requested_at", { withTimezone: true }),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  () => [
+    check(
+      "provider_health_status_check",
+      sql`status IN ('healthy', 'cooldown', 'exhausted', 'disabled')`
+    )
+  ]
+);
+
 export const schema = {
   projects,
   packages,
@@ -250,5 +287,6 @@ export const schema = {
   stepCheckpoints,
   revisionDrafts,
   runEvents,
-  ownerDecisions
+  ownerDecisions,
+  providerHealth
 };

@@ -55,6 +55,23 @@ export interface PublicPackageDto {
   updated_at: string;
 }
 
+export type ProviderHealthStatus = "healthy" | "cooldown" | "exhausted" | "disabled";
+
+export interface PublicProviderHealthDto {
+  pool_id: string;
+  adapter: string;
+  family: string;
+  status: ProviderHealthStatus;
+  cooldown_until: string | null;
+  remaining_5h_pct: number | null;
+  remaining_weekly_pct: number | null;
+  consecutive_failures: number;
+  last_error: string | null;
+  last_probe_at: string | null;
+  probe_requested_at: string | null;
+  updated_at: string;
+}
+
 export interface PublicRunDto {
   id: string;
   package_id: string;
@@ -73,6 +90,14 @@ export interface PublicRunDto {
   min_compatible_rollback_sha: string | null;
   has_contract_migration: boolean;
   premerge_verdict_json: PremergeVerdict | null;
+  quota_origin_status?: PackageRunStatus | null;
+  resume_at?: string | null;
+  active_pool_id?: string | null;
+  active_model?: string | null;
+  executor_families_json?: string[];
+  scope_files_json?: string[] | null;
+  tier?: "standard" | "complex";
+  local_eligible?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -126,6 +151,22 @@ export function toPublicRunDto(row: Record<string, unknown>): PublicRunDto {
     "minCompatibleRollbackSha"
   );
   const premergeVerdict = pickField(row, "premerge_verdict_json", "premergeVerdictJson");
+  const quotaOriginStatus = pickField(row, "quota_origin_status", "quotaOriginStatus");
+  const resumeAt = pickField(row, "resume_at", "resumeAt");
+  const activePoolId = pickField(row, "active_pool_id", "activePoolId");
+  const activeModel = pickField(row, "active_model", "activeModel");
+  const rawExecutorFamilies = pickField(row, "executor_families_json", "executorFamiliesJson");
+  const rawScopeFiles = pickField(row, "scope_files_json", "scopeFilesJson");
+  const rawTier = pickField(row, "tier", "tier");
+  const rawLocalEligible = pickField(row, "local_eligible", "localEligible");
+
+  const executorFamilies = Array.isArray(rawExecutorFamilies)
+    ? rawExecutorFamilies.filter((item): item is string => typeof item === "string")
+    : [];
+  const scopeFiles = Array.isArray(rawScopeFiles)
+    ? rawScopeFiles.filter((item): item is string => typeof item === "string")
+    : null;
+  const tier: "standard" | "complex" = rawTier === "complex" ? "complex" : "standard";
 
   return {
     id: String(row.id),
@@ -148,7 +189,43 @@ export function toPublicRunDto(row: Record<string, unknown>): PublicRunDto {
       pickField(row, "has_contract_migration", "hasContractMigration")
     ),
     premerge_verdict_json: (premergeVerdict ?? null) as PremergeVerdict | null,
+    quota_origin_status:
+      quotaOriginStatus == null ? null : (String(quotaOriginStatus) as PackageRunStatus),
+    resume_at: toNullableIsoString(resumeAt),
+    active_pool_id: activePoolId == null ? null : String(activePoolId),
+    active_model: activeModel == null ? null : String(activeModel),
+    executor_families_json: executorFamilies,
+    scope_files_json: scopeFiles,
+    tier,
+    local_eligible: Boolean(rawLocalEligible),
     created_at: toIsoString(pickField(row, "created_at", "createdAt")),
+    updated_at: toIsoString(pickField(row, "updated_at", "updatedAt"))
+  };
+}
+
+export function toPublicProviderHealthDto(
+  row: Record<string, unknown>
+): PublicProviderHealthDto {
+  const remaining5h = pickField(row, "remaining_5h_pct", "remaining5hPct");
+  const remainingWeekly = pickField(row, "remaining_weekly_pct", "remainingWeeklyPct");
+  const lastError = pickField(row, "last_error", "lastError");
+
+  return {
+    pool_id: String(pickField(row, "pool_id", "poolId")),
+    adapter: String(row.adapter),
+    family: String(row.family),
+    status: String(row.status) as ProviderHealthStatus,
+    cooldown_until: toNullableIsoString(pickField(row, "cooldown_until", "cooldownUntil")),
+    remaining_5h_pct: remaining5h == null ? null : toNumber(remaining5h),
+    remaining_weekly_pct: remainingWeekly == null ? null : toNumber(remainingWeekly),
+    consecutive_failures: toNumber(
+      pickField(row, "consecutive_failures", "consecutiveFailures") ?? 0
+    ),
+    last_error: lastError == null ? null : String(lastError),
+    last_probe_at: toNullableIsoString(pickField(row, "last_probe_at", "lastProbeAt")),
+    probe_requested_at: toNullableIsoString(
+      pickField(row, "probe_requested_at", "probeRequestedAt")
+    ),
     updated_at: toIsoString(pickField(row, "updated_at", "updatedAt"))
   };
 }

@@ -3,7 +3,13 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { getDefaultConfigPath, loadRunnerConfig, type RunnerConfig } from "./config.js";
+import {
+  getDefaultConfigPath,
+  loadRunnerConfig,
+  normalizeProviderPools,
+  resolvePoolHostEnv,
+  type RunnerConfig
+} from "./config.js";
 import { ShipQueueDaemon } from "./daemon.js";
 import { HttpBridgeApiClient, HttpRunnerApiClient } from "./engine/api-client.js";
 
@@ -198,12 +204,17 @@ export async function runCli(
           })
         : undefined;
 
+      const poolHostSecrets = normalizeProviderPools(config).flatMap(
+        (pool) => resolvePoolHostEnv(pool, env).secretValues
+      );
+
       const secretsToRedact = [
         runnerToken,
         bridgeToken,
         env.SHIPQUEUE_CLI_TOKEN?.trim(),
         telegramToken,
-        ...forbiddenTelegramTokens
+        ...forbiddenTelegramTokens,
+        ...poolHostSecrets
       ].filter((s): s is string => Boolean(s));
 
       const daemon = new ShipQueueDaemon({

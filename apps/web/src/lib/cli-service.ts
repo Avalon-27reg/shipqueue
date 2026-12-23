@@ -1187,6 +1187,10 @@ export async function decideRun(
     if (shouldClearPremerge) {
       runUpdate.premergeVerdictJson = null;
     }
+    if (run.status === "WAITING_QUOTA" && nextStatus !== "WAITING_QUOTA") {
+      runUpdate.quotaOriginStatus = null;
+      runUpdate.resumeAt = null;
+    }
     if (isFailedRetryToQueued) {
       const [maxAttemptRow] = await tx
         .select({ maxAttempt: sql<number>`COALESCE(MAX(${runs.attemptNo}), 0)` })
@@ -1202,6 +1206,14 @@ export async function decideRun(
       runUpdate.rollbackTargetSha = null;
       runUpdate.minCompatibleRollbackSha = null;
       runUpdate.hasContractMigration = false;
+      runUpdate.executorFamiliesJson = [];
+      runUpdate.scopeFilesJson = null;
+      runUpdate.activePoolId = null;
+      runUpdate.activeModel = null;
+      runUpdate.tier = "standard";
+      runUpdate.localEligible = false;
+      runUpdate.quotaOriginStatus = null;
+      runUpdate.resumeAt = null;
     }
     if (input.action === "mark_shipped" && input.rollback_target_sha !== undefined) {
       runUpdate.rollbackTargetSha = input.rollback_target_sha;
@@ -1267,6 +1279,10 @@ export async function decideRun(
     }
 
     if (PAUSE_ORIGIN_STATES.has(nextStatus) && !PAUSE_ORIGIN_STATES.has(run.status)) {
+      const effectiveOriginStatus =
+        run.status === "WAITING_QUOTA" && run.quotaOriginStatus
+          ? run.quotaOriginStatus
+          : run.status;
       await tx
         .insert(stepCheckpoints)
         .values({
@@ -1274,7 +1290,7 @@ export async function decideRun(
           stepKey: PAUSE_ORIGIN_STEP_KEY,
           commitSha: run.headCommitSha,
           payloadJson: {
-            from_status: run.status,
+            from_status: effectiveOriginStatus,
             to_status: nextStatus,
             at: now.toISOString()
           }
@@ -1284,7 +1300,7 @@ export async function decideRun(
           set: {
             commitSha: run.headCommitSha,
             payloadJson: {
-              from_status: run.status,
+              from_status: effectiveOriginStatus,
               to_status: nextStatus,
               at: now.toISOString()
             }
