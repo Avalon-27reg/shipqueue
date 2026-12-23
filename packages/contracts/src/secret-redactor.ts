@@ -28,6 +28,11 @@ function buildBuiltinRedactionRules(): RedactionRule[] {
       replacement: `$1$2:${REDACTED}@`
     },
     {
+      name: "url_query_secret",
+      regex: /([?&](?:token|access[_-]?token|refresh[_-]?token|api[_-]?key|apikey|secret|auth|password|passwd)=)([^&#\s"']+)/gi,
+      replacement: `$1${REDACTED}`
+    },
+    {
       name: "bearer_token",
       regex: /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,
       replacement: `$1${REDACTED}`

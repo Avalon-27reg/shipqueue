@@ -10,6 +10,25 @@ import {
   resolvePoolHostEnv,
   type RunnerConfig
 } from "./config.js";
+
+const ADMIN_SCRYPT_N = 16384;
+const ADMIN_SCRYPT_R = 8;
+const ADMIN_SCRYPT_P = 1;
+const ADMIN_SCRYPT_KEYLEN = 64;
+const ADMIN_SCRYPT_SALT_BYTES = 16;
+
+export function hashAdminPassword(password: string): string {
+  if (!password || password.length === 0) {
+    throw new Error("Admin password must be a non-empty string");
+  }
+  const salt = crypto.randomBytes(ADMIN_SCRYPT_SALT_BYTES);
+  const derived = crypto.scryptSync(password, salt, ADMIN_SCRYPT_KEYLEN, {
+    N: ADMIN_SCRYPT_N,
+    r: ADMIN_SCRYPT_R,
+    p: ADMIN_SCRYPT_P
+  });
+  return `scrypt$${salt.toString("hex")}$${derived.toString("hex")}`;
+}
 import { ShipQueueDaemon } from "./daemon.js";
 import { HttpBridgeApiClient, HttpRunnerApiClient } from "./engine/api-client.js";
 
@@ -27,6 +46,7 @@ export interface CliDependencies {
   fetchImpl?: typeof fetch;
   writeStdout?: (text: string) => void;
   writeStderr?: (text: string) => void;
+  readStdin?: () => Promise<string>;
   env?: NodeJS.ProcessEnv;
   runDaemonImpl?: (options: DaemonRunInvocation) => Promise<void>;
 }
@@ -98,6 +118,7 @@ function usageText(): string {
     "",
     "Usage:",
     "  shipqueue daemon [--config <path>] [--poll-interval-ms <ms>]",
+    "  shipqueue admin hash-password [--password <val>]",
     "  shipqueue project register --slug <slug> --name <name> [--stage-url-template <url>]",
     "  shipqueue import-packages <file.json>",
     "  shipqueue gate satisfy <gate_id> [--by <actor>]",
@@ -151,6 +172,37 @@ export async function runCli(
   if (!cmd || cmd === "help" || flags.help === "true") {
     writeStdout(`${usageText()}\n`);
     return 0;
+  }
+
+  if (cmd === "admin" && positional[1] === "hash-password") {
+    try {
+      let password = flags.password ?? env.SHIPQUEUE_ADMIN_PASSWORD ?? "";
+      if (!password) {
+        if (deps.readStdin) {
+          password = (await deps.readStdin()).replace(/[\r\n]+$/, "");
+        } else if (!process.stdin.isTTY) {
+          const chunks: Buffer[] = [];
+          for await (const chunk of process.stdin) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+          }
+          password = Buffer.concat(chunks).toString("utf8").replace(/[\r\n]+$/, "");
+        }
+      }
+      if (!password) {
+        writeStderr(
+          "Missing admin password: pass --password <val>, set SHIPQUEUE_ADMIN_PASSWORD, or pipe via stdin\n"
+        );
+        return 1;
+      }
+      const hashed = hashAdminPassword(password);
+      writeStdout(`${hashed}\n`);
+      return 0;
+    } catch (err) {
+      writeStderr(
+        `Failed to hash admin password: ${err instanceof Error ? err.message : String(err)}\n`
+      );
+      return 1;
+    }
   }
 
   if (cmd === "daemon") {

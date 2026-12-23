@@ -1,0 +1,740 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
+import type { PublicRunEventDto } from "@shipqueue/contracts";
+import type { AdminOverviewResponseDto } from "../../lib/admin-service";
+import {
+  formatCooldownRemaining,
+  formatTimeShort,
+  getProviderBadgeClasses,
+  getStatusBadgeClasses,
+  KANBAN_COLUMNS,
+  PROVIDER_STATUS_LABELS_RU,
+  STATUS_LABELS_RU
+} from "./admin-format";
+import { AdminRunDetail } from "./admin-run-detail";
+
+interface AdminDashboardClientProps {
+  initialOverview: AdminOverviewResponseDto;
+  initialCsrfToken: string;
+}
+
+const POLL_INTERVAL_MS = 3_000;
+const MAX_LOCAL_EVENTS = 250;
+
+export function AdminDashboardClient({
+  initialOverview,
+  initialCsrfToken
+}: AdminDashboardClientProps) {
+  const router = useRouter();
+  const [overview, setOverview] = useState<AdminOverviewResponseDto>(initialOverview);
+  const [csrfToken, setCsrfToken] = useState<string>(initialCsrfToken);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(
+    initialOverview.projects[0]?.id ?? null
+  );
+  const [selectedPackageId, setSelectedPackageId] = useState<string | null>(
+    initialOverview.projects[0]?.packages[0]?.id ?? null
+  );
+  const [events, setEvents] = useState<PublicRunEventDto[]>([]);
+  const [nowMs, setNowMs] = useState<number>(() => Date.parse(initialOverview.server_time));
+  const [busyPoolId, setBusyPoolId] = useState<string | null>(null);
+  const [probingAll, setProbingAll] = useState(false);
+  const [busyGateId, setBusyGateId] = useState<string | null>(null);
+  const [bannerError, setBannerError] = useState<string | null>(null);
+  const [bannerInfo, setBannerInfo] = useState<string | null>(null);
+
+  const lastSeqRef = useRef<number>(0);
+  const activeProjectIdRef = useRef<string | null>(selectedProjectId);
+
+  const handleAuthExpired = useCallback(() => {
+    router.replace("/admin/login");
+  }, [router]);
+
+  const refreshOverview = useCallback(async () => {
+    const res = await fetch("/api/admin/overview", { cache: "no-store" });
+    if (res.status === 401) {
+      handleAuthExpired();
+      return;
+    }
+    if (!res.ok) return;
+    const next = (await res.json()) as AdminOverviewResponseDto;
+    setOverview(next);
+    setNowMs(Date.parse(next.server_time) || Date.now());
+    setSelectedProjectId((prev) => {
+      if (prev && next.projects.some((p) => p.id === prev)) return prev;
+      return next.projects[0]?.id ?? null;
+    });
+  }, [handleAuthExpired]);
+
+  const fetchNewEvents = useCallback(
+    async (projectId: string, reset: boolean) => {
+      const afterSeq = reset ? 0 : lastSeqRef.current;
+      const res = await fetch(
+        `/api/admin/events?project_id=${encodeURIComponent(projectId)}&after_seq=${afterSeq}&limit=100`,
+        { cache: "no-store" }
+      );
+      if (res.status === 401) {
+        handleAuthExpired();
+        return;
+      }
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        project_id: string;
+        last_seq: number;
+        events: PublicRunEventDto[];
+      };
+
+      // Guard against stale project response after rapid switching
+      if (activeProjectIdRef.current !== projectId) return;
+
+      if (reset) {
+        lastSeqRef.current = data.last_seq;
+        setEvents(data.events.slice(-MAX_LOCAL_EVENTS));
+      } else if (data.events.length > 0) {
+        lastSeqRef.current = Math.max(lastSeqRef.current, data.last_seq);
+        setEvents((prev) => {
+          const seen = new Set(prev.map((e) => e.seq));
+          const merged = [...prev];
+          for (const ev of data.events) {
+            if (!seen.has(ev.seq)) {
+              merged.push(ev);
+              seen.add(ev.seq);
+            }
+          }
+          return merged.slice(-MAX_LOCAL_EVENTS);
+        });
+      }
+    },
+    [handleAuthExpired]
+  );
+
+  // Sync CSRF token from /api/admin/auth/me once on mount if empty
+  useEffect(() => {
+    if (csrfToken) return;
+    void fetch("/api/admin/auth/me", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { csrf_token?: string } | null) => {
+        if (data?.csrf_token) setCsrfToken(data.csrf_token);
+      })
+      .catch(() => undefined);
+  }, [csrfToken]);
+
+  // Reset event feed when selected project changes
+  useEffect(() => {
+    activeProjectIdRef.current = selectedProjectId;
+    lastSeqRef.current = 0;
+    setEvents([]);
+    if (!selectedProjectId) return;
+    void fetchNewEvents(selectedProjectId, true);
+  }, [selectedProjectId, fetchNewEvents]);
+
+  // Live 3-second poll for overview + incremental project events
+  useEffect(() => {
+    const timer = setInterval(() => {
+      void refreshOverview();
+      const pid = activeProjectIdRef.current;
+      if (pid) {
+        void fetchNewEvents(pid, false);
+      }
+    }, POLL_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [refreshOverview, fetchNewEvents]);
+
+  // Keep local selectedPackageId valid within selectedProject
+  const selectedProject = useMemo(
+    () => overview.projects.find((p) => p.id === selectedProjectId) ?? overview.projects[0] ?? null,
+    [overview.projects, selectedProjectId]
+  );
+
+  useEffect(() => {
+    if (!selectedProject) {
+      setSelectedPackageId(null);
+      return;
+    }
+    setSelectedPackageId((prev) => {
+      if (prev && selectedProject.packages.some((pkg) => pkg.id === prev)) return prev;
+      return selectedProject.packages[0]?.id ?? null;
+    });
+  }, [selectedProject]);
+
+  const selectedPackage = useMemo(
+    () =>
+      selectedProject?.packages.find((pkg) => pkg.id === selectedPackageId) ??
+      selectedProject?.packages[0] ??
+      null,
+    [selectedProject, selectedPackageId]
+  );
+
+  const onlineRunnersCount = useMemo(
+    () => overview.runners.filter((r) => r.online).length,
+    [overview.runners]
+  );
+
+  async function handleLogout() {
+    await fetch("/api/admin/auth/logout", {
+      method: "POST",
+      headers: { "x-csrf-token": csrfToken }
+    }).catch(() => undefined);
+    router.replace("/admin/login");
+    router.refresh();
+  }
+
+  async function handleToggleProvider(poolId: string) {
+    setBusyPoolId(poolId);
+    setBannerError(null);
+    setBannerInfo(null);
+    try {
+      const res = await fetch(`/api/admin/providers/${encodeURIComponent(poolId)}/toggle`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-csrf-token": csrfToken
+        },
+        body: JSON.stringify({})
+      });
+      if (res.status === 401) {
+        handleAuthExpired();
+        return;
+      }
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        setBannerError(body.error ?? "Не удалось переключить пул");
+        return;
+      }
+      await refreshOverview();
+    } catch {
+      setBannerError("Ошибка сети при переключении пула");
+    } finally {
+      setBusyPoolId(null);
+    }
+  }
+
+  async function handleProbeAllProviders() {
+    setProbingAll(true);
+    setBannerError(null);
+    setBannerInfo(null);
+    try {
+      const res = await fetch("/api/admin/providers/probe", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-csrf-token": csrfToken
+        },
+        body: JSON.stringify({})
+      });
+      if (res.status === 401) {
+        handleAuthExpired();
+        return;
+      }
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        setBannerError(body.error ?? "Не удалось запросить проверку квот");
+        return;
+      }
+      setBannerInfo("Запрос перепроверки квот отправлен раннеру");
+      await refreshOverview();
+    } catch {
+      setBannerError("Ошибка сети при запросе проверки квот");
+    } finally {
+      setProbingAll(false);
+    }
+  }
+
+  async function handleSatisfyGate(gateId: string) {
+    setBusyGateId(gateId);
+    setBannerError(null);
+    setBannerInfo(null);
+    try {
+      const res = await fetch("/api/admin/gates/satisfy", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-csrf-token": csrfToken
+        },
+        body: JSON.stringify({ gate_id: gateId })
+      });
+      if (res.status === 401) {
+        handleAuthExpired();
+        return;
+      }
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        setBannerError(body.error ?? "Не удалось подтвердить гейт");
+        return;
+      }
+      setBannerInfo("Внешний гейт подтверждён");
+      await refreshOverview();
+    } catch {
+      setBannerError("Ошибка сети при подтверждении гейта");
+    } finally {
+      setBusyGateId(null);
+    }
+  }
+
+  return (
+    <div className="min-h-screen bg-[#FAF9F7] text-[#1A1918]">
+      {/* Top Bar */}
+      <header className="border-b border-[#E5E2DC] bg-[#FAF9F7]/95 sm:sticky sm:top-0 sm:z-20 sm:backdrop-blur-sm">
+        <div className="mx-auto flex max-w-[1520px] flex-wrap items-center justify-between gap-4 px-6 py-3.5">
+          <div className="flex items-center gap-3">
+            <span className="text-base font-semibold tracking-[-0.02em] text-[#1A1918]">
+              ShipQueue
+            </span>
+            <span className="text-sm text-[#8C8880]">/</span>
+            <span className="text-sm text-[#6B6862]">Доска владельца</span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-4 text-xs">
+            <div className="flex items-center gap-2 rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-1.5">
+              <span
+                className={`inline-block h-2 w-2 rounded-full ${
+                  onlineRunnersCount > 0 ? "bg-[#2E5A32]" : "bg-[#9F2F2D]"
+                }`}
+              />
+              <span className="text-[#6B6862]">Раннер:</span>
+              <span className="font-mono-tabular font-medium text-[#1A1918]">
+                {onlineRunnersCount > 0
+                  ? `онлайн (${onlineRunnersCount}/${overview.runners.length})`
+                  : "офлайн"}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-1.5">
+              <span className="text-[#6B6862]">Активные потоки:</span>
+              <span className="font-mono-tabular font-medium text-[#1A1918]">
+                {overview.active_runs.length}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-1.5">
+              <span className="text-[#6B6862]">Инциденты:</span>
+              <span className="font-mono-tabular font-medium text-[#1A1918]">
+                {overview.incidents_count}
+              </span>
+            </div>
+
+            <span className="font-mono-tabular hidden text-[#8C8880] sm:inline">
+              Обновлено {formatTimeShort(overview.server_time)}
+            </span>
+
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#1A1918] transition-colors hover:border-[#1A1918]"
+            >
+              Выйти
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-[1520px] space-y-6 px-6 py-6">
+        {bannerError ? (
+          <div
+            role="alert"
+            className="rounded-lg border border-[#F0C8CA] bg-[#FDEBEC] px-4 py-2.5 text-sm text-[#9F2F2D]"
+          >
+            {bannerError}
+          </div>
+        ) : null}
+        {bannerInfo ? (
+          <div
+            role="status"
+            className="rounded-lg border border-[#CFE1CD] bg-[#EDF3EC] px-4 py-2.5 text-sm text-[#2E5A32]"
+          >
+            {bannerInfo}
+          </div>
+        ) : null}
+
+        {/* Provider Pools & Quotas Strip */}
+        <section
+          aria-label="Пулы моделей и квоты"
+          className="rounded-xl border border-[#E5E2DC] bg-[#FFFFFF] p-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-medium text-[#1A1918]">Пулы моделей и квоты</h2>
+              <p className="text-xs text-[#6B6862]">
+                Состояние квот по каждому пулу и управление авто-переключением
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={probingAll}
+              onClick={handleProbeAllProviders}
+              className="rounded-md border border-[#E5E2DC] bg-[#FAF9F7] px-3.5 py-2 text-xs font-medium text-[#1A1918] transition-colors hover:border-[#1A1918] disabled:opacity-50"
+            >
+              {probingAll ? "Отправка..." : "Перепроверить квоты"}
+            </button>
+          </div>
+
+          {overview.providers.length === 0 ? (
+            <p className="mt-4 text-sm text-[#6B6862]">
+              Провайдеры появятся после первого опроса квот раннером.
+            </p>
+          ) : (
+            <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              {overview.providers.map((pool) => {
+                const cooldownText = formatCooldownRemaining(pool.cooldown_until, nowMs);
+                const isDisabled = pool.status === "disabled";
+                return (
+                  <div
+                    key={pool.pool_id}
+                    data-provider-pool={pool.pool_id}
+                    className="flex min-w-0 flex-col justify-between overflow-hidden rounded-lg border border-[#E5E2DC] bg-[#FAF9F7]/60 p-4"
+                  >
+                    <div>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-mono-tabular truncate text-sm font-medium text-[#1A1918]">
+                            {pool.pool_id}
+                          </p>
+                          <p className="text-xs text-[#6B6862]">
+                            {pool.family} · {pool.adapter}
+                          </p>
+                        </div>
+                        <span
+                          data-provider-status={pool.status}
+                          className={`shrink-0 rounded border px-2 py-0.5 text-[11px] font-medium ${getProviderBadgeClasses(
+                            pool.status
+                          )}`}
+                        >
+                          {PROVIDER_STATUS_LABELS_RU[pool.status]}
+                        </span>
+                      </div>
+
+                      <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
+                        <div className="rounded border border-[#E5E2DC] bg-[#FFFFFF] px-2.5 py-1.5">
+                          <span className="block text-[11px] text-[#8C8880]">Окно 5ч</span>
+                          <span className="font-mono-tabular text-sm font-medium text-[#1A1918]">
+                            {pool.remaining_5h_pct != null ? `${pool.remaining_5h_pct}%` : "—"}
+                          </span>
+                        </div>
+                        <div className="rounded border border-[#E5E2DC] bg-[#FFFFFF] px-2.5 py-1.5">
+                          <span className="block text-[11px] text-[#8C8880]">Неделя</span>
+                          <span className="font-mono-tabular text-sm font-medium text-[#1A1918]">
+                            {pool.remaining_weekly_pct != null
+                              ? `${pool.remaining_weekly_pct}%`
+                              : "—"}
+                          </span>
+                        </div>
+                      </div>
+
+                      {cooldownText ? (
+                        <p className="mt-2 font-mono-tabular text-xs text-[#8A5A00]">
+                          Сброс через: {cooldownText}
+                        </p>
+                      ) : null}
+                      {pool.probe_requested_at ? (
+                        <p className="mt-1 text-[11px] text-[#1F5B88]">
+                          Ожидается проверка раннером
+                        </p>
+                      ) : null}
+                    </div>
+
+                    <div className="mt-3 flex items-center justify-between border-t border-[#E5E2DC] pt-3">
+                      <span className="font-mono-tabular text-[11px] text-[#8C8880]">
+                        Проба: {formatTimeShort(pool.last_probe_at)}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={busyPoolId === pool.pool_id}
+                        onClick={() => handleToggleProvider(pool.pool_id)}
+                        className="rounded border border-[#E5E2DC] bg-[#FFFFFF] px-2.5 py-1 text-xs font-medium text-[#1A1918] transition-colors hover:border-[#1A1918] disabled:opacity-50"
+                      >
+                        {isDisabled ? "Вкл" : "Выкл"}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Active Parallel Runs Overview */}
+        {overview.active_runs.length > 0 ? (
+          <section
+            aria-label="Активные запуски по всем проектам"
+            className="rounded-xl border border-[#E5E2DC] bg-[#FFFFFF] p-5"
+          >
+            <h2 className="text-sm font-medium text-[#1A1918]">
+              Параллельные активные запуски ({overview.active_runs.length})
+            </h2>
+            <div className="mt-3 overflow-x-auto rounded-lg border border-[#E5E2DC]">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#E5E2DC] bg-[#FAF9F7] text-[#6B6862]">
+                    <th className="px-3 py-2 font-medium">Проект</th>
+                    <th className="px-3 py-2 font-medium">Пакет</th>
+                    <th className="px-3 py-2 font-medium">Статус</th>
+                    <th className="px-3 py-2 font-medium">Пул / модель</th>
+                    <th className="px-3 py-2 font-medium">Уровень</th>
+                    <th className="px-3 py-2 text-right font-medium">Обновлён</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E5E2DC]">
+                  {overview.active_runs.map((ar) => (
+                    <tr
+                      key={ar.run_id}
+                      onClick={() => {
+                        setSelectedProjectId(ar.project_id);
+                        setSelectedPackageId(ar.package_id);
+                      }}
+                      className="cursor-pointer bg-[#FFFFFF] transition-colors hover:bg-[#FAF9F7]"
+                    >
+                      <td className="px-3 py-2 font-medium text-[#1A1918]">{ar.project_name}</td>
+                      <td className="px-3 py-2">
+                        <span className="font-mono-tabular text-[#6B6862]">{ar.package_key}</span>{" "}
+                        <span className="text-[#1A1918]">{ar.package_title}</span>
+                      </td>
+                      <td className="px-3 py-2">
+                        <span
+                          className={`inline-flex rounded border px-1.5 py-0.5 text-[11px] font-medium ${getStatusBadgeClasses(
+                            ar.status
+                          )}`}
+                        >
+                          {STATUS_LABELS_RU[ar.status]}
+                        </span>
+                      </td>
+                      <td className="font-mono-tabular px-3 py-2 text-[#6B6862]">
+                        {ar.active_pool_id ?? "—"}
+                        {ar.active_model ? ` · ${ar.active_model}` : ""}
+                      </td>
+                      <td className="font-mono-tabular px-3 py-2 text-[#6B6862]">{ar.tier}</td>
+                      <td className="font-mono-tabular px-3 py-2 text-right text-[#8C8880]">
+                        {formatTimeShort(ar.updated_at)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        ) : null}
+
+        {/* Project Switcher */}
+        <section aria-label="Выбор проекта">
+          <div className="flex flex-wrap items-center gap-2">
+            {overview.projects.length === 0 ? (
+              <div className="w-full rounded-xl border border-[#E5E2DC] bg-[#FFFFFF] p-6 text-sm text-[#6B6862]">
+                Зарегистрированных проектов пока нет. Добавьте проект через CLI{" "}
+                <code className="rounded bg-[#FAF9F7] px-1.5 py-0.5 text-xs">
+                  shipqueue project register
+                </code>
+                .
+              </div>
+            ) : (
+              overview.projects.map((proj) => {
+                const isSelected = selectedProject?.id === proj.id;
+                return (
+                  <button
+                    key={proj.id}
+                    type="button"
+                    onClick={() => setSelectedProjectId(proj.id)}
+                    className={`rounded-lg border px-4 py-2 text-sm transition-colors ${
+                      isSelected
+                        ? "border-[#1A1918] bg-[#1A1918] font-medium text-[#FFFFFF]"
+                        : "border-[#E5E2DC] bg-[#FFFFFF] text-[#1A1918] hover:border-[#1A1918]"
+                    }`}
+                  >
+                    <span>{proj.name}</span>
+                    <span
+                      className={`font-mono-tabular ml-2 text-xs ${
+                        isSelected ? "text-[#D4CFC6]" : "text-[#8C8880]"
+                      }`}
+                    >
+                      {proj.packages.length}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </section>
+
+        {selectedProject ? (
+          <div className="space-y-6">
+            {/* Open External Gates */}
+            {selectedProject.open_gates.length > 0 ? (
+              <section
+                aria-label="Открытые внешние гейты"
+                className="rounded-xl border border-[#EDE0B5] bg-[#FBF3DB]/55 p-5"
+              >
+                <h2 className="text-sm font-medium text-[#1A1918]">
+                  Открытые внешние гейты ({selectedProject.open_gates.length})
+                </h2>
+                <div className="mt-3 space-y-2">
+                  {selectedProject.open_gates.map((gate) => (
+                    <div
+                      key={gate.id}
+                      data-external-gate-id={gate.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#E5E2DC] bg-[#FFFFFF] px-4 py-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-[#1A1918]">{gate.label}</p>
+                        <p className="text-xs text-[#6B6862]">
+                          Пакет{" "}
+                          <span className="font-mono-tabular">{gate.package_key}</span> ·{" "}
+                          {gate.package_title}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={busyGateId === gate.id}
+                        onClick={() => handleSatisfyGate(gate.id)}
+                        className="rounded-md bg-[#1A1918] px-3.5 py-2 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#33312E] disabled:opacity-50"
+                      >
+                        {busyGateId === gate.id ? "Подтверждение..." : "Подтвердить гейт"}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            ) : null}
+
+            {/* Kanban Board */}
+            <section aria-label="Канбан пакетов">
+              <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
+                {KANBAN_COLUMNS.map((col) => {
+                  const items = selectedProject.packages.filter((pkg) => {
+                    const st = pkg.latest_run?.status ?? pkg.status;
+                    return col.statuses.includes(st);
+                  });
+
+                  return (
+                    <div
+                      key={col.id}
+                      data-kanban-col={col.id}
+                      className="flex min-h-[160px] flex-col rounded-xl border border-[#E5E2DC] bg-[#FFFFFF] p-3"
+                    >
+                      <div className="flex items-center justify-between border-b border-[#E5E2DC] pb-2">
+                        <h3 className="text-xs font-medium text-[#1A1918]">{col.label}</h3>
+                        <span className="font-mono-tabular text-xs text-[#8C8880]">
+                          {items.length}
+                        </span>
+                      </div>
+
+                      <div className="mt-2.5 flex-1 space-y-2">
+                        {items.length === 0 ? (
+                          <p className="py-4 text-center text-xs text-[#8C8880]">Пусто</p>
+                        ) : (
+                          items.map((pkg) => {
+                            const status = pkg.latest_run?.status ?? pkg.status;
+                            const isSelected = selectedPackage?.id === pkg.id;
+                            return (
+                              <button
+                                key={pkg.id}
+                                type="button"
+                                data-package-key={pkg.key}
+                                data-package-status={status}
+                                onClick={() => setSelectedPackageId(pkg.id)}
+                                className={`block w-full rounded-lg border p-3 text-left transition-colors ${
+                                  isSelected
+                                    ? "border-[#1A1918] bg-[#FAF9F7]"
+                                    : "border-[#E5E2DC] bg-[#FFFFFF] hover:border-[#8C8880]"
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-1">
+                                  <span className="font-mono-tabular whitespace-nowrap text-[11px] text-[#6B6862]">
+                                    {pkg.key}
+                                  </span>
+                                  <span
+                                    className={`whitespace-nowrap rounded border px-1.5 py-0.5 text-[10px] font-medium ${getStatusBadgeClasses(
+                                      status
+                                    )}`}
+                                  >
+                                    {STATUS_LABELS_RU[status]}
+                                  </span>
+                                </div>
+                                <p className="mt-1.5 line-clamp-2 text-xs font-medium text-[#1A1918]">
+                                  {pkg.title}
+                                </p>
+                                {pkg.latest_run?.active_pool_id ? (
+                                  <p className="font-mono-tabular mt-1.5 truncate text-[11px] text-[#8C8880]">
+                                    {pkg.latest_run.active_pool_id}
+                                  </p>
+                                ) : null}
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* Selected Package Details + Live Events Feed */}
+            <div className="grid gap-6 lg:grid-cols-12">
+              <div className="lg:col-span-7">
+                {selectedPackage ? (
+                  <AdminRunDetail
+                    pkg={selectedPackage}
+                    csrfToken={csrfToken}
+                    onActionCompleted={async () => {
+                      await refreshOverview();
+                      if (selectedProject) {
+                        await fetchNewEvents(selectedProject.id, false);
+                      }
+                    }}
+                    onAuthExpired={handleAuthExpired}
+                  />
+                ) : (
+                  <div className="rounded-xl border border-[#E5E2DC] bg-[#FFFFFF] p-6 text-sm text-[#6B6862]">
+                    Выберите пакет на доске, чтобы увидеть таймлайн фаз, скриншоты и кнопки решений.
+                  </div>
+                )}
+              </div>
+
+              <section
+                aria-label="Живая лента событий"
+                className="flex flex-col rounded-xl border border-[#E5E2DC] bg-[#FFFFFF] p-5 lg:col-span-5"
+              >
+                <div className="flex items-center justify-between border-b border-[#E5E2DC] pb-3">
+                  <div>
+                    <h3 className="text-sm font-medium text-[#1A1918]">Лента событий проекта</h3>
+                    <p className="text-xs text-[#6B6862]">
+                      Опрос каждые 3 с по последовательности seq
+                    </p>
+                  </div>
+                  <span className="font-mono-tabular text-xs text-[#8C8880]">
+                    {events.length} записей
+                  </span>
+                </div>
+
+                <div className="mt-3 max-h-[540px] space-y-2 overflow-y-auto pr-1">
+                  {events.length === 0 ? (
+                    <p className="py-6 text-center text-xs text-[#8C8880]">
+                      Событий по проекту пока нет.
+                    </p>
+                  ) : (
+                    [...events].reverse().map((ev) => (
+                      <div
+                        key={ev.seq}
+                        data-event-seq={ev.seq}
+                        className="rounded-lg border border-[#E5E2DC] bg-[#FAF9F7]/65 px-3 py-2.5 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono-tabular font-medium text-[#1A1918]">
+                            #{ev.seq} · {ev.event_type}
+                          </span>
+                          <span className="font-mono-tabular text-[11px] text-[#8C8880]">
+                            {formatTimeShort(ev.created_at)}
+                          </span>
+                        </div>
+                        <p className="mt-1 break-words text-[#6B6862]">{ev.message}</p>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </section>
+            </div>
+          </div>
+        ) : null}
+      </main>
+    </div>
+  );
+}

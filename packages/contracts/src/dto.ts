@@ -203,6 +203,98 @@ export function toPublicRunDto(row: Record<string, unknown>): PublicRunDto {
   };
 }
 
+export type RunArtifactKind = "screenshot_desktop" | "screenshot_mobile";
+
+export const MAX_RUN_ARTIFACT_BYTES = 5 * 1024 * 1024;
+
+export interface PublicRunArtifactDto {
+  id: string;
+  run_id: string;
+  kind: RunArtifactKind;
+  mime_type: "image/png";
+  size_bytes: number;
+  created_at: string;
+}
+
+export interface PublicRunPhaseDto {
+  id: string;
+  run_id: string;
+  phase_index: number;
+  title: string;
+  status: string;
+  executor_model: string | null;
+  reviewer_model: string | null;
+  commit_sha: string | null;
+  duration_ms: number | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PublicRunEventDto {
+  id: number;
+  run_id: string;
+  project_id: string;
+  seq: number;
+  event_type: string;
+  level: string;
+  message: string;
+  payload_json: Record<string, unknown> | null;
+  created_at: string;
+}
+
+export function toPublicRunArtifactDto(row: Record<string, unknown>): PublicRunArtifactDto {
+  return {
+    id: String(row.id),
+    run_id: String(pickField(row, "run_id", "runId")),
+    kind: String(row.kind) as RunArtifactKind,
+    mime_type: "image/png",
+    size_bytes: toNumber(pickField(row, "size_bytes", "sizeBytes")),
+    created_at: toIsoString(pickField(row, "created_at", "createdAt"))
+  };
+}
+
+export function toPublicRunPhaseDto(row: Record<string, unknown>): PublicRunPhaseDto {
+  const executorModel = pickField(row, "executor_model", "executorModel");
+  const reviewerModel = pickField(row, "reviewer_model", "reviewerModel");
+  const commitSha = pickField(row, "commit_sha", "commitSha");
+  const durationMs = pickField(row, "duration_ms", "durationMs");
+  const inputTokens = pickField(row, "input_tokens", "inputTokens");
+  const outputTokens = pickField(row, "output_tokens", "outputTokens");
+
+  return {
+    id: String(row.id),
+    run_id: String(pickField(row, "run_id", "runId")),
+    phase_index: toNumber(pickField(row, "phase_index", "phaseIndex")),
+    title: String(row.title),
+    status: String(row.status),
+    executor_model: executorModel == null ? null : String(executorModel),
+    reviewer_model: reviewerModel == null ? null : String(reviewerModel),
+    commit_sha: commitSha == null ? null : String(commitSha),
+    duration_ms: durationMs == null ? null : toNumber(durationMs),
+    input_tokens: inputTokens == null ? null : toNumber(inputTokens),
+    output_tokens: outputTokens == null ? null : toNumber(outputTokens),
+    created_at: toIsoString(pickField(row, "created_at", "createdAt")),
+    updated_at: toIsoString(pickField(row, "updated_at", "updatedAt"))
+  };
+}
+
+export function toPublicRunEventDto(row: Record<string, unknown>): PublicRunEventDto {
+  const payload = pickField(row, "payload_json", "payloadJson");
+  return {
+    id: toNumber(row.id),
+    run_id: String(pickField(row, "run_id", "runId")),
+    project_id: String(pickField(row, "project_id", "projectId")),
+    seq: toNumber(row.seq),
+    event_type: String(pickField(row, "event_type", "eventType")),
+    level: String(row.level),
+    message: String(row.message),
+    payload_json: (payload ?? null) as Record<string, unknown> | null,
+    created_at: toIsoString(pickField(row, "created_at", "createdAt"))
+  };
+}
+
 export function toPublicProviderHealthDto(
   row: Record<string, unknown>
 ): PublicProviderHealthDto {

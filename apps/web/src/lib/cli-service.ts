@@ -89,6 +89,15 @@ function timingSafeEqualHex(aHex: string, bHex: string): boolean {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 export const registerProjectBodySchema = z
   .object({
     slug: z
@@ -97,7 +106,13 @@ export const registerProjectBodySchema = z
       .min(1)
       .regex(/^[a-z0-9-]+$/, "slug must be lowercase alphanumeric with hyphens"),
     name: z.string().trim().min(1),
-    stage_url_template: z.string().trim().min(1).nullable().optional()
+    stage_url_template: z
+      .string()
+      .trim()
+      .min(1)
+      .refine(isSafeHttpUrl, "stage_url_template must be an http:// or https:// URL")
+      .nullable()
+      .optional()
   })
   .strict();
 

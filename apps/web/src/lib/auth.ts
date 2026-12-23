@@ -26,10 +26,11 @@ export function getWebSecretRedactor(): SecretRedactor {
   const cliToken = process.env.SHIPQUEUE_CLI_TOKEN?.trim() ?? "";
   const bridgeToken = process.env.SHIPQUEUE_BRIDGE_TOKEN?.trim() ?? "";
   const dbUrl = process.env.DATABASE_URL?.trim() ?? "";
-  const key = `${cliToken}\0${bridgeToken}\0${dbUrl}`;
+  const adminHash = process.env.SHIPQUEUE_ADMIN_PASSWORD_HASH?.trim() ?? "";
+  const key = `${cliToken}\0${bridgeToken}\0${dbUrl}\0${adminHash}`;
   if (key !== cachedRedactorKey) {
     cachedRedactorKey = key;
-    cachedRedactor = new SecretRedactor([cliToken, bridgeToken, dbUrl].filter(Boolean));
+    cachedRedactor = new SecretRedactor([cliToken, bridgeToken, dbUrl, adminHash].filter(Boolean));
   }
   return cachedRedactor;
 }

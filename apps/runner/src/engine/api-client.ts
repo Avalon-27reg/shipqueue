@@ -4,7 +4,9 @@ import type {
   PublicPackageDto,
   PublicProjectDto,
   PublicProviderHealthDto,
-  PublicRunDto
+  PublicRunArtifactDto,
+  PublicRunDto,
+  RunArtifactKind
 } from "@shipqueue/contracts";
 
 export interface ReconcileResponse {
@@ -217,6 +219,11 @@ export interface RunnerApiClient {
     base_ref_sha_by_project?: Record<string, string>;
     force?: boolean;
   }): Promise<{ woken_run_ids: string[]; re_audit_run_ids: string[] }>;
+  uploadRunArtifact?(input: {
+    run_id: string;
+    kind: RunArtifactKind;
+    content_base64: string;
+  }): Promise<{ artifact: PublicRunArtifactDto }>;
 }
 
 export class HttpApiError extends Error {
@@ -454,5 +461,16 @@ export class HttpRunnerApiClient implements RunnerApiClient {
     force?: boolean;
   }): Promise<{ woken_run_ids: string[]; re_audit_run_ids: string[] }> {
     return this.postJson("/api/runner/providers/wake-waiting-quota", input);
+  }
+
+  uploadRunArtifact(input: {
+    run_id: string;
+    kind: RunArtifactKind;
+    content_base64: string;
+  }): Promise<{ artifact: PublicRunArtifactDto }> {
+    return this.postJson(`/api/runner/runs/${encodeURIComponent(input.run_id)}/artifacts`, {
+      kind: input.kind,
+      content_base64: input.content_base64
+    });
   }
 }

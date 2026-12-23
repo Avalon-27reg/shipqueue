@@ -213,6 +213,15 @@ export const saveRevisionDraftBodySchema = z
   })
   .strict();
 
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 export const transitionBodySchema = z
   .object({
     run_id: z.string().uuid(),
@@ -221,7 +230,13 @@ export const transitionBodySchema = z
     base_trunk_sha: z.string().nullable().optional(),
     stage_verified_sha: z.string().nullable().optional(),
     plan_sha256: z.string().nullable().optional(),
-    stage_url: z.string().nullable().optional(),
+    stage_url: z
+      .string()
+      .trim()
+      .min(1)
+      .refine(isSafeHttpUrl, "stage_url must be an http:// or https:// URL")
+      .nullable()
+      .optional(),
     rollback_target_sha: z.string().nullable().optional(),
     min_compatible_rollback_sha: z.string().nullable().optional(),
     premerge_verdict_json: premergeVerdictSchema.nullable().optional(),
@@ -1830,7 +1845,10 @@ export async function transitionRun(
       runUpdate.stageVerifiedSha = null;
     }
     if (input.plan_sha256 !== undefined) runUpdate.planSha256 = input.plan_sha256;
-    if (input.stage_url !== undefined) runUpdate.stageUrl = input.stage_url;
+    if (input.stage_url !== undefined) {
+      runUpdate.stageUrl =
+        input.stage_url === null ? null : redactor.redactString(input.stage_url);
+    }
     if (input.rollback_target_sha !== undefined) {
       runUpdate.rollbackTargetSha = input.rollback_target_sha;
     }
@@ -1838,7 +1856,10 @@ export async function transitionRun(
       runUpdate.minCompatibleRollbackSha = input.min_compatible_rollback_sha;
     }
     if (input.premerge_verdict_json !== undefined) {
-      runUpdate.premergeVerdictJson = input.premerge_verdict_json;
+      runUpdate.premergeVerdictJson =
+        input.premerge_verdict_json === null
+          ? null
+          : redactor.redactValue(input.premerge_verdict_json);
     } else if (PREMERGE_INVALIDATING_STATES.has(input.to_status) || headChanged) {
       runUpdate.premergeVerdictJson = null;
     }
@@ -2512,10 +2533,15 @@ export async function listPendingCards(
 }
 
 export async function listProviderHealth(db: ShipQueueDb) {
+  const redactor = getWebSecretRedactor();
   const rows = await db.select().from(providerHealth).orderBy(asc(providerHealth.poolId));
-  return rows.map((row) =>
-    toPublicProviderHealthDto(row as unknown as Record<string, unknown>)
-  );
+  return rows.map((row) => {
+    const dto = toPublicProviderHealthDto(row as unknown as Record<string, unknown>);
+    return {
+      ...dto,
+      last_error: dto.last_error == null ? null : redactor.redactString(dto.last_error)
+    };
+  });
 }
 
 export async function upsertProviderHealth(

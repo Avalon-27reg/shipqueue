@@ -374,6 +374,19 @@ export class ShipQueueDaemon {
     return { recoveredPoolIds: probe.recoveredPoolIds, wokenRunIds };
   }
 
+  /**
+   * Syncs provider_health from the server and immediately probes any pool
+   * where /admin requested a manual probe (probe_requested_at != null).
+   */
+  async checkRequestedProbesNow(now: Date = new Date()): Promise<boolean> {
+    await this.quotaManager.syncFromServer().catch(() => undefined);
+    if (!this.quotaManager.hasPendingProbeRequests()) {
+      return false;
+    }
+    await this.probeQuotasAndWake(now);
+    return true;
+  }
+
   private getAllowedChatIds(): Array<string | number> {
     return this.config.telegram?.allowed_chat_ids ?? [];
   }
@@ -1347,6 +1360,14 @@ export class ShipQueueDaemon {
             await this.probeQuotasAndWake().catch((err) => {
               this.logger.warn(
                 `Quota probe error: ${this.redactor.redactString(
+                  err instanceof Error ? err.message : String(err)
+                )}`
+              );
+            });
+          } else {
+            await this.checkRequestedProbesNow().catch((err) => {
+              this.logger.warn(
+                `Requested quota probe error: ${this.redactor.redactString(
                   err instanceof Error ? err.message : String(err)
                 )}`
               );

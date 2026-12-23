@@ -1,11 +1,13 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type {
-  PremergeVerdict,
-  PublicPackageDto,
-  PublicProjectDto,
-  PublicRunDto
+import {
+  MAX_RUN_ARTIFACT_BYTES,
+  type PremergeVerdict,
+  type PublicPackageDto,
+  type PublicProjectDto,
+  type PublicRunDto,
+  type RunArtifactKind
 } from "@shipqueue/contracts";
 import type { ProjectConfig } from "../config.js";
 import type { RunnerApiClient } from "../engine/api-client.js";
@@ -403,25 +405,73 @@ export class StageAdapter {
       input.project.stage_url_template ||
       null;
 
-    // 5. Capture desktop + mobile screenshots (optional / safe degradation)
-    const capturer = input.screenshotCapturer ?? new PlaywrightScreenshotCapturer();
-    let screenshots: CapturedScreenshots = { warnings: [] };
-    if (stageUrl) {
+    // 5. Resolve screenshots: prefer paths written by stage_cmd into SHIPQUEUE_OUTPUT,
+    //    fallback to optional Playwright capturer
+    const outputDesktopPath = (stageOutput.SCREENSHOT_DESKTOP_PATH ?? "").trim() || undefined;
+    const outputMobilePath = (stageOutput.SCREENSHOT_MOBILE_PATH ?? "").trim() || undefined;
+
+    let screenshots: CapturedScreenshots = {
+      desktopPath: outputDesktopPath,
+      mobilePath: outputMobilePath,
+      warnings: []
+    };
+
+    if ((!screenshots.desktopPath || !screenshots.mobilePath) && stageUrl) {
+      const capturer = input.screenshotCapturer ?? new PlaywrightScreenshotCapturer();
       const screenshotDir =
         input.screenshotOutputDir ?? path.join(os.tmpdir(), "shipqueue-screenshots");
       try {
-        screenshots = await capturer.capture({
+        const captured = await capturer.capture({
           stageUrl,
           outputDir: screenshotDir,
           runId: input.run.id,
           signal: input.signal
         });
-      } catch (err) {
         screenshots = {
-          warnings: [
-            `Screenshot capturer error: ${err instanceof Error ? err.message : String(err)}`
-          ]
+          desktopPath: screenshots.desktopPath ?? captured.desktopPath,
+          mobilePath: screenshots.mobilePath ?? captured.mobilePath,
+          warnings: [...screenshots.warnings, ...captured.warnings]
         };
+      } catch (err) {
+        screenshots.warnings.push(
+          `Screenshot capturer error: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+
+    // 5.5 Upload PNG screenshot artifacts to control plane BEFORE transitioning to AWAITING_ACCEPTANCE
+    if (input.apiClient.uploadRunArtifact) {
+      const candidates: Array<{ kind: RunArtifactKind; filePath?: string }> = [
+        { kind: "screenshot_desktop", filePath: screenshots.desktopPath },
+        { kind: "screenshot_mobile", filePath: screenshots.mobilePath }
+      ];
+      for (const candidate of candidates) {
+        if (!candidate.filePath) continue;
+        try {
+          const stat = await fs.stat(candidate.filePath);
+          if (!stat.isFile() || stat.size <= 0) {
+            screenshots.warnings.push(`Skipped empty artifact ${candidate.kind}`);
+            continue;
+          }
+          if (stat.size > MAX_RUN_ARTIFACT_BYTES) {
+            screenshots.warnings.push(
+              `Skipped ${candidate.kind}: size ${stat.size} exceeds ${MAX_RUN_ARTIFACT_BYTES} bytes`
+            );
+            continue;
+          }
+          const bytes = await fs.readFile(candidate.filePath);
+          await input.apiClient.uploadRunArtifact({
+            run_id: input.run.id,
+            kind: candidate.kind,
+            content_base64: bytes.toString("base64")
+          });
+        } catch (err) {
+          screenshots.warnings.push(
+            `Artifact upload degraded safely (${candidate.kind}): ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
+        }
       }
     }
 

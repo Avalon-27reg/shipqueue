@@ -71,6 +71,15 @@ export class QuotaManager {
     return this.healthMap;
   }
 
+  hasPendingProbeRequests(): boolean {
+    for (const h of this.healthMap.values()) {
+      if (h.status !== "disabled" && h.probe_requested_at !== null) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   areAllCloudPoolsExhausted(): boolean {
     const cloudPools = this.pools.filter((p) => !p.local_fallback);
     const activeCloud = cloudPools.filter(
@@ -303,31 +312,49 @@ export class QuotaManager {
     if (pool.probe_kind === "http_models") {
       // Exhausted (402) does not auto-recover on timer
       if (current.status === "exhausted") {
+        if (current.probe_requested_at !== null) {
+          await this.persistHealth(
+            { ...current, last_probe_at: now.toISOString(), probe_requested_at: null },
+            true
+          );
+        }
         return { poolId: pool.id, recovered: false, status: "exhausted" };
       }
       const cooldownTs = current.cooldown_until ? Date.parse(current.cooldown_until) : 0;
       const cooldownElapsed =
         !current.cooldown_until || Number.isNaN(cooldownTs) || now.getTime() >= cooldownTs;
-      if (!cooldownElapsed) {
+      if (!cooldownElapsed && current.probe_requested_at === null) {
         return { poolId: pool.id, recovered: false, status: current.status };
       }
       if (!pool.probe_url) {
+        if (current.probe_requested_at !== null) {
+          await this.persistHealth(
+            { ...current, last_probe_at: now.toISOString(), probe_requested_at: null },
+            true
+          );
+        }
         return { poolId: pool.id, recovered: false, status: current.status };
       }
       try {
         const res = await this.fetchImpl(pool.probe_url, { method: "GET" });
         if (res.status === 200) {
+          const canRecoverNow = cooldownElapsed;
+          const nextStatus = canRecoverNow ? "healthy" : current.status;
           const next: ProviderHealthState = {
             ...current,
-            status: "healthy",
-            cooldown_until: null,
-            consecutive_failures: 0,
-            last_error: null,
+            status: nextStatus,
+            cooldown_until: canRecoverNow ? null : current.cooldown_until,
+            consecutive_failures: canRecoverNow ? 0 : current.consecutive_failures,
+            last_error: canRecoverNow ? null : current.last_error,
             last_probe_at: now.toISOString(),
             probe_requested_at: null
           };
           await this.persistHealth(next, true);
-          return { poolId: pool.id, recovered: wasUnavailable, status: "healthy" };
+          return {
+            poolId: pool.id,
+            recovered: canRecoverNow && wasUnavailable,
+            status: nextStatus
+          };
         }
         const next: ProviderHealthState = {
           ...current,
@@ -353,6 +380,12 @@ export class QuotaManager {
 
     // probe_kind === "none": exhausted never recovers by timer; cooldown recovers once now >= cooldown_until
     if (current.status === "exhausted") {
+      if (current.probe_requested_at !== null) {
+        await this.persistHealth(
+          { ...current, last_probe_at: now.toISOString(), probe_requested_at: null },
+          true
+        );
+      }
       return { poolId: pool.id, recovered: false, status: "exhausted" };
     }
     if (current.status === "cooldown" && current.cooldown_until) {
@@ -370,6 +403,15 @@ export class QuotaManager {
         await this.persistHealth(next, true);
         return { poolId: pool.id, recovered: true, status: "healthy" };
       }
+    }
+
+    if (current.probe_requested_at !== null) {
+      const next: ProviderHealthState = {
+        ...current,
+        last_probe_at: now.toISOString(),
+        probe_requested_at: null
+      };
+      await this.persistHealth(next, true);
     }
 
     return { poolId: pool.id, recovered: false, status: current.status };

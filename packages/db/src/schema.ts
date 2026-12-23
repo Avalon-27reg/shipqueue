@@ -3,6 +3,7 @@ import {
   bigserial,
   boolean,
   check,
+  customType,
   index,
   integer,
   jsonb,
@@ -15,7 +16,13 @@ import {
   uuid
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
-import type { PackageRunStatus, PremergeVerdict } from "@shipqueue/contracts";
+import type { PackageRunStatus, PremergeVerdict, RunArtifactKind } from "@shipqueue/contracts";
+
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() {
+    return "bytea";
+  }
+});
 
 const STATUS_CHECK_SQL = sql`status IN (
   'DRAFT','QUEUED','AUDITING','AWAITING_OWNER_INPUT','EXECUTING','VERIFYING',
@@ -105,12 +112,19 @@ export const runners = pgTable("runners", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
 });
 
-export const adminSessions = pgTable("admin_sessions", {
-  id: uuid("id").defaultRandom().primaryKey(),
-  tokenHash: text("token_hash").notNull().unique(),
-  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
-});
+export const adminSessions = pgTable(
+  "admin_sessions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tokenHash: text("token_hash").notNull().unique(),
+    csrfTokenHash: text("csrf_token_hash").notNull(),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [index("admin_sessions_expires_at_idx").on(table.expiresAt)]
+);
 
 export const runs = pgTable(
   "runs",
@@ -275,6 +289,27 @@ export const providerHealth = pgTable(
   ]
 );
 
+export const runArtifacts = pgTable(
+  "run_artifacts",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    runId: uuid("run_id")
+      .notNull()
+      .references(() => runs.id, { onDelete: "cascade" }),
+    kind: text("kind").$type<RunArtifactKind>().notNull(),
+    mimeType: text("mime_type").$type<"image/png">().notNull(),
+    sizeBytes: integer("size_bytes").notNull(),
+    contentBytes: bytea("content_bytes").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    index("run_artifacts_run_id_idx").on(table.runId, sql`${table.createdAt} DESC`),
+    check("run_artifacts_kind_check", sql`kind IN ('screenshot_desktop', 'screenshot_mobile')`),
+    check("run_artifacts_mime_type_check", sql`mime_type = 'image/png'`),
+    check("run_artifacts_size_bytes_check", sql`size_bytes > 0 AND size_bytes <= 5242880`)
+  ]
+);
+
 export const schema = {
   projects,
   packages,
@@ -284,6 +319,7 @@ export const schema = {
   adminSessions,
   runs,
   runPhases,
+  runArtifacts,
   stepCheckpoints,
   revisionDrafts,
   runEvents,
