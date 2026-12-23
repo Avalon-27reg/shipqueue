@@ -1,0 +1,194 @@
+#!/usr/bin/env node
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+export interface CliDependencies {
+  fetchImpl?: typeof fetch;
+  writeStdout?: (text: string) => void;
+  writeStderr?: (text: string) => void;
+  env?: NodeJS.ProcessEnv;
+}
+
+interface ParsedFlags {
+  positional: string[];
+  flags: Record<string, string>;
+}
+
+function parseArgv(argv: readonly string[]): ParsedFlags {
+  const positional: string[] = [];
+  const flags: Record<string, string> = {};
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]!;
+    if (token.startsWith("--")) {
+      const eqIdx = token.indexOf("=");
+      if (eqIdx !== -1) {
+        flags[token.slice(2, eqIdx)] = token.slice(eqIdx + 1);
+      } else {
+        const key = token.slice(2);
+        const next = argv[i + 1];
+        if (next === undefined || next.startsWith("--")) {
+          flags[key] = "true";
+        } else {
+          flags[key] = next;
+          i += 1;
+        }
+      }
+    } else {
+      positional.push(token);
+    }
+  }
+
+  return { positional, flags };
+}
+
+function usageText(): string {
+  return [
+    "ShipQueue CLI",
+    "",
+    "Usage:",
+    "  shipqueue project register --slug <slug> --name <name> [--stage-url-template <url>]",
+    "  shipqueue import-packages <file.json>",
+    "  shipqueue gate satisfy <gate_id> [--by <actor>]",
+    "  shipqueue decide <run_id> <action> [--commit-sha <sha>] [--idempotency-key <key>] [--target-status <status>] [--comment <text>] [--actor <actor>]",
+    "",
+    "Common flags / env:",
+    "  --api-url <url>   (env: SHIPQUEUE_API_URL, default: http://127.0.0.1:3200)",
+    "  --token <token>   (env: SHIPQUEUE_CLI_TOKEN or SHIPQUEUE_RUNNER_TOKEN)"
+  ].join("\n");
+}
+
+async function postCliJson(
+  fetchImpl: typeof fetch,
+  apiUrl: string,
+  token: string,
+  urlPath: string,
+  body: unknown
+): Promise<{ status: number; data: unknown }> {
+  const url = `${apiUrl.replace(/\/+$/, "")}${urlPath}`;
+  const res = await fetchImpl(url, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${token}`
+    },
+    body: JSON.stringify(body)
+  });
+
+  const text = await res.text();
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = { raw: text };
+  }
+  return { status: res.status, data };
+}
+
+export async function runCli(
+  argv: readonly string[],
+  deps: CliDependencies = {}
+): Promise<number> {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const writeStdout = deps.writeStdout ?? ((s: string) => process.stdout.write(s));
+  const writeStderr = deps.writeStderr ?? ((s: string) => process.stderr.write(s));
+  const env = deps.env ?? process.env;
+
+  const { positional, flags } = parseArgv(argv);
+  const cmd = positional[0];
+
+  if (!cmd || cmd === "help" || flags.help === "true") {
+    writeStdout(`${usageText()}\n`);
+    return 0;
+  }
+
+  const apiUrl = flags["api-url"] ?? env.SHIPQUEUE_API_URL ?? "http://127.0.0.1:3200";
+  const token = flags.token ?? env.SHIPQUEUE_CLI_TOKEN ?? env.SHIPQUEUE_RUNNER_TOKEN ?? "";
+  if (!token) {
+    writeStderr("Missing Bearer token: pass --token or set SHIPQUEUE_CLI_TOKEN / SHIPQUEUE_RUNNER_TOKEN\n");
+    return 1;
+  }
+
+  try {
+    if (cmd === "project" && positional[1] === "register") {
+      const slug = flags.slug;
+      const name = flags.name;
+      if (!slug || !name) {
+        writeStderr("project register requires --slug and --name\n");
+        return 1;
+      }
+      const payload: Record<string, unknown> = { slug, name };
+      if (flags["stage-url-template"]) {
+        payload.stage_url_template = flags["stage-url-template"];
+      }
+      const res = await postCliJson(fetchImpl, apiUrl, token, "/api/cli/projects/register", payload);
+      writeStdout(`${JSON.stringify(res.data, null, 2)}\n`);
+      return res.status >= 200 && res.status < 300 ? 0 : 1;
+    }
+
+    if (cmd === "import-packages") {
+      const fileArg = positional[1];
+      if (!fileArg) {
+        writeStderr("import-packages requires <file.json>\n");
+        return 1;
+      }
+      const raw = await fs.readFile(path.resolve(fileArg), "utf8");
+      const payload = JSON.parse(raw) as unknown;
+      const res = await postCliJson(fetchImpl, apiUrl, token, "/api/cli/packages/import", payload);
+      writeStdout(`${JSON.stringify(res.data, null, 2)}\n`);
+      return res.status >= 200 && res.status < 300 ? 0 : 1;
+    }
+
+    if (cmd === "gate" && positional[1] === "satisfy") {
+      const gateId = positional[2];
+      if (!gateId) {
+        writeStderr("gate satisfy requires <gate_id>\n");
+        return 1;
+      }
+      const payload: Record<string, unknown> = {
+        gate_id: gateId,
+        satisfied_by: flags.by ?? "owner"
+      };
+      const res = await postCliJson(fetchImpl, apiUrl, token, "/api/cli/gates/satisfy", payload);
+      writeStdout(`${JSON.stringify(res.data, null, 2)}\n`);
+      return res.status >= 200 && res.status < 300 ? 0 : 1;
+    }
+
+    if (cmd === "decide") {
+      const runId = positional[1];
+      const action = positional[2];
+      if (!runId || !action) {
+        writeStderr("decide requires <run_id> <action>\n");
+        return 1;
+      }
+      const payload: Record<string, unknown> = {
+        run_id: runId,
+        action,
+        idempotency_key: flags["idempotency-key"] ?? `cli-${runId}-${action}-${crypto.randomUUID()}`,
+        source: "cli"
+      };
+      if (flags["commit-sha"]) payload.expected_commit_sha = flags["commit-sha"];
+      if (flags["target-status"]) payload.target_status = flags["target-status"];
+      if (flags.comment) payload.comment = flags.comment;
+      if (flags.actor) payload.actor = flags.actor;
+
+      const res = await postCliJson(fetchImpl, apiUrl, token, "/api/cli/runs/decide", payload);
+      writeStdout(`${JSON.stringify(res.data, null, 2)}\n`);
+      return res.status >= 200 && res.status < 300 ? 0 : 1;
+    }
+
+    writeStderr(`Unknown command: ${positional.join(" ")}\n${usageText()}\n`);
+    return 1;
+  } catch (err) {
+    writeStderr(`CLI error: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  runCli(process.argv.slice(2)).then((code) => {
+    process.exit(code);
+  });
+}

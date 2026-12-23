@@ -1,0 +1,112 @@
+import crypto from "node:crypto";
+import { and, eq, isNull } from "drizzle-orm";
+import { runners, type ShipQueueDb } from "@shipqueue/db";
+import type { z } from "zod";
+
+export interface AuthenticatedRunner {
+  id: string;
+  name: string;
+}
+
+export interface AuthenticatedCliCaller {
+  kind: "cli_token" | "runner";
+  actor: string;
+  runnerId: string | null;
+}
+
+export function sha256Hex(value: string): string {
+  return crypto.createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+export function timingSafeEqualSha256(a: string, b: string): boolean {
+  const hashA = crypto.createHash("sha256").update(a, "utf8").digest();
+  const hashB = crypto.createHash("sha256").update(b, "utf8").digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+export function extractBearerToken(request: Request): string | null {
+  const header = request.headers.get("authorization");
+  if (!header) return null;
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  if (!match?.[1]) return null;
+  const token = match[1].trim();
+  return token.length > 0 ? token : null;
+}
+
+export async function authenticateRunner(
+  db: ShipQueueDb,
+  request: Request
+): Promise<AuthenticatedRunner | null> {
+  const token = extractBearerToken(request);
+  if (!token) return null;
+
+  const tokenHash = sha256Hex(token);
+  const [runner] = await db
+    .select({ id: runners.id, name: runners.name })
+    .from(runners)
+    .where(and(eq(runners.tokenHash, tokenHash), isNull(runners.revokedAt)))
+    .limit(1);
+
+  return runner ?? null;
+}
+
+export async function authenticateCli(
+  db: ShipQueueDb,
+  request: Request
+): Promise<AuthenticatedCliCaller | null> {
+  const token = extractBearerToken(request);
+  if (!token) return null;
+
+  const configuredCliToken = process.env.SHIPQUEUE_CLI_TOKEN?.trim();
+  if (configuredCliToken && timingSafeEqualSha256(token, configuredCliToken)) {
+    return {
+      kind: "cli_token",
+      actor: "cli",
+      runnerId: null
+    };
+  }
+
+  const runner = await authenticateRunner(db, request);
+  if (runner) {
+    return {
+      kind: "runner",
+      actor: runner.name,
+      runnerId: runner.id
+    };
+  }
+
+  return null;
+}
+
+export function jsonResponse(status: number, body: unknown): Response {
+  return Response.json(body, { status });
+}
+
+export async function parseJsonBody<S extends z.ZodTypeAny>(
+  request: Request,
+  schema: S
+): Promise<{ ok: true; data: z.output<S> } | { ok: false; response: Response }> {
+  let raw: unknown;
+  try {
+    raw = await request.json();
+  } catch {
+    return {
+      ok: false,
+      response: jsonResponse(400, { code: "INVALID_JSON", error: "Invalid JSON request body" })
+    };
+  }
+
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      response: jsonResponse(400, {
+        code: "VALIDATION_ERROR",
+        error: "Request validation failed",
+        issues: parsed.error.issues
+      })
+    };
+  }
+
+  return { ok: true, data: parsed.data };
+}

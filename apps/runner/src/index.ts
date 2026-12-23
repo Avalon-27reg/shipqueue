@@ -1,5 +1,18 @@
 import { PACKAGE_RUN_STATUSES } from "@shipqueue/contracts";
 
+export * from "./config.js";
+export * from "./adapters/index.js";
+export * from "./security/redactor.js";
+export * from "./security/sandbox.js";
+export * from "./security/protected-paths.js";
+export * from "./engine/api-client.js";
+export * from "./engine/git.js";
+export * from "./engine/heartbeat.js";
+export * from "./engine/phase-parser.js";
+export * from "./engine/preflight.js";
+export * from "./engine/harness.js";
+export * from "./cli.js";
+
 export interface RunnerStubInfo {
   name: string;
   version: string;
@@ -11,12 +24,7 @@ export function getRunnerStubInfo(): RunnerStubInfo {
   return {
     name: "@shipqueue/runner",
     version: "0.1.0",
-    phase: "wave-1-scaffold",
+    phase: "wave-1-harness-core",
     supportedStatusCount: PACKAGE_RUN_STATUSES.length
   };
-}
-
-if (process.argv[1]?.endsWith("index.js") || process.argv[1]?.endsWith("index.ts")) {
-  const info = getRunnerStubInfo();
-  console.log(`[shipqueue-runner] ${info.name}@${info.version} (${info.phase}) ready for Phase 2`);
 }

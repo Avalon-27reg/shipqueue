@@ -51,6 +51,7 @@ export const ALLOWED_TRANSITIONS: Record<PackageRunStatus, readonly PackageRunSt
     "PAUSED_BUDGET",
     "PAUSED_RECOVERY",
     "CONFLICT_BLOCKED",
+    "NEEDS_RESCOPE",
     "BLOCKED",
     "FAILED",
     "CANCELLED"

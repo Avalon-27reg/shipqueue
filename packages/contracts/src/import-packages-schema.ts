@@ -18,7 +18,7 @@ export const importPackageItemSchema = z
   })
   .strict();
 
-export const importPackagesFileSchema = z
+export const importPackagesPayloadSchema = z
   .object({
     project_slug: z
       .string()
@@ -42,18 +42,21 @@ export const importPackagesFileSchema = z
       }
       seen.add(pkg.key);
     }
-
-    const dagResult = validatePackageDag(
-      data.packages.map((p) => ({ key: p.key, depends_on: p.depends_on }))
-    );
-    if (!dagResult.ok) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["packages"],
-        message: `${dagResult.code}: ${dagResult.message}`
-      });
-    }
   });
 
+export const importPackagesFileSchema = importPackagesPayloadSchema.superRefine((data, ctx) => {
+  const dagResult = validatePackageDag(
+    data.packages.map((p) => ({ key: p.key, depends_on: p.depends_on }))
+  );
+  if (!dagResult.ok) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["packages"],
+      message: `${dagResult.code}: ${dagResult.message}`
+    });
+  }
+});
+
 export type ImportPackageItem = z.infer<typeof importPackageItemSchema>;
+export type ImportPackagesPayload = z.infer<typeof importPackagesPayloadSchema>;
 export type ImportPackagesFile = z.infer<typeof importPackagesFileSchema>;

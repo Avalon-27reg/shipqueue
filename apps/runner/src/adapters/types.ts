@@ -1,0 +1,94 @@
+export type AgentCapability = "audit" | "implement" | "review";
+export type AgentRole = AgentCapability;
+
+export interface AgentInvocationInput {
+  role: AgentRole;
+  model: string;
+  cwd: string;
+  prompt: string;
+  readOnly: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  agentHomeBaseDir?: string;
+  sandboxUser?: string;
+  onSpawn?: (pgid: number) => void;
+}
+
+export interface AgentInvocationResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  durationMs: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  model: string;
+  family: string;
+}
+
+export interface AgentAdapter {
+  readonly name: string;
+  readonly capabilities: readonly AgentCapability[];
+  run(input: AgentInvocationInput): Promise<AgentInvocationResult>;
+}
+
+export class AdapterCapabilityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AdapterCapabilityError";
+  }
+}
+
+/**
+ * Resolves the underlying provider/model family strictly from the actual model ID,
+ * NOT from the CLI wrapper/adapter name (prevents claude + agy(claude-opus) and
+ * gpt-6.1-sol + agy(gpt-6.1-sol) collusion).
+ */
+export function resolveModelFamily(modelId: string): string {
+  const normalized = modelId.trim().toLowerCase();
+  if (!normalized) {
+    throw new Error("Model ID must be a non-empty string");
+  }
+
+  // Unwrap wrapper forms like "agy(gpt-6.1-sol)" or "proxy(openrouter/o3)"
+  const parenMatch = /\(([^()]+)\)/.exec(normalized);
+  const candidate = parenMatch?.[1] ? parenMatch[1].trim() : normalized;
+  const targets = [candidate, normalized];
+
+  for (const target of targets) {
+    if (/(?:^|[/(:_\s-])(?:claude|anthropic)(?:$|[/):._\s-])/i.test(target) || target.includes("claude")) {
+      return "anthropic";
+    }
+    if (/(?:^|[/(:_\s-])(?:gpt-|codex|openai|o[1-9](?:[-.)/\s]|$))/i.test(target)) {
+      return "openai";
+    }
+    if (target.includes("deepseek")) {
+      return "deepseek";
+    }
+    if (/(?:^|[/(:_\s-])(?:gemini|google)(?:$|[/):._\s-])/i.test(target)) {
+      return "google";
+    }
+    if (/(?:^|[/(:_\s-])(?:qwen|alibaba)(?:$|[/):._\s-])/i.test(target)) {
+      return "alibaba";
+    }
+    if (/(?:^|[/(:_\s-])(?:llama|meta)(?:$|[/):._\s-])/i.test(target)) {
+      return "meta";
+    }
+    if (target.includes("mistral") || target.includes("mixtral")) {
+      return "mistral";
+    }
+  }
+
+  const slashIdx = candidate.indexOf("/");
+  if (slashIdx > 0) {
+    return candidate.slice(0, slashIdx);
+  }
+  return `custom:${candidate}`;
+}
+
+export function assertAdapterSupportsRole(adapter: AgentAdapter, role: AgentRole): void {
+  if (!adapter.capabilities.includes(role)) {
+    throw new AdapterCapabilityError(
+      `Adapter "${adapter.name}" does not support role "${role}" (allowed: ${adapter.capabilities.join(", ")})`
+    );
+  }
+}

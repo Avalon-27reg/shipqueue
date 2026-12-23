@@ -6,6 +6,9 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "bin": {
+    "shipqueue": "./dist/cli.js"
+  },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "lint": "eslint src",
@@ -13,6 +16,8 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@shipqueue/contracts": "workspace:*"
+    "@shipqueue/contracts": "workspace:*",
+    "yaml": "^2.9.1",
+    "zod": "^3.24.2"
   }
 }

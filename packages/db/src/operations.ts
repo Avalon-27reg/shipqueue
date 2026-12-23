@@ -60,6 +60,9 @@ export async function completeShipTransaction(
     const now = new Date();
     const runUpdate: Partial<typeof runs.$inferInsert> = {
       status: "SHIPPED",
+      runnerId: null,
+      leaseExpiresAt: null,
+      activePgid: null,
       updatedAt: now
     };
     if (input.rollbackTargetSha !== undefined) {
