@@ -11,6 +11,7 @@ import {
 } from "../config.js";
 import {
   buildCodexArgs,
+  buildOpenCodeDeepSeekArgs,
   createOpenCodeDeepSeekAdapter,
   resolveModelFamily
 } from "../adapters/index.js";
@@ -420,5 +421,13 @@ describe("Security, sandbox isolation, and Zarubin model separation", () => {
     const promptIdx = codexArgs.indexOf("--inject-flag prompt text");
     expect(promptIdx).toBeGreaterThan(0);
     expect(codexArgs[promptIdx - 1]).toBe("--");
+
+    const deepseekArgs = buildOpenCodeDeepSeekArgs({
+      model: "deepseek/deepseek-v4-pro",
+      prompt: "--inject-flag review prompt"
+    });
+    expect(deepseekArgs.slice(0, 4)).toEqual(["run", "--pure", "-m", "deepseek/deepseek-v4-pro"]);
+    expect(deepseekArgs[4]).toBe("--");
+    expect(deepseekArgs[5]).toBe("--inject-flag review prompt");
   });
 });

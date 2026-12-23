@@ -9,6 +9,13 @@ import {
   type AgentInvocationResult
 } from "./types.js";
 
+export function buildOpenCodeDeepSeekArgs(params: {
+  model: string;
+  prompt: string;
+}): string[] {
+  return ["run", "--pure", "-m", params.model, "--", params.prompt];
+}
+
 export function createOpenCodeDeepSeekAdapter(binary = "opencode-deepseek"): AgentAdapter {
   const adapter: AgentAdapter = {
     name: "opencode-deepseek",
@@ -22,7 +29,7 @@ export function createOpenCodeDeepSeekAdapter(binary = "opencode-deepseek"): Age
       }
 
       const model = input.model.trim();
-      const args = ["-m", model, "--", input.prompt];
+      const args = buildOpenCodeDeepSeekArgs({ model, prompt: input.prompt });
 
       const res = await runInSandbox({
         command: binary,

@@ -427,6 +427,24 @@ export class HarnessRunner {
         baseTrunkSha = wt.baseSha;
       }
 
+      for (const setupCmd of projectCfg.worktree_setup_cmds ?? []) {
+        const setupRes = await runInSandbox({
+          command: "/bin/sh",
+          args: ["-c", setupCmd],
+          cwd: worktreePath,
+          agentHomeBaseDir: this.config.runner.agent_home,
+          sandboxUser: this.config.runner.sandbox_user,
+          signal: heartbeat.signal,
+          onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
+        });
+        heartbeat.setActivePgid(null);
+        if (setupRes.exitCode !== 0) {
+          return await blockRun(
+            `WORKTREE_SETUP_FAILED: "${setupCmd}" exited ${setupRes.exitCode}: ${this.redactor.redactString(`${setupRes.stdout}\n${setupRes.stderr}`).trim().slice(0, 800)}`
+          );
+        }
+      }
+
       // ================================================================
       // STAGE 2: EXECUTING (plan mode OR revision mode)
       // ================================================================
@@ -608,6 +626,7 @@ export class HarnessRunner {
 
           const phaseStart = Date.now();
           let lastErrorSig: string | null = null;
+          let lastFeedback: string | null = null;
           let revisionApproved = false;
 
           for (let attempt = 1; attempt <= this.config.runner.max_fix_attempts; attempt += 1) {
@@ -617,8 +636,11 @@ export class HarnessRunner {
             const revPrompt = [
               `Execute revision round #${revisionNo} (attempt ${attempt}).`,
               workflowContext ? `Repository context:\n${workflowContext}` : "",
-              `Owner feedback items:\n${JSON.stringify(claimed.revision_draft, null, 2)}`
-            ].join("\n\n");
+              `Owner feedback items:\n${JSON.stringify(claimed.revision_draft, null, 2)}`,
+              lastFeedback ? `Previous attempt feedback to fix:\n${lastFeedback}` : ""
+            ]
+              .filter(Boolean)
+              .join("\n\n");
 
             const execOut = await executor.run({
               role: "implement",
@@ -641,6 +663,7 @@ export class HarnessRunner {
                 return await blockRun(`CIRCUIT_BREAKER: repeated revision executor failure (${sig})`);
               }
               lastErrorSig = sig;
+              lastFeedback = `Executor exited ${execOut.exitCode}: ${this.redactor.redactString(execOut.stderr.slice(0, 3000))}`;
               continue;
             }
 
@@ -651,6 +674,7 @@ export class HarnessRunner {
                 return await blockRun(`CIRCUIT_BREAKER: repeated phase_verify failure (${sig})`);
               }
               lastErrorSig = sig;
+              lastFeedback = `Command "${verifyRes.cmd}" exited ${verifyRes.exitCode}:\n${this.redactor.redactString(verifyRes.output.slice(0, 3000))}`;
               continue;
             }
 
@@ -661,13 +685,14 @@ export class HarnessRunner {
             const diffText = await getDiffText(worktreePath, projectCfg.base_ref);
             const reviewRes = await runReadOnlyReview(
               worktreePath,
-              `Review revision #${revisionNo}. Output strict JSON {"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"..."}.\n\nDiff:\n${diffText}`
+              `Review revision #${revisionNo}. Output strict JSON ONLY with no extra keys: {"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...","findings":[]}.\n\nDiff:\n${diffText}`
             );
 
             if (reviewRes.approved) {
               revisionApproved = true;
               break;
             }
+            lastFeedback = `Independent reviewer requested changes: ${this.redactor.redactString(reviewRes.summary.slice(0, 3000))}`;
           }
 
           if (!revisionApproved) {
@@ -719,6 +744,7 @@ export class HarnessRunner {
             for (const phase of openPhases) {
               const phaseStart = Date.now();
               let lastErrorSig: string | null = null;
+              let lastFeedback: string | null = null;
               let phasePassed = false;
               let phaseInputTokens = 0;
               let phaseOutputTokens = 0;
@@ -729,9 +755,13 @@ export class HarnessRunner {
 
                 const phasePrompt = [
                   `Implement phase "${phase.title}" (attempt ${attempt}).`,
+                  "Follow TDD (red tests first where applicable), keep changes scoped to this phase, and do NOT mark [x] in the plan file (the harness marks [x] after independent verification).",
                   workflowContext ? `Repository context:\n${workflowContext}` : "",
-                  `Plan content:\n${planContent}`
-                ].join("\n\n");
+                  `Plan content:\n${planContent}`,
+                  lastFeedback ? `Previous attempt feedback to fix:\n${lastFeedback}` : ""
+                ]
+                  .filter(Boolean)
+                  .join("\n\n");
 
                 const execOut = await executor.run({
                   role: "implement",
@@ -756,6 +786,7 @@ export class HarnessRunner {
                     return await blockRun(`CIRCUIT_BREAKER: repeated executor failure on ${phase.title}`);
                   }
                   lastErrorSig = sig;
+                  lastFeedback = `Executor exited ${execOut.exitCode}: ${this.redactor.redactString(execOut.stderr.slice(0, 3000))}`;
                   continue;
                 }
 
@@ -767,6 +798,7 @@ export class HarnessRunner {
                     return await blockRun(`CIRCUIT_BREAKER: repeated phase_verify failure (${verifyRes.cmd})`);
                   }
                   lastErrorSig = sig;
+                  lastFeedback = `Command "${verifyRes.cmd}" exited ${verifyRes.exitCode}:\n${this.redactor.redactString(verifyRes.output.slice(0, 3000))}`;
                   continue;
                 }
 
@@ -778,13 +810,14 @@ export class HarnessRunner {
                 const diffText = await getDiffText(worktreePath, projectCfg.base_ref);
                 const reviewRes = await runReadOnlyReview(
                   worktreePath,
-                  `Independently review phase "${phase.title}". Output strict JSON {"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"..."}.\n\nDiff:\n${diffText}`
+                  `Independently review phase "${phase.title}". Output strict JSON ONLY with no extra keys: {"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...","findings":[]}.\n\nDiff:\n${diffText}`
                 );
 
                 if (reviewRes.approved) {
                   phasePassed = true;
                   break;
                 }
+                lastFeedback = `Independent reviewer requested changes: ${this.redactor.redactString(reviewRes.summary.slice(0, 3000))}`;
               }
 
               if (!phasePassed) {
@@ -969,8 +1002,20 @@ export class HarnessRunner {
           const diffText = await getDiffText(worktreePath, projectCfg.base_ref);
           const premergePrompt = [
             "Perform strict 4-point premerge check (regression, side_effects, think_ahead, compatibility) + floor_guard.",
-            "Every pass item MUST include a non-empty evidence string.",
-            "Output strict JSON matching premergeVerdictSchema.",
+            "Every item with status \"pass\" MUST include a non-empty evidence string.",
+            "Do NOT modify any files (read-only clone).",
+            "Respond with STRICT JSON ONLY matching this exact schema (no extra keys):",
+            JSON.stringify(
+              {
+                regression: { status: "pass | fail | unchecked", evidence: "concrete verification evidence" },
+                side_effects: { status: "pass | fail | unchecked", evidence: "contracts/consumers check" },
+                think_ahead: { status: "pass | fail | unchecked", evidence: "edge cases, zero/large data, concurrency" },
+                compatibility: { status: "pass | fail | unchecked", evidence: "backward compatibility, migrations, flags" },
+                floor_guard: { status: "pass | fail | unchecked", exit_code: 0, notes: [] }
+              },
+              null,
+              2
+            ),
             `Diff (${projectCfg.base_ref}...HEAD):\n${diffText}`
           ].join("\n\n");
 

@@ -74,6 +74,7 @@ export const projectConfigSchema = z
       max_run_minutes: 180,
       max_tokens: 500_000
     }),
+    worktree_setup_cmds: z.array(z.string().trim().min(1)).default([]),
     phase_verify_cmds: z.array(z.string().trim().min(1)).default([]),
     verify_cmds: z.array(z.string().trim().min(1)).default([]),
     trusted_scripts: trustedScriptsSchema.optional()
