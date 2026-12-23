@@ -1,4 +1,5 @@
 import { runInSandbox } from "../security/sandbox.js";
+import { parseOpenCodeNdjson } from "./json-extract.js";
 import {
   AdapterCapabilityError,
   assertAdapterSupportsRole,
@@ -12,8 +13,14 @@ import {
 export function buildOpenCodeDeepSeekArgs(params: {
   model: string;
   prompt: string;
+  format?: "default" | "json";
 }): string[] {
-  return ["run", "--pure", "-m", params.model, "--", params.prompt];
+  const args = ["run", "--pure", "-m", params.model];
+  if (params.format === "json") {
+    args.push("--format", "json");
+  }
+  args.push("--", params.prompt);
+  return args;
 }
 
 export function createOpenCodeDeepSeekAdapter(binary = "opencode-deepseek"): AgentAdapter {
@@ -29,7 +36,7 @@ export function createOpenCodeDeepSeekAdapter(binary = "opencode-deepseek"): Age
       }
 
       const model = input.model.trim();
-      const args = buildOpenCodeDeepSeekArgs({ model, prompt: input.prompt });
+      const args = buildOpenCodeDeepSeekArgs({ model, prompt: input.prompt, format: "json" });
 
       const res = await runInSandbox({
         command: binary,
@@ -43,11 +50,14 @@ export function createOpenCodeDeepSeekAdapter(binary = "opencode-deepseek"): Age
         onSpawn: input.onSpawn
       });
 
+      const parsed = parseOpenCodeNdjson(res.stdout);
       return {
-        stdout: res.stdout,
+        stdout: parsed.text,
         stderr: res.stderr,
         exitCode: res.exitCode,
         durationMs: res.durationMs,
+        inputTokens: parsed.inputTokens,
+        outputTokens: parsed.outputTokens,
         model,
         family: resolveModelFamily(model)
       };

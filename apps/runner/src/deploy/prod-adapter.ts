@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import {
   classifySqlMigrations,
-  type MigrationClassification,
+  type MultiMigrationClassification,
   type PublicPackageDto,
   type PublicProjectDto,
   type PublicRunDto
@@ -29,6 +29,7 @@ export type ShellProdShipOutcome =
   | {
       outcome: "ok";
       rollbackTargetSha?: string;
+      minCompatibleRollbackSha?: string;
       deployStarted: boolean;
       output: ShipQueueOutputData;
       stdout: string;
@@ -58,6 +59,7 @@ export type ShellProdShipOutcome =
       reason: string;
       deployStarted: boolean;
       rollbackTargetSha?: string;
+      minCompatibleRollbackSha?: string;
       output: ShipQueueOutputData;
       stdout: string;
       stderr: string;
@@ -66,8 +68,10 @@ export type ShellProdShipOutcome =
 
 export interface MigrationAnalysisResult {
   files: string[];
+  txFiles: string[];
+  noTxFiles: string[];
   hasMigrations: boolean;
-  classification: MigrationClassification;
+  classification: MultiMigrationClassification;
   hasContractMigration: boolean;
   destructiveGate: boolean;
   requiresExpandApproval: boolean;
@@ -120,6 +124,8 @@ export async function analyzePendingMigrations(options: {
     const emptyClassification = classifySqlMigrations([]);
     return {
       files: [],
+      txFiles: [],
+      noTxFiles: [],
       hasMigrations: false,
       classification: emptyClassification,
       hasContractMigration: false,
@@ -139,11 +145,16 @@ export async function analyzePendingMigrations(options: {
     );
     return {
       files: matchedFiles.map((f) => f.path),
+      txFiles: [],
+      noTxFiles: [],
       hasMigrations: true,
       classification: {
         safe: false,
         has_contract_migration: true,
         destructive_gate: true,
+        requires_no_tx: false,
+        tx_files: [],
+        no_tx_files: [],
         statements: [],
         reasons
       },
@@ -164,6 +175,8 @@ export async function analyzePendingMigrations(options: {
   const classification = classifySqlMigrations(loadedFiles);
   return {
     files: matchedFiles.map((f) => f.path),
+    txFiles: classification.tx_files,
+    noTxFiles: classification.no_tx_files,
     hasMigrations: true,
     classification,
     hasContractMigration: classification.has_contract_migration,
@@ -247,12 +260,14 @@ export class ShellProdAdapter {
       const output = await readShipQueueOutputFile(outputHandle.filePath);
       const deployStarted = isDeployStartedFlag(output);
       const rollbackTargetSha = output.ROLLBACK_TARGET?.trim() || undefined;
+      const minCompatibleRollbackSha = output.MIN_COMPATIBLE_ROLLBACK_SHA?.trim() || undefined;
       const reason = output.REASON?.trim() || "";
 
       if (cmdRes.exitCode === 0 && output.STATUS === "ok") {
         return {
           outcome: "ok",
           rollbackTargetSha,
+          minCompatibleRollbackSha,
           deployStarted,
           output,
           stdout: cmdRes.stdout,
@@ -298,6 +313,7 @@ export class ShellProdAdapter {
         reason: unknownReason,
         deployStarted,
         rollbackTargetSha,
+        minCompatibleRollbackSha,
         output,
         stdout: cmdRes.stdout,
         stderr: cmdRes.stderr,
@@ -310,6 +326,7 @@ export class ShellProdAdapter {
         reason: err instanceof Error ? err.message : String(err),
         deployStarted: isDeployStartedFlag(output),
         rollbackTargetSha: output.ROLLBACK_TARGET?.trim() || undefined,
+        minCompatibleRollbackSha: output.MIN_COMPATIBLE_ROLLBACK_SHA?.trim() || undefined,
         output,
         stdout: "",
         stderr: "",
@@ -326,6 +343,7 @@ export class ShellProdAdapter {
     worktreePath: string;
     headCommitSha: string;
     migrationFiles: readonly string[];
+    noTxMigrationFiles?: readonly string[];
     runId: string;
     projectSlug: string;
     timeoutMs?: number;
@@ -357,6 +375,7 @@ export class ShellProdAdapter {
           SHIPQUEUE_WORKTREE_PATH: options.worktreePath,
           SHIPQUEUE_HEAD_COMMIT_SHA: options.headCommitSha,
           SHIPQUEUE_MIGRATION_FILES: options.migrationFiles.join("\n"),
+          SHIPQUEUE_MIGRATION_NO_TX_FILES: (options.noTxMigrationFiles ?? []).join("\n"),
           SHIPQUEUE_RUN_ID: options.runId,
           SHIPQUEUE_PROJECT_SLUG: options.projectSlug
         }
@@ -455,7 +474,9 @@ export interface ExecuteShipFlowInput {
   redactor?: SecretRedactor;
   timeoutMs?: number;
   signal?: AbortSignal;
+  postShipSignal?: AbortSignal;
   onSpawn?: (pgid: number) => void;
+  beforeLeaseRelease?: () => Promise<void>;
   beforePostShipHook?: () => Promise<void>;
 }
 
@@ -464,6 +485,7 @@ export type ExecuteShipFlowResult =
       outcome: "shipped";
       status: "SHIPPED";
       rollbackTargetSha?: string;
+      minCompatibleRollbackSha?: string;
       postShipWarning?: string;
     }
   | {
@@ -499,6 +521,7 @@ export type ExecuteShipFlowResult =
       status: "DEPLOY_UNKNOWN";
       deployStarted: boolean;
       rollbackTargetSha?: string;
+      minCompatibleRollbackSha?: string;
       reason: string;
     };
 
@@ -538,6 +561,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
         message: `Rebase conflict onto ${input.projectConfig.base_ref} during ship`,
         payload_json: { latest_base_sha: latestBaseSha, stderr: safeStderr }
       });
+      await input.beforeLeaseRelease?.();
       await input.apiClient.transition({
         run_id: input.run.id,
         to_status: "CONFLICT_BLOCKED",
@@ -565,6 +589,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
         new_head_sha: rebased.headSha
       }
     });
+    await input.beforeLeaseRelease?.();
     await input.apiClient.transition({
       run_id: input.run.id,
       to_status: "VERIFYING",
@@ -601,6 +626,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
       payload_json: { files: migrationAnalysis.files, reasons }
     });
     if (input.run.status !== "BLOCKED") {
+      await input.beforeLeaseRelease?.();
       await input.apiClient.transition({
         run_id: input.run.id,
         to_status: "BLOCKED",
@@ -628,6 +654,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
         payload_json: { files: migrationAnalysis.files }
       });
       if (input.run.status !== "AWAITING_OWNER_MIGRATION") {
+        await input.beforeLeaseRelease?.();
         await input.apiClient.transition({
           run_id: input.run.id,
           to_status: "AWAITING_OWNER_MIGRATION",
@@ -648,6 +675,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
 
     const migrateCmd = input.projectConfig.trusted_scripts?.migrate_cmd;
     if (!migrateCmd) {
+      await input.beforeLeaseRelease?.();
       await input.apiClient.transition({
         run_id: input.run.id,
         to_status: "DEPLOY_UNKNOWN",
@@ -666,7 +694,8 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
       expectedSha256: input.projectConfig.trusted_scripts?.migrate_cmd_sha256,
       worktreePath: input.worktreePath,
       headCommitSha: input.run.head_commit_sha ?? latestBaseSha,
-      migrationFiles: migrationAnalysis.files,
+      migrationFiles: migrationAnalysis.txFiles,
+      noTxMigrationFiles: migrationAnalysis.noTxFiles,
       runId: input.run.id,
       projectSlug: input.project.slug,
       timeoutMs: input.timeoutMs,
@@ -683,6 +712,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
         level: "error",
         message: safeReason
       });
+      await input.beforeLeaseRelease?.();
       await input.apiClient.transition({
         run_id: input.run.id,
         to_status: "DEPLOY_UNKNOWN",
@@ -701,6 +731,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
   // 3. Run trusted ship_cmd via ShellProdAdapter
   const shipCmd = input.projectConfig.trusted_scripts?.ship_cmd;
   if (!shipCmd) {
+    await input.beforeLeaseRelease?.();
     await input.apiClient.transition({
       run_id: input.run.id,
       to_status: "DEPLOY_UNKNOWN",
@@ -738,6 +769,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
       level: "warn",
       message: `Ship lock is busy: ${shipRes.reason}`
     });
+    await input.beforeLeaseRelease?.();
     await input.apiClient.transition({
       run_id: input.run.id,
       to_status: "SHIP_LOCK_BUSY",
@@ -758,6 +790,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
       level: "warn",
       message: `ship_cmd signaled migration_required (exit 5): ${shipRes.reason}`
     });
+    await input.beforeLeaseRelease?.();
     await input.apiClient.transition({
       run_id: input.run.id,
       to_status: "AWAITING_OWNER_MIGRATION",
@@ -781,13 +814,16 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
       message: `Production deploy outcome unknown (never auto-retried): ${safeReason}`,
       payload_json: {
         deploy_started: shipRes.deployStarted,
-        rollback_target_sha: shipRes.rollbackTargetSha ?? null
+        rollback_target_sha: shipRes.rollbackTargetSha ?? null,
+        min_compatible_rollback_sha: shipRes.minCompatibleRollbackSha ?? null
       }
     });
+    await input.beforeLeaseRelease?.();
     await input.apiClient.transition({
       run_id: input.run.id,
       to_status: "DEPLOY_UNKNOWN",
       rollback_target_sha: shipRes.rollbackTargetSha ?? null,
+      min_compatible_rollback_sha: shipRes.minCompatibleRollbackSha ?? null,
       reason: safeReason
     });
     return {
@@ -795,16 +831,19 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
       status: "DEPLOY_UNKNOWN",
       deployStarted: shipRes.deployStarted,
       rollbackTargetSha: shipRes.rollbackTargetSha,
+      minCompatibleRollbackSha: shipRes.minCompatibleRollbackSha,
       reason: safeReason
     };
   }
 
-  // 4. Atomic SQL transaction: SHIPPED + release active_staging_run_id = NULL
+  // 4. Stop heartbeat before atomic SHIPPED commit (which sets runner_id = NULL)
+  await input.beforeLeaseRelease?.();
   await input.apiClient.completeShip({
     run_id: input.run.id,
     project_id: input.project.id,
     package_id: input.pkg.id,
-    rollback_target_sha: shipRes.rollbackTargetSha ?? null
+    rollback_target_sha: shipRes.rollbackTargetSha ?? null,
+    min_compatible_rollback_sha: shipRes.minCompatibleRollbackSha ?? null
   });
 
   // 5. Independent recoverable post_ship_cmd: crash or failure NEVER rolls back SHIPPED or re-locks staging
@@ -824,8 +863,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
         projectSlug: input.project.slug,
         rollbackTargetSha: shipRes.rollbackTargetSha ?? null,
         timeoutMs: input.timeoutMs,
-        signal: input.signal,
-        onSpawn: input.onSpawn
+        signal: input.postShipSignal
       });
       if (!postRes.ok) {
         postShipWarning = redactor.redactString(postRes.warning);
@@ -853,6 +891,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
     outcome: "shipped",
     status: "SHIPPED",
     rollbackTargetSha: shipRes.rollbackTargetSha,
+    minCompatibleRollbackSha: shipRes.minCompatibleRollbackSha,
     postShipWarning
   };
 }

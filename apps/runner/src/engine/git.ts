@@ -158,6 +158,52 @@ export async function createReadOnlyClone(
   await runGit(cloneDir, ["remote", "remove", "origin"], { allowFailure: true });
 }
 
+export function makeRunBranchAndWorktree(
+  worktreeRoot: string,
+  projectSlug: string,
+  packageKey: string,
+  attemptNo: number,
+  runId: string,
+  suffix?: string
+): { branchName: string; worktreePath: string } {
+  const branchSafeKey = packageKey.toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+  const shortRunId = runId.slice(0, 8);
+  const branchName = `shipqueue/${branchSafeKey}-a${attemptNo}-${shortRunId}`;
+  const baseName = `${projectSlug}-${branchSafeKey}-a${attemptNo}-${shortRunId}`;
+  const dirName = suffix ? `${baseName}-${suffix}` : baseName;
+  const worktreePath = path.join(worktreeRoot, dirName);
+  return { branchName, worktreePath };
+}
+
+interface ParsedWorktreeEntry {
+  worktreePath: string;
+  branchRef?: string;
+}
+
+function parseWorktreeListPorcelain(output: string): ParsedWorktreeEntry[] {
+  const entries: ParsedWorktreeEntry[] = [];
+  let current: ParsedWorktreeEntry | null = null;
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      if (current) {
+        entries.push(current);
+        current = null;
+      }
+      continue;
+    }
+    if (line.startsWith("worktree ")) {
+      if (current) entries.push(current);
+      current = { worktreePath: line.slice("worktree ".length).trim() };
+    } else if (current && line.startsWith("branch ")) {
+      current.branchRef = line.slice("branch ".length).trim();
+    }
+  }
+  if (current) entries.push(current);
+  return entries;
+}
+
 export async function createCleanWorktree(params: {
   repoPath: string;
   worktreePath: string;
@@ -177,10 +223,30 @@ export async function createCleanWorktree(params: {
   // Clean up stale worktree at target path if present
   await cleanupWorktree(params.repoPath, params.worktreePath).catch(() => undefined);
 
+  // Detach only confirmed stale worktrees attached to this exact branch (e.g. after SIGKILL on another suffix)
+  const targetBranchRef = `refs/heads/${params.branchName}`;
+  const resolvedRepoPath = await fs
+    .realpath(params.repoPath)
+    .catch(() => path.resolve(params.repoPath));
+  const wtListRes = await runGit(params.repoPath, ["worktree", "list", "--porcelain"], {
+    allowFailure: true
+  });
+  if (wtListRes.exitCode === 0) {
+    const entries = parseWorktreeListPorcelain(wtListRes.stdout);
+    for (const entry of entries) {
+      if (entry.branchRef !== targetBranchRef) continue;
+      const resolvedEntry = await fs
+        .realpath(entry.worktreePath)
+        .catch(() => path.resolve(entry.worktreePath));
+      if (resolvedEntry === resolvedRepoPath) continue;
+      await cleanupWorktree(params.repoPath, entry.worktreePath).catch(() => undefined);
+    }
+  }
+
   // Check if branch already exists (e.g. revision round resuming on feature branch)
   const branchCheck = await runGit(
     params.repoPath,
-    ["show-ref", "--verify", "--quiet", `refs/heads/${params.branchName}`],
+    ["show-ref", "--verify", "--quiet", targetBranchRef],
     { allowFailure: true }
   );
 
@@ -225,6 +291,20 @@ export async function cleanupWorktree(repoPath: string, worktreePath: string): P
   await runGit(repoPath, ["worktree", "remove", "--force", worktreePath], { allowFailure: true });
   await fs.rm(worktreePath, { recursive: true, force: true }).catch(() => undefined);
   await runGit(repoPath, ["worktree", "prune"], { allowFailure: true });
+}
+
+export async function keepFailedWorktree(
+  repoPath: string,
+  worktreePath: string
+): Promise<string> {
+  const uniqueSuffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const failedPath = path.join(
+    path.dirname(worktreePath),
+    `failed-${path.basename(worktreePath)}-${uniqueSuffix}`
+  );
+  await fs.rename(worktreePath, failedPath);
+  await runGit(repoPath, ["worktree", "prune"], { allowFailure: true }).catch(() => undefined);
+  return failedPath;
 }
 
 export async function pruneExpiredFailedWorktrees(

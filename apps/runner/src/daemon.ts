@@ -1,4 +1,3 @@
-import path from "node:path";
 import type {
   PackageRunStatus,
   PremergeVerdict,
@@ -7,7 +6,7 @@ import type {
   PublicRunDto
 } from "@shipqueue/contracts";
 import { createDefaultAdapterRegistry, type AgentAdapter } from "./adapters/index.js";
-import type { RunnerConfig } from "./config.js";
+import type { ProjectConfig, RunnerConfig } from "./config.js";
 import {
   executeShipFlow,
   isRollbackCompatible,
@@ -29,10 +28,16 @@ import {
   type ReconcileResponse,
   type RunnerApiClient
 } from "./engine/api-client.js";
-import { cleanupWorktree, createCleanWorktree, getHeadSha } from "./engine/git.js";
+import {
+  cleanupWorktree,
+  createCleanWorktree,
+  getHeadSha,
+  makeRunBranchAndWorktree
+} from "./engine/git.js";
 import { HarnessRunner, type HarnessRunOutcome } from "./engine/harness.js";
 import { HeartbeatController } from "./engine/heartbeat.js";
 import { SecretRedactor } from "./security/redactor.js";
+import { runInSandbox } from "./security/sandbox.js";
 import {
   TelegramAcceptanceBridge,
   type DecideRunRequest,
@@ -69,6 +74,7 @@ export interface ShipQueueDaemonOptions {
   forbiddenTelegramTokens?: readonly string[];
   fetchImpl?: typeof fetch;
   pollIntervalMs?: number;
+  maxSentCardKeys?: number;
   secretsToRedact?: readonly string[];
   logger?: DaemonLogger;
 }
@@ -84,24 +90,22 @@ export interface DaemonTickResult {
   shipOutcome?: ExecuteShipFlowResult;
 }
 
-function makeBranchAndWorktree(
-  worktreeRoot: string,
-  projectSlug: string,
-  packageKey: string,
-  attemptNo: number,
+const DEFAULT_MAX_SENT_CARD_KEYS = 1000;
+
+function makeCardDedupKey(
   runId: string,
-  suffix: string
-): { branchName: string; worktreePath: string } {
-  const branchSafeKey = packageKey.toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
-  const branchName = `shipqueue/${branchSafeKey}-a${attemptNo}`;
-  const worktreePath = path.join(
-    worktreeRoot,
-    `${projectSlug}-${branchSafeKey}-a${attemptNo}-${runId.slice(0, 8)}-${suffix}`
-  );
-  return { branchName, worktreePath };
+  status: PackageRunStatus,
+  headCommitSha: string | null,
+  eventVersion?: string | number | null
+): string {
+  return `${runId}:${status}:${headCommitSha ?? ""}:${eventVersion ?? ""}`;
 }
 
-function makeCardDedupKey(runId: string, status: PackageRunStatus, headCommitSha: string | null): string {
+function makeDirectAckKey(
+  runId: string,
+  status: PackageRunStatus,
+  headCommitSha: string | null
+): string {
   return `${runId}:${status}:${headCommitSha ?? ""}`;
 }
 
@@ -181,7 +185,9 @@ export class ShipQueueDaemon {
   private readonly logger: DaemonLogger;
   private readonly telegramClient: TelegramBotClient | null;
   private readonly telegramBridge: TelegramAcceptanceBridge | null;
-  private readonly sentCardKeys = new Set<string>();
+  private readonly sentCardKeys = new Map<string, number>();
+  private readonly pendingDirectAck = new Set<string>();
+  private readonly maxSentCardKeys: number;
   private abortController: AbortController | null = null;
 
   constructor(options: ShipQueueDaemonOptions) {
@@ -189,6 +195,7 @@ export class ShipQueueDaemon {
     this.apiClient = options.apiClient;
     this.bridgeApiClient = options.bridgeApiClient ?? null;
     this.pollIntervalMs = options.pollIntervalMs ?? 5_000;
+    this.maxSentCardKeys = Math.max(1, options.maxSentCardKeys ?? DEFAULT_MAX_SENT_CARD_KEYS);
     this.logger = options.logger ?? defaultLogger;
     this.screenshotCapturer = options.screenshotCapturer;
     this.stageAdapter = options.stageAdapter ?? new StageAdapter();
@@ -248,6 +255,50 @@ export class ShipQueueDaemon {
 
   private getAllowedChatIds(): Array<string | number> {
     return this.config.telegram?.allowed_chat_ids ?? [];
+  }
+
+  private rememberSentCardKey(key: string): void {
+    if (this.sentCardKeys.has(key)) {
+      this.sentCardKeys.delete(key);
+    }
+    this.sentCardKeys.set(key, Date.now());
+    while (this.sentCardKeys.size > this.maxSentCardKeys) {
+      const oldestKey = this.sentCardKeys.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.sentCardKeys.delete(oldestKey);
+    }
+  }
+
+  private async runWorktreeSetupCmds(
+    projectCfg: ProjectConfig,
+    worktreePath: string,
+    heartbeat: HeartbeatController,
+    signal?: AbortSignal
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const cmds = projectCfg.worktree_setup_cmds ?? [];
+    for (const setupCmd of cmds) {
+      const setupRes = await runInSandbox({
+        command: "/bin/sh",
+        args: ["-c", setupCmd],
+        cwd: worktreePath,
+        agentHomeBaseDir: this.config.runner.agent_home,
+        sandboxUser: this.config.runner.sandbox_user,
+        signal: linkSignals(signal, heartbeat.signal),
+        onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
+      });
+      heartbeat.setActivePgid(null);
+      if (setupRes.exitCode !== 0) {
+        const output = this.redactor
+          .redactString(`${setupRes.stdout}\n${setupRes.stderr}`)
+          .trim()
+          .slice(0, 800);
+        return {
+          ok: false,
+          reason: `WORKTREE_SETUP_FAILED: "${setupCmd}" exited ${String(setupRes.exitCode)}: ${output}`
+        };
+      }
+    }
+    return { ok: true };
   }
 
   private createTelegramBridgeApi(): TelegramBridgeApi {
@@ -487,7 +538,7 @@ export class ShipQueueDaemon {
       return { outcome: "blocked", status: "BLOCKED", reason };
     }
 
-    const { branchName, worktreePath } = makeBranchAndWorktree(
+    const { branchName, worktreePath } = makeRunBranchAndWorktree(
       this.config.runner.worktree_root,
       params.project.slug,
       params.pkg.key,
@@ -519,7 +570,6 @@ export class ShipQueueDaemon {
       });
 
       const headCommitSha = params.run.head_commit_sha ?? (await getHeadSha(worktreePath));
-      heartbeat.start();
 
       const stageRes = await this.stageAdapter.deploy({
         apiClient: this.apiClient,
@@ -533,16 +583,21 @@ export class ShipQueueDaemon {
         screenshotCapturer: this.screenshotCapturer,
         redactor: this.redactor,
         signal: linkSignals(signal, heartbeat.signal),
-        onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
+        onSpawn: (pgid) => heartbeat.setActivePgid(pgid),
+        beforeDeploy: async () => {
+          heartbeat.start();
+          return this.runWorktreeSetupCmds(projectCfg, worktreePath, heartbeat, signal);
+        },
+        beforeLeaseRelease: () => heartbeat.stopAndWait()
       });
 
       if (stageRes.outcome === "awaiting_acceptance" && this.telegramBridge) {
-        const dedupKey = makeCardDedupKey(
+        const directKey = makeDirectAckKey(
           params.run.id,
           "AWAITING_ACCEPTANCE",
           stageRes.stageVerifiedSha
         );
-        if (!this.sentCardKeys.has(dedupKey)) {
+        if (!this.pendingDirectAck.has(directKey)) {
           const updatedRun: PublicRunDto = {
             ...params.run,
             status: "AWAITING_ACCEPTANCE",
@@ -557,16 +612,16 @@ export class ShipQueueDaemon {
               stageRes.brief
             );
           }
-          this.sentCardKeys.add(dedupKey);
-          this.sentCardKeys.add(
-            makeCardDedupKey(params.run.id, "AWAITING_ACCEPTANCE", headCommitSha)
+          this.pendingDirectAck.add(directKey);
+          this.pendingDirectAck.add(
+            makeDirectAckKey(params.run.id, "AWAITING_ACCEPTANCE", headCommitSha)
           );
         }
       }
 
       return stageRes;
     } finally {
-      heartbeat.stop();
+      await heartbeat.stopAndWait();
       await cleanupWorktree(projectCfg.repo_path, worktreePath).catch(() => undefined);
     }
   }
@@ -591,7 +646,7 @@ export class ShipQueueDaemon {
       };
     }
 
-    const { branchName, worktreePath } = makeBranchAndWorktree(
+    const { branchName, worktreePath } = makeRunBranchAndWorktree(
       this.config.runner.worktree_root,
       claimed.project.slug,
       claimed.package.key,
@@ -624,6 +679,31 @@ export class ShipQueueDaemon {
 
       heartbeat.start();
 
+      const setupRes = await this.runWorktreeSetupCmds(projectCfg, worktreePath, heartbeat, signal);
+      if (!setupRes.ok) {
+        await this.apiClient.appendEvent({
+          run_id: claimed.run.id,
+          project_id: claimed.project.id,
+          event_type: "ship.worktree_setup.failed",
+          level: "error",
+          message: setupRes.reason
+        });
+        await heartbeat.stopAndWait();
+        await this.apiClient.transition({
+          run_id: claimed.run.id,
+          to_status: "DEPLOY_UNKNOWN",
+          reason: setupRes.reason
+        });
+        const setupFailedOutcome: ExecuteShipFlowResult = {
+          outcome: "deploy_unknown",
+          status: "DEPLOY_UNKNOWN",
+          deployStarted: false,
+          reason: setupRes.reason
+        };
+        await this.notifyShipOutcome(claimed, setupFailedOutcome);
+        return setupFailedOutcome;
+      }
+
       const shipRes = await executeShipFlow({
         apiClient: this.apiClient,
         prodAdapter: this.prodAdapter,
@@ -635,13 +715,15 @@ export class ShipQueueDaemon {
         ownerApprovedExpandMigrations: Boolean(claimed.owner_approved_expand_migrations),
         redactor: this.redactor,
         signal: linkSignals(signal, heartbeat.signal),
-        onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
+        postShipSignal: signal,
+        onSpawn: (pgid) => heartbeat.setActivePgid(pgid),
+        beforeLeaseRelease: () => heartbeat.stopAndWait()
       });
 
       await this.notifyShipOutcome(claimed, shipRes);
       return shipRes;
     } finally {
-      heartbeat.stop();
+      await heartbeat.stopAndWait();
       await cleanupWorktree(projectCfg.repo_path, worktreePath).catch(() => undefined);
     }
   }
@@ -656,7 +738,7 @@ export class ShipQueueDaemon {
     const headSha = claimed.run.head_commit_sha;
 
     if (shipRes.outcome === "shipped") {
-      const dedupKey = makeCardDedupKey(claimed.run.id, "SHIPPED", headSha);
+      const dedupKey = makeCardDedupKey(claimed.run.id, "SHIPPED", headSha, "shipped");
       if (this.sentCardKeys.has(dedupKey)) return;
       const lines = [
         `[${claimed.project.name}] Пакет ${claimed.package.key} (${claimed.package.title}) выкачен в прод (SHIPPED).`
@@ -668,15 +750,14 @@ export class ShipQueueDaemon {
         lines.push(`Предупреждение post_ship: ${shipRes.postShipWarning}`);
       }
       await this.notifyChatsText(lines.join("\n"));
-      this.sentCardKeys.add(dedupKey);
+      this.rememberSentCardKey(dedupKey);
       return;
     }
 
     if (!this.telegramBridge) return;
 
     if (shipRes.outcome === "awaiting_owner_migration") {
-      const dedupKey = makeCardDedupKey(claimed.run.id, "AWAITING_OWNER_MIGRATION", headSha);
-      if (this.sentCardKeys.has(dedupKey)) return;
+      const directKey = makeDirectAckKey(claimed.run.id, "AWAITING_OWNER_MIGRATION", headSha);
       const ctx: TelegramRunContext = {
         run: {
           ...claimed.run,
@@ -690,13 +771,12 @@ export class ShipQueueDaemon {
       for (const chatId of chatIds) {
         await this.telegramBridge.sendOwnerMigrationCard(chatId, ctx);
       }
-      this.sentCardKeys.add(dedupKey);
+      this.pendingDirectAck.add(directKey);
       return;
     }
 
     if (shipRes.outcome === "contract_migration_blocked") {
-      const dedupKey = makeCardDedupKey(claimed.run.id, "BLOCKED", headSha);
-      if (this.sentCardKeys.has(dedupKey)) return;
+      const directKey = makeDirectAckKey(claimed.run.id, "BLOCKED", headSha);
       const ctx: TelegramRunContext = {
         run: {
           ...claimed.run,
@@ -710,13 +790,12 @@ export class ShipQueueDaemon {
       for (const chatId of chatIds) {
         await this.telegramBridge.sendOwnerMigrationCard(chatId, ctx, shipRes.reasons);
       }
-      this.sentCardKeys.add(dedupKey);
+      this.pendingDirectAck.add(directKey);
       return;
     }
 
     if (shipRes.outcome === "conflict_blocked") {
-      const dedupKey = makeCardDedupKey(claimed.run.id, "CONFLICT_BLOCKED", headSha);
-      if (this.sentCardKeys.has(dedupKey)) return;
+      const directKey = makeDirectAckKey(claimed.run.id, "CONFLICT_BLOCKED", headSha);
       const ctx: TelegramRunContext = {
         run: { ...claimed.run, status: "CONFLICT_BLOCKED" },
         package: claimed.package,
@@ -729,13 +808,12 @@ export class ShipQueueDaemon {
           shipRes.stderr || "REBASE_CONFLICT_ON_SHIP"
         );
       }
-      this.sentCardKeys.add(dedupKey);
+      this.pendingDirectAck.add(directKey);
       return;
     }
 
     if (shipRes.outcome === "ship_lock_busy") {
-      const dedupKey = makeCardDedupKey(claimed.run.id, "SHIP_LOCK_BUSY", headSha);
-      if (this.sentCardKeys.has(dedupKey)) return;
+      const directKey = makeDirectAckKey(claimed.run.id, "SHIP_LOCK_BUSY", headSha);
       const ctx: TelegramRunContext = {
         run: { ...claimed.run, status: "SHIP_LOCK_BUSY" },
         package: claimed.package,
@@ -744,18 +822,19 @@ export class ShipQueueDaemon {
       for (const chatId of chatIds) {
         await this.telegramBridge.sendAttentionCard(chatId, ctx, shipRes.reason);
       }
-      this.sentCardKeys.add(dedupKey);
+      this.pendingDirectAck.add(directKey);
       return;
     }
 
     if (shipRes.outcome === "deploy_unknown") {
-      const dedupKey = makeCardDedupKey(claimed.run.id, "DEPLOY_UNKNOWN", headSha);
-      if (this.sentCardKeys.has(dedupKey)) return;
+      const directKey = makeDirectAckKey(claimed.run.id, "DEPLOY_UNKNOWN", headSha);
       const ctx: TelegramRunContext = {
         run: {
           ...claimed.run,
           status: "DEPLOY_UNKNOWN",
-          rollback_target_sha: shipRes.rollbackTargetSha ?? claimed.run.rollback_target_sha
+          rollback_target_sha: shipRes.rollbackTargetSha ?? claimed.run.rollback_target_sha,
+          min_compatible_rollback_sha:
+            shipRes.minCompatibleRollbackSha ?? claimed.run.min_compatible_rollback_sha
         },
         package: claimed.package,
         project: claimed.project
@@ -763,7 +842,7 @@ export class ShipQueueDaemon {
       for (const chatId of chatIds) {
         await this.telegramBridge.sendDeployUnknownCard(chatId, ctx, shipRes.reason);
       }
-      this.sentCardKeys.add(dedupKey);
+      this.pendingDirectAck.add(directKey);
     }
   }
 
@@ -772,12 +851,27 @@ export class ShipQueueDaemon {
     const chatIds = this.getAllowedChatIds();
     if (chatIds.length === 0) return false;
 
+    const eventVersion =
+      item.latest_event?.id != null
+        ? `ev:${item.latest_event.id}`
+        : `upd:${item.run.updated_at}`;
     const dedupKey = makeCardDedupKey(
+      item.run.id,
+      item.run.status,
+      item.run.head_commit_sha,
+      eventVersion
+    );
+    if (this.sentCardKeys.has(dedupKey)) {
+      return false;
+    }
+
+    const directKey = makeDirectAckKey(
       item.run.id,
       item.run.status,
       item.run.head_commit_sha
     );
-    if (this.sentCardKeys.has(dedupKey)) {
+    if (this.pendingDirectAck.delete(directKey)) {
+      this.rememberSentCardKey(dedupKey);
       return false;
     }
 
@@ -864,7 +958,7 @@ export class ShipQueueDaemon {
       }
     }
 
-    this.sentCardKeys.add(dedupKey);
+    this.rememberSentCardKey(dedupKey);
     return true;
   }
 
@@ -872,14 +966,50 @@ export class ShipQueueDaemon {
     if (!this.telegramBridge || !this.apiClient.getPendingCards) {
       return 0;
     }
-    const { cards } = await this.apiClient.getPendingCards({
+    const chatIds = this.getAllowedChatIds();
+    if (chatIds.length === 0) return 0;
+
+    const { cards, pending_gates: pendingGates = [] } = await this.apiClient.getPendingCards({
       project_slugs: Object.keys(this.config.projects)
     });
     let dispatched = 0;
     for (const item of cards) {
       const sent = await this.dispatchCardItem(item);
       if (sent) dispatched += 1;
+
+      for (const gate of item.external_gates ?? []) {
+        if (gate.status !== "pending") continue;
+        const gateKey = `gate:${gate.id}:${gate.status}`;
+        if (this.sentCardKeys.has(gateKey)) continue;
+        for (const chatId of chatIds) {
+          await this.telegramBridge.sendExternalGateCard(chatId, {
+            gateId: gate.id,
+            projectName: item.project.name,
+            packageKey: item.package.key,
+            label: gate.label
+          });
+        }
+        this.rememberSentCardKey(gateKey);
+        dispatched += 1;
+      }
     }
+
+    for (const gateItem of pendingGates) {
+      if (gateItem.gate.status !== "pending") continue;
+      const gateKey = `gate:${gateItem.gate.id}:${gateItem.gate.status}`;
+      if (this.sentCardKeys.has(gateKey)) continue;
+      for (const chatId of chatIds) {
+        await this.telegramBridge.sendExternalGateCard(chatId, {
+          gateId: gateItem.gate.id,
+          projectName: gateItem.project.name,
+          packageKey: gateItem.package.key,
+          label: gateItem.gate.label
+        });
+      }
+      this.rememberSentCardKey(gateKey);
+      dispatched += 1;
+    }
+
     return dispatched;
   }
 

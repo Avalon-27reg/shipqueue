@@ -1,4 +1,5 @@
 import { runInSandbox } from "../security/sandbox.js";
+import { parseCodexNdjson } from "./json-extract.js";
 import {
   assertAdapterSupportsRole,
   filterAllowedAdapterEnv,
@@ -24,6 +25,7 @@ export function buildCodexArgs(params: {
     params.cwd,
     "-s",
     params.sandboxMode,
+    "--json",
     "--",
     params.prompt
   ];
@@ -51,11 +53,14 @@ export function createCodexAdapter(binary = "codex"): AgentAdapter {
         onSpawn: input.onSpawn
       });
 
+      const parsed = parseCodexNdjson(res.stdout);
       return {
-        stdout: res.stdout,
+        stdout: parsed.text,
         stderr: res.stderr,
         exitCode: res.exitCode,
         durationMs: res.durationMs,
+        inputTokens: parsed.inputTokens,
+        outputTokens: parsed.outputTokens,
         model,
         family: resolveModelFamily(model)
       };

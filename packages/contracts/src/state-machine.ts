@@ -76,7 +76,7 @@ export const ALLOWED_TRANSITIONS: Record<PackageRunStatus, readonly PackageRunSt
     "FAILED",
     "CANCELLED"
   ],
-  READY_FOR_STAGING: ["STAGING", "PAUSED", "CANCELLED"],
+  READY_FOR_STAGING: ["STAGING", "PAUSED", "BLOCKED", "CANCELLED"],
   STAGING: [
     "AWAITING_ACCEPTANCE",
     "PAUSED",

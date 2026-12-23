@@ -1,4 +1,5 @@
 import { runInSandbox } from "../security/sandbox.js";
+import { parseClaudeJsonOutput } from "./json-extract.js";
 import {
   assertAdapterSupportsRole,
   filterAllowedAdapterEnv,
@@ -8,29 +9,20 @@ import {
   type AgentInvocationResult
 } from "./types.js";
 
-function parseClaudeJsonOutput(rawStdout: string): {
-  text: string;
-  inputTokens?: number;
-  outputTokens?: number;
-} {
-  const trimmed = rawStdout.trim();
-  if (!trimmed) return { text: "" };
-  try {
-    const parsed = JSON.parse(trimmed) as {
-      result?: unknown;
-      usage?: { input_tokens?: number; output_tokens?: number };
-    };
-    if (typeof parsed.result === "string") {
-      return {
-        text: parsed.result,
-        inputTokens: parsed.usage?.input_tokens,
-        outputTokens: parsed.usage?.output_tokens
-      };
-    }
-  } catch {
-    // Fallback to raw stdout if CLI output is not wrapped JSON
+export function buildClaudeArgs(params: {
+  model: string;
+  prompt: string;
+  readOnly: boolean;
+}): string[] {
+  const args = ["-p", "--output-format", "json"];
+  if (params.readOnly) {
+    args.push("--permission-mode", "plan");
   }
-  return { text: rawStdout };
+  if (params.model.trim()) {
+    args.push("--model", params.model.trim());
+  }
+  args.push("--", params.prompt);
+  return args;
 }
 
 export function createClaudeAdapter(binary = "claude"): AgentAdapter {
@@ -40,11 +32,8 @@ export function createClaudeAdapter(binary = "claude"): AgentAdapter {
     async run(input: AgentInvocationInput): Promise<AgentInvocationResult> {
       assertAdapterSupportsRole(adapter, input.role);
       const model = input.model.trim();
-      const args = ["-p", "--output-format", "json"];
-      if (model) {
-        args.push("--model", model);
-      }
-      args.push("--", input.prompt);
+      const readOnly = input.readOnly || input.role !== "implement";
+      const args = buildClaudeArgs({ model, prompt: input.prompt, readOnly });
 
       const res = await runInSandbox({
         command: binary,

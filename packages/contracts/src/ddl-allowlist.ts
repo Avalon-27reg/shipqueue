@@ -16,8 +16,14 @@ export interface MigrationClassification {
   safe: boolean;
   has_contract_migration: boolean;
   destructive_gate: boolean;
+  requires_no_tx?: boolean;
   statements: SqlStatementClassification[];
   reasons: string[];
+}
+
+export interface MultiMigrationClassification extends MigrationClassification {
+  tx_files: string[];
+  no_tx_files: string[];
 }
 
 const IDENT = `(?:[A-Za-z_][A-Za-z0-9_$]*|"[^"]+")`;
@@ -571,6 +577,7 @@ export function classifySqlMigration(sql: string): MigrationClassification {
       safe: false,
       has_contract_migration: true,
       destructive_gate: true,
+      requires_no_tx: false,
       statements: [],
       reasons: [split.error]
     };
@@ -581,6 +588,7 @@ export function classifySqlMigration(sql: string): MigrationClassification {
       safe: false,
       has_contract_migration: true,
       destructive_gate: true,
+      requires_no_tx: false,
       statements: [],
       reasons: ["Empty or comment-only SQL migration (fail-closed)"]
     };
@@ -588,25 +596,45 @@ export function classifySqlMigration(sql: string): MigrationClassification {
 
   const classified = split.statements.map((stmt) => classifySingleStatement(stmt));
   const unsafe = classified.filter((item) => !item.safe);
-  const safe = unsafe.length === 0;
+  const hasConcurrently = classified.some(
+    (item) => item.matchedRule === "CREATE_INDEX_CONCURRENTLY"
+  );
+  const hasNonConcurrently = classified.some(
+    (item) => item.matchedRule !== "CREATE_INDEX_CONCURRENTLY"
+  );
+
+  const reasons = unsafe.map((item) => item.reason);
+  const isMixedConcurrently = hasConcurrently && hasNonConcurrently;
+  if (isMixedConcurrently) {
+    reasons.push(
+      "MIXED_CONCURRENTLY_MIGRATION: CREATE INDEX CONCURRENTLY cannot be mixed with other DDL statements in the same SQL file"
+    );
+  }
+
+  const safe = unsafe.length === 0 && !isMixedConcurrently;
+  const requiresNoTx = safe && hasConcurrently && !hasNonConcurrently;
 
   return {
     safe,
     has_contract_migration: !safe,
     destructive_gate: !safe,
+    requires_no_tx: requiresNoTx,
     statements: classified,
-    reasons: unsafe.map((item) => item.reason)
+    reasons
   };
 }
 
 export function classifySqlMigrations(
   files: readonly { path: string; sql: string }[]
-): MigrationClassification {
+): MultiMigrationClassification {
   if (files.length === 0) {
     return {
       safe: true,
       has_contract_migration: false,
       destructive_gate: false,
+      requires_no_tx: false,
+      tx_files: [],
+      no_tx_files: [],
       statements: [],
       reasons: []
     };
@@ -614,6 +642,8 @@ export function classifySqlMigrations(
 
   const allStatements: SqlStatementClassification[] = [];
   const allReasons: string[] = [];
+  const txFiles: string[] = [];
+  const noTxFiles: string[] = [];
   let safe = true;
 
   for (const file of files) {
@@ -624,6 +654,10 @@ export function classifySqlMigrations(
       for (const reason of result.reasons) {
         allReasons.push(`${file.path}: ${reason}`);
       }
+    } else if (result.requires_no_tx) {
+      noTxFiles.push(file.path);
+    } else {
+      txFiles.push(file.path);
     }
   }
 
@@ -631,6 +665,9 @@ export function classifySqlMigrations(
     safe,
     has_contract_migration: !safe,
     destructive_gate: !safe,
+    requires_no_tx: safe && noTxFiles.length > 0,
+    tx_files: safe ? txFiles : [],
+    no_tx_files: safe ? noTxFiles : [],
     statements: allStatements,
     reasons: allReasons
   };

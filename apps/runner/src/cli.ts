@@ -95,7 +95,7 @@ function usageText(): string {
     "  shipqueue project register --slug <slug> --name <name> [--stage-url-template <url>]",
     "  shipqueue import-packages <file.json>",
     "  shipqueue gate satisfy <gate_id> [--by <actor>]",
-    "  shipqueue decide <run_id> <action> [--commit-sha <sha>] [--idempotency-key <key>] [--target-status <status>] [--comment <text>] [--actor <actor>]",
+    "  shipqueue decide <run_id> <action> [--commit-sha <sha>] [--confirm-nonce <nonce>] [--idempotency-key <key>] [--target-status <status>] [--comment <text>] [--actor <actor>]",
     "",
     "Common flags / env:",
     "  --api-url <url>   (env: SHIPQUEUE_API_URL, default: http://127.0.0.1:3200)",
@@ -310,6 +310,7 @@ export async function runCli(
         source: "cli"
       };
       if (flags["commit-sha"]) payload.expected_commit_sha = flags["commit-sha"];
+      if (flags["confirm-nonce"]) payload.confirm_nonce = flags["confirm-nonce"];
       if (flags["target-status"]) payload.target_status = flags["target-status"];
       if (flags.comment) payload.comment = flags.comment;
       if (flags.actor) payload.actor = flags.actor;

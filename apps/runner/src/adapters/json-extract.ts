@@ -1,0 +1,418 @@
+export interface ParsedAgentStreamOutput {
+  text: string;
+  inputTokens?: number;
+  outputTokens?: number;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+interface BalancedObjectCandidate {
+  value: Record<string, unknown>;
+  start: number;
+  end: number;
+}
+
+function tryParseBalancedObjectAt(text: string, startIdx: number): BalancedObjectCandidate | null {
+  if (text[startIdx] !== "{") return null;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = startIdx; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+
+    if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        const slice = text.slice(startIdx, i + 1);
+        try {
+          const parsed = JSON.parse(slice) as unknown;
+          if (isPlainObject(parsed)) {
+            return { value: parsed, start: startIdx, end: i };
+          }
+        } catch {
+          // Not valid JSON starting at startIdx; caller continues scanning
+        }
+        return null;
+      }
+      if (depth < 0) return null;
+    }
+  }
+
+  return null;
+}
+
+function collectTopLevelJsonObjects(text: string): BalancedObjectCandidate[] {
+  const candidates: BalancedObjectCandidate[] = [];
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "{") {
+      const candidate = tryParseBalancedObjectAt(text, i);
+      if (candidate !== null) {
+        candidates.push(candidate);
+        i = candidate.end + 1;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return candidates;
+}
+
+function collectFencedJsonObjects(text: string): BalancedObjectCandidate[] {
+  const results: BalancedObjectCandidate[] = [];
+  const fenceRe = /```(?:json)?\s*([\s\S]*?)```/gi;
+  let match: RegExpExecArray | null;
+  while ((match = fenceRe.exec(text)) !== null) {
+    const body = (match[1] ?? "").trim();
+    if (!body) continue;
+    const matchEnd = match.index + match[0].length - 1;
+    try {
+      const parsed = JSON.parse(body) as unknown;
+      if (isPlainObject(parsed)) {
+        results.push({ value: parsed, start: match.index, end: matchEnd });
+        continue;
+      }
+    } catch {
+      // Fall through to balanced scan inside fenced body
+    }
+    const inner = collectTopLevelJsonObjects(body);
+    if (inner.length > 0) {
+      const lastInner = inner[inner.length - 1]!;
+      results.push({ value: lastInner.value, start: match.index, end: matchEnd });
+    }
+  }
+  return results;
+}
+
+export function isAuditReportCandidate(candidate: Record<string, unknown>): boolean {
+  return (
+    typeof candidate.status === "string" &&
+    ("plan_path" in candidate || "scope_files" in candidate || "open_questions" in candidate)
+  );
+}
+
+export function isReviewVerdictCandidate(candidate: Record<string, unknown>): boolean {
+  return typeof candidate.verdict === "string";
+}
+
+export function isPremergeVerdictCandidate(candidate: Record<string, unknown>): boolean {
+  return (
+    "regression" in candidate &&
+    "side_effects" in candidate &&
+    "think_ahead" in candidate &&
+    "compatibility" in candidate
+  );
+}
+
+/**
+ * Extracts the final valid JSON object from LLM text output.
+ * Scans both fenced code blocks and top-level balanced JSON objects, preferring the
+ * candidate closest to the end of the response so earlier quoted snippets (e.g.
+ * `{"regression":"pass"}` examples in prose or earlier code fences) never override
+ * the real trailing verdict.
+ */
+export function extractJsonObject(
+  raw: string,
+  predicate?: (candidate: Record<string, unknown>) => boolean
+): unknown {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("Empty model response; expected JSON object");
+  }
+
+  try {
+    const direct = JSON.parse(trimmed) as unknown;
+    if (isPlainObject(direct)) {
+      return direct;
+    }
+  } catch {
+    // Continue to fenced + balanced scanning
+  }
+
+  const allCandidates: BalancedObjectCandidate[] = [
+    ...collectTopLevelJsonObjects(trimmed),
+    ...collectFencedJsonObjects(trimmed)
+  ].sort((a, b) => b.end - a.end || b.start - a.start);
+
+  if (predicate) {
+    for (const candidate of allCandidates) {
+      if (predicate(candidate.value)) {
+        return candidate.value;
+      }
+    }
+  }
+
+  if (allCandidates.length > 0) {
+    return allCandidates[0]!.value;
+  }
+
+  throw new Error("Could not extract JSON object from model output");
+}
+
+function toFiniteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function extractTextFromContentArray(content: unknown): string {
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const item of content) {
+    if (typeof item === "string") {
+      parts.push(item);
+    } else if (isPlainObject(item) && typeof item.text === "string") {
+      parts.push(item.text);
+    }
+  }
+  return parts.join("");
+}
+
+/**
+ * Parses `opencode run --format json` NDJSON event stream into plain assistant text + token usage.
+ * Falls back cleanly to raw stdout when the output is not an opencode NDJSON stream.
+ */
+export function parseOpenCodeNdjson(rawStdout: string): ParsedAgentStreamOutput {
+  const trimmed = rawStdout.trim();
+  if (!trimmed) return { text: "" };
+
+  const textParts: string[] = [];
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let hasInputTokens = false;
+  let hasOutputTokens = false;
+  let recognizedEvents = 0;
+
+  for (const rawLine of trimmed.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith("{")) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isPlainObject(parsed)) continue;
+
+    const type = typeof parsed.type === "string" ? parsed.type : "";
+    const part = isPlainObject(parsed.part) ? parsed.part : null;
+
+    if (type === "text") {
+      if (part && typeof part.text === "string") {
+        textParts.push(part.text);
+        recognizedEvents += 1;
+      } else if (typeof parsed.text === "string") {
+        textParts.push(parsed.text);
+        recognizedEvents += 1;
+      }
+    } else if (type === "message" || type === "assistant") {
+      if (typeof parsed.text === "string") {
+        textParts.push(parsed.text);
+        recognizedEvents += 1;
+      } else if (typeof parsed.content === "string") {
+        textParts.push(parsed.content);
+        recognizedEvents += 1;
+      } else {
+        const fromArr = extractTextFromContentArray(parsed.content);
+        if (fromArr) {
+          textParts.push(fromArr);
+          recognizedEvents += 1;
+        }
+      }
+    } else if (type === "result" && typeof parsed.result === "string") {
+      textParts.push(parsed.result);
+      recognizedEvents += 1;
+    } else if (type === "step_start" || type === "step_finish" || type === "usage") {
+      recognizedEvents += 1;
+    }
+
+    const tokenSources = [
+      part && isPlainObject(part.tokens) ? part.tokens : null,
+      isPlainObject(parsed.tokens) ? parsed.tokens : null,
+      isPlainObject(parsed.usage) ? parsed.usage : null
+    ];
+    for (const src of tokenSources) {
+      if (!src) continue;
+      const inp = toFiniteNumber(src.input) ?? toFiniteNumber(src.input_tokens);
+      const out = toFiniteNumber(src.output) ?? toFiniteNumber(src.output_tokens);
+      if (inp !== undefined) {
+        inputTokens += inp;
+        hasInputTokens = true;
+      }
+      if (out !== undefined) {
+        outputTokens += out;
+        hasOutputTokens = true;
+      }
+    }
+  }
+
+  if (recognizedEvents === 0 || textParts.length === 0) {
+    return {
+      text: rawStdout,
+      inputTokens: hasInputTokens ? inputTokens : undefined,
+      outputTokens: hasOutputTokens ? outputTokens : undefined
+    };
+  }
+
+  return {
+    text: textParts.join(""),
+    inputTokens: hasInputTokens ? inputTokens : undefined,
+    outputTokens: hasOutputTokens ? outputTokens : undefined
+  };
+}
+
+/**
+ * Parses `codex exec --json` NDJSON event stream into assistant text + token usage.
+ * Falls back cleanly to raw stdout when the output is not a codex NDJSON stream.
+ */
+export function parseCodexNdjson(rawStdout: string): ParsedAgentStreamOutput {
+  const trimmed = rawStdout.trim();
+  if (!trimmed) return { text: "" };
+
+  const messages: string[] = [];
+  const deltas: string[] = [];
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let hasInputTokens = false;
+  let hasOutputTokens = false;
+  let recognizedEvents = 0;
+
+  for (const rawLine of trimmed.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith("{")) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isPlainObject(parsed)) continue;
+
+    const type = typeof parsed.type === "string" ? parsed.type : "";
+
+    if (
+      type === "thread.started" ||
+      type === "turn.started" ||
+      type === "turn.completed" ||
+      type === "item.started" ||
+      type === "item.completed" ||
+      type === "item.updated"
+    ) {
+      recognizedEvents += 1;
+    }
+
+    if (type === "item.completed" && isPlainObject(parsed.item)) {
+      const item = parsed.item;
+      const itemType = typeof item.type === "string" ? item.type : "";
+      if (itemType === "agent_message" || itemType === "message" || itemType === "assistant_message") {
+        if (typeof item.text === "string" && item.text.length > 0) {
+          messages.push(item.text);
+        } else {
+          const fromContent = extractTextFromContentArray(item.content);
+          if (fromContent.length > 0) {
+            messages.push(fromContent);
+          }
+        }
+      }
+    } else if (type === "response.output_text.delta" && typeof parsed.delta === "string") {
+      deltas.push(parsed.delta);
+      recognizedEvents += 1;
+    } else if (type === "message" && typeof parsed.text === "string") {
+      messages.push(parsed.text);
+      recognizedEvents += 1;
+    }
+
+    if (isPlainObject(parsed.usage)) {
+      const inp = toFiniteNumber(parsed.usage.input_tokens);
+      const out = toFiniteNumber(parsed.usage.output_tokens);
+      if (inp !== undefined) {
+        inputTokens += inp;
+        hasInputTokens = true;
+      }
+      if (out !== undefined) {
+        outputTokens += out;
+        hasOutputTokens = true;
+      }
+    }
+  }
+
+  const combined =
+    messages.length > 0 ? messages.join("\n") : deltas.length > 0 ? deltas.join("") : "";
+
+  if (recognizedEvents === 0 || !combined) {
+    return {
+      text: rawStdout,
+      inputTokens: hasInputTokens ? inputTokens : undefined,
+      outputTokens: hasOutputTokens ? outputTokens : undefined
+    };
+  }
+
+  return {
+    text: combined,
+    inputTokens: hasInputTokens ? inputTokens : undefined,
+    outputTokens: hasOutputTokens ? outputTokens : undefined
+  };
+}
+
+/**
+ * Parses `claude -p --output-format json` (or stream-json NDJSON) output into text + token usage.
+ * Falls back cleanly to raw stdout when output is plain text.
+ */
+export function parseClaudeJsonOutput(rawStdout: string): ParsedAgentStreamOutput {
+  const trimmed = rawStdout.trim();
+  if (!trimmed) return { text: "" };
+
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (isPlainObject(parsed) && typeof parsed.result === "string") {
+      const usage = isPlainObject(parsed.usage) ? parsed.usage : null;
+      return {
+        text: parsed.result,
+        inputTokens: usage ? toFiniteNumber(usage.input_tokens) : undefined,
+        outputTokens: usage ? toFiniteNumber(usage.output_tokens) : undefined
+      };
+    }
+  } catch {
+    // Try NDJSON stream-json lines if not a single JSON object
+  }
+
+  const lines = trimmed.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = (lines[i] ?? "").trim();
+    if (!line || !line.startsWith("{")) continue;
+    try {
+      const parsed = JSON.parse(line) as unknown;
+      if (isPlainObject(parsed) && typeof parsed.result === "string") {
+        const usage = isPlainObject(parsed.usage) ? parsed.usage : null;
+        return {
+          text: parsed.result,
+          inputTokens: usage ? toFiniteNumber(usage.input_tokens) : undefined,
+          outputTokens: usage ? toFiniteNumber(usage.output_tokens) : undefined
+        };
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  return { text: rawStdout };
+}

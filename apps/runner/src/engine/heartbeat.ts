@@ -1,5 +1,24 @@
 import { killProcessGroup } from "../security/sandbox.js";
 
+function isTerminalLeaseLostError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { status?: unknown; code?: unknown; body?: unknown };
+  const bodyCode =
+    rec.body && typeof rec.body === "object"
+      ? (rec.body as { code?: unknown }).code
+      : undefined;
+  const code =
+    typeof rec.code === "string"
+      ? rec.code
+      : typeof bodyCode === "string"
+        ? bodyCode
+        : "";
+  if (rec.status === 409) {
+    return !code || code === "LEASE_LOST" || code === "RUNNER_MISMATCH";
+  }
+  return code === "LEASE_LOST" || code === "RUNNER_MISMATCH";
+}
+
 export class HeartbeatLostError extends Error {
   readonly consecutiveFailures: number;
 
@@ -38,6 +57,7 @@ export class HeartbeatController {
 
   private activePgid: number | null = null;
   private timer: NodeJS.Timeout | null = null;
+  private inFlightTick: Promise<void> | null = null;
   private stopped = false;
   private consecutiveFailures = 0;
   private tickCount = 0;
@@ -75,10 +95,23 @@ export class HeartbeatController {
     }
   }
 
+  async stopAndWait(): Promise<void> {
+    this.stop();
+    if (this.inFlightTick) {
+      await this.inFlightTick.catch(() => undefined);
+    }
+  }
+
   private scheduleNext(): void {
     if (this.stopped) return;
     this.timer = setTimeout(() => {
-      void this.tick();
+      this.timer = null;
+      const tickPromise = this.tick().finally(() => {
+        if (this.inFlightTick === tickPromise) {
+          this.inFlightTick = null;
+        }
+      });
+      this.inFlightTick = tickPromise;
     }, this.intervalMs);
     this.timer.unref?.();
   }
@@ -87,12 +120,17 @@ export class HeartbeatController {
     if (this.stopped) return;
     try {
       await this.sendHeartbeat(this.activePgid);
+      if (this.stopped) return;
       this.consecutiveFailures = 0;
       this.tickCount += 1;
       this.scheduleNext();
     } catch (err) {
+      if (this.stopped) return;
       this.consecutiveFailures += 1;
-      if (this.consecutiveFailures >= this.maxConsecutiveFailures) {
+      if (
+        isTerminalLeaseLostError(err) ||
+        this.consecutiveFailures >= this.maxConsecutiveFailures
+      ) {
         const lostErr = new HeartbeatLostError(this.consecutiveFailures, err);
         this.stop();
         const pgidToKill = this.activePgid;

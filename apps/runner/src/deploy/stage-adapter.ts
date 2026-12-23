@@ -262,6 +262,8 @@ export interface StageDeployInput {
   timeoutMs?: number;
   signal?: AbortSignal;
   onSpawn?: (pgid: number) => void;
+  beforeDeploy?: () => Promise<{ ok: true } | { ok: false; reason: string } | void>;
+  beforeLeaseRelease?: () => Promise<void>;
 }
 
 export type StageDeployResult =
@@ -302,6 +304,7 @@ export class StageAdapter {
         level: "error",
         message: safeReason
       });
+      await input.beforeLeaseRelease?.();
       await input.apiClient.transition({
         run_id: input.run.id,
         to_status: "BLOCKED",
@@ -319,6 +322,21 @@ export class StageAdapter {
         head_commit_sha: input.headCommitSha,
         premerge_verdict_json: input.premergeVerdict
       });
+    }
+
+    // 2.5 Run optional pre-deploy hook (e.g. heartbeat start + worktree_setup_cmds) strictly in STAGING
+    if (input.beforeDeploy) {
+      try {
+        const prepRes = await input.beforeDeploy();
+        if (prepRes && prepRes.ok === false) {
+          return blockStage(prepRes.reason);
+        }
+      } catch (err) {
+        if (input.signal?.aborted) throw err;
+        return blockStage(
+          `STAGE_BEFORE_DEPLOY_ERROR: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
     }
 
     const stageCmd = input.projectConfig.trusted_scripts?.stage_cmd;
@@ -357,6 +375,7 @@ export class StageAdapter {
         );
       }
     } catch (err) {
+      if (input.signal?.aborted) throw err;
       return blockStage(
         `STAGE_CMD_ERROR: ${err instanceof Error ? err.message : String(err)}`
       );
@@ -434,6 +453,7 @@ export class StageAdapter {
       }
     });
 
+    await input.beforeLeaseRelease?.();
     await input.apiClient.transition({
       run_id: input.run.id,
       to_status: "AWAITING_ACCEPTANCE",

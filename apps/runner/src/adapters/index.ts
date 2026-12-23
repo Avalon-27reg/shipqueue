@@ -4,6 +4,7 @@ import { createOpenCodeDeepSeekAdapter } from "./opencode-deepseek.js";
 import type { AgentAdapter } from "./types.js";
 
 export * from "./types.js";
+export * from "./json-extract.js";
 export * from "./codex.js";
 export * from "./claude.js";
 export * from "./opencode-deepseek.js";

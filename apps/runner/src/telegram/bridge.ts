@@ -749,6 +749,22 @@ export class TelegramAcceptanceBridge {
           return { handled: true, reason: "rollback_blocked" };
         }
 
+        if (!this.api.executeRollback) {
+          const rollbackTarget = ctx.run.rollback_target_sha ?? "ROLLBACK_TARGET";
+          await this.tg.answerCallbackQuery({
+            callbackQueryId: cb.id,
+            text: "Автоматический откат образа не настроен - выполните ручной откат",
+            showAlert: true
+          });
+          await this.tg.sendMessage({
+            chatId,
+            text: this.redactor.redactString(
+              `Автоматический откат образа для ${ctx.package.key} не настроен в раннере. Выполните ручной откат на коммит ${rollbackTarget}, затем выберите дальнейший статус запуска.`
+            )
+          });
+          return { handled: true, reason: "rollback_not_configured" };
+        }
+
         // Persist and claim idempotency lock via decideRun BEFORE executing external rollback side-effect
         const res = await this.api.decideRun({
           run_id: ctx.run.id,
@@ -766,22 +782,20 @@ export class TelegramAcceptanceBridge {
           );
         }
 
-        if (this.api.executeRollback) {
-          const rbExec = await this.api.executeRollback(ctx.run.id);
-          if (!rbExec.ok) {
-            await this.tg.answerCallbackQuery({
-              callbackQueryId: cb.id,
-              text: rbExec.summary,
-              showAlert: true
-            });
-            await this.tg.sendMessage({
-              chatId,
-              text: this.redactor.redactString(
-                `Откат образа для ${ctx.package.key} завершился ошибкой: ${rbExec.summary}`
-              )
-            });
-            return { handled: true, reason: "rollback_exec_failed" };
-          }
+        const rbExec = await this.api.executeRollback(ctx.run.id);
+        if (!rbExec.ok) {
+          await this.tg.answerCallbackQuery({
+            callbackQueryId: cb.id,
+            text: rbExec.summary,
+            showAlert: true
+          });
+          await this.tg.sendMessage({
+            chatId,
+            text: this.redactor.redactString(
+              `Откат образа для ${ctx.package.key} завершился ошибкой: ${rbExec.summary}`
+            )
+          });
+          return { handled: true, reason: "rollback_exec_failed" };
         }
 
         return this.replyDecision(cb.id, chatId, res, `Выполнен откат образа для ${ctx.package.key}.`);

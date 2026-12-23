@@ -255,8 +255,8 @@ describe("audit and premerge schemas", () => {
 });
 
 describe("ddl-allowlist classifier (fail-closed)", () => {
-  it("allows safe additive DDL statements and ignores SQL comments", () => {
-    const sql = `
+  it("allows safe additive DDL statements (transactional vs pure CONCURRENTLY) and rejects mixed CONCURRENTLY files", () => {
+    const txSql = `
       -- Leading comment with DROP TABLE mention that should be ignored
       CREATE TABLE IF NOT EXISTS audit_entries (
         id UUID PRIMARY KEY,
@@ -264,16 +264,31 @@ describe("ddl-allowlist classifier (fail-closed)", () => {
       );
       /* Block comment /* nested */ mentioning DELETE FROM users; */
       ALTER TABLE audit_entries ADD COLUMN IF NOT EXISTS actor_label TEXT NULL;
-      CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_entries_actor_idx ON audit_entries (actor_label);
       ALTER TYPE job_status ADD VALUE IF NOT EXISTS 'archived';
       COMMENT ON COLUMN audit_entries.actor_label IS 'Contains ; semicolon safely';
     `;
 
-    const result = classifySqlMigration(sql);
-    expect(result.safe).toBe(true);
-    expect(result.has_contract_migration).toBe(false);
-    expect(result.destructive_gate).toBe(false);
-    expect(result.statements).toHaveLength(5);
+    const txResult = classifySqlMigration(txSql);
+    expect(txResult.safe).toBe(true);
+    expect(txResult.has_contract_migration).toBe(false);
+    expect(txResult.destructive_gate).toBe(false);
+    expect(txResult.requires_no_tx).toBe(false);
+    expect(txResult.statements).toHaveLength(4);
+
+    const concSql = `
+      CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_entries_actor_idx ON audit_entries (actor_label);
+    `;
+    const concResult = classifySqlMigration(concSql);
+    expect(concResult.safe).toBe(true);
+    expect(concResult.requires_no_tx).toBe(true);
+    expect(concResult.statements).toHaveLength(1);
+
+    const mixedSql = `${txSql}\n${concSql}`;
+    const mixedResult = classifySqlMigration(mixedSql);
+    expect(mixedResult.safe).toBe(false);
+    expect(mixedResult.has_contract_migration).toBe(true);
+    expect(mixedResult.destructive_gate).toBe(true);
+    expect(mixedResult.reasons.join(" ")).toContain("MIXED_CONCURRENTLY_MIGRATION");
   });
 
   it.each([

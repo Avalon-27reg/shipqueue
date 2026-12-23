@@ -9,9 +9,11 @@ export interface ParsedPhase {
  * Matches open phase headings like:
  *   ## Фаза 1. Core API - `[ ]`
  *   ### Фаза 2. CLI runner - [ ]
+ *   ## Phase 1. Core API - `[ ]`
+ *   ### Phase 2. CLI runner - [ ]
  */
-const OPEN_PHASE_LINE_RE = /^(#{2,4})\s+(Фаза\s+[^\n]+?)\s+-\s+(`?)\[\s\]\3\s*$/;
-const CLOSED_PHASE_LINE_RE = /^(#{2,4})\s+(Фаза\s+[^\n]+?)\s+-\s+(`?)\[[xX]\]\3\s*$/;
+const OPEN_PHASE_LINE_RE = /^(#{2,4})\s+((?:Фаза|Phase)\s+[^\n]+?)\s+-\s+(`?)\[\s\]\3\s*$/i;
+const CLOSED_PHASE_LINE_RE = /^(#{2,4})\s+((?:Фаза|Phase)\s+[^\n]+?)\s+-\s+(`?)\[[xX]\]\3\s*$/i;
 
 export function countClosedPhases(markdown: string): number {
   let count = 0;

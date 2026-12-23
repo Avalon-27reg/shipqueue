@@ -151,6 +151,7 @@ export interface RunnerApiClient {
     project_id: string;
     package_id: string;
     rollback_target_sha?: string | null;
+    min_compatible_rollback_sha?: string | null;
   }): Promise<{ run_id: string; package_id: string; staging_lock_released: boolean }>;
   getRunContext?(runId: string): Promise<RunnerRunContextResponse>;
   getPendingCards?(input?: { project_slugs?: string[] }): Promise<PendingCardsResponse>;
@@ -316,6 +317,7 @@ export class HttpRunnerApiClient implements RunnerApiClient {
     project_id: string;
     package_id: string;
     rollback_target_sha?: string | null;
+    min_compatible_rollback_sha?: string | null;
   }): Promise<{ run_id: string; package_id: string; staging_lock_released: boolean }> {
     return this.postJson("/api/runner/ship-complete", input);
   }

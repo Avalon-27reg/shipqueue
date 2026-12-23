@@ -1115,6 +1115,8 @@ export async function decideRun(
     }
 
     if (input.action === "rescope_restart") {
+      await tx.delete(revisionDrafts).where(eq(revisionDrafts.runId, run.id));
+
       const [maxRow] = await tx
         .select({ maxAttempt: sql<number>`COALESCE(MAX(${runs.attemptNo}), 0)` })
         .from(runs)
@@ -1167,7 +1169,9 @@ export async function decideRun(
     }
 
     const nextStatus = targetStatus as PackageRunStatus;
+    const isFailedRetryToQueued = run.status === "FAILED" && nextStatus === "QUEUED";
     const shouldClearPremerge =
+      isFailedRetryToQueued ||
       nextStatus === "REVISION_QUEUED" ||
       nextStatus === "AUDITING" ||
       nextStatus === "EXECUTING" ||
@@ -1182,6 +1186,22 @@ export async function decideRun(
     };
     if (shouldClearPremerge) {
       runUpdate.premergeVerdictJson = null;
+    }
+    if (isFailedRetryToQueued) {
+      const [maxAttemptRow] = await tx
+        .select({ maxAttempt: sql<number>`COALESCE(MAX(${runs.attemptNo}), 0)` })
+        .from(runs)
+        .where(eq(runs.packageId, run.packageId));
+      runUpdate.attemptNo = Number(maxAttemptRow?.maxAttempt ?? run.attemptNo) + 1;
+      runUpdate.revisionNo = 0;
+      runUpdate.baseTrunkSha = null;
+      runUpdate.headCommitSha = null;
+      runUpdate.stageVerifiedSha = null;
+      runUpdate.planSha256 = null;
+      runUpdate.stageUrl = null;
+      runUpdate.rollbackTargetSha = null;
+      runUpdate.minCompatibleRollbackSha = null;
+      runUpdate.hasContractMigration = false;
     }
     if (input.action === "mark_shipped" && input.rollback_target_sha !== undefined) {
       runUpdate.rollbackTargetSha = input.rollback_target_sha;
@@ -1230,6 +1250,21 @@ export async function decideRun(
       .update(packages)
       .set({ status: nextStatus, updatedAt: now })
       .where(eq(packages.id, run.packageId));
+
+    if (isFailedRetryToQueued) {
+      await tx.delete(stepCheckpoints).where(eq(stepCheckpoints.runId, run.id));
+      await tx.delete(revisionDrafts).where(eq(revisionDrafts.runId, run.id));
+    }
+
+    if (
+      nextStatus === "SHIPPING" ||
+      nextStatus === "SHIPPED" ||
+      nextStatus === "CANCELLED" ||
+      nextStatus === "FAILED" ||
+      nextStatus === "NEEDS_RESCOPE"
+    ) {
+      await tx.delete(revisionDrafts).where(eq(revisionDrafts.runId, run.id));
+    }
 
     if (PAUSE_ORIGIN_STATES.has(nextStatus) && !PAUSE_ORIGIN_STATES.has(run.status)) {
       await tx

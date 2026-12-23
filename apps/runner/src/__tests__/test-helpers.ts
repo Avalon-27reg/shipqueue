@@ -195,6 +195,7 @@ export async function createTempGitRepoWithPlan(options: {
 export function createInMemoryRunnerApi(options: {
   projectSlug: string;
   planPath: string;
+  runId?: string;
   claimMode?: "plan" | "revision";
   attemptNo?: number;
   revisionNo?: number;
@@ -209,7 +210,7 @@ export function createInMemoryRunnerApi(options: {
     payload_json: Record<string, unknown> | null;
   }>;
 }) {
-  const runId = crypto.randomUUID();
+  const runId = options.runId ?? crypto.randomUUID();
   const projectId = crypto.randomUUID();
   const packageId = crypto.randomUUID();
   const nowIso = new Date().toISOString();

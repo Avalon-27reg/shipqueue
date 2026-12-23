@@ -223,7 +223,8 @@ export const shipCompleteBodySchema = z
     run_id: z.string().uuid(),
     project_id: z.string().uuid(),
     package_id: z.string().uuid(),
-    rollback_target_sha: z.string().nullable().optional()
+    rollback_target_sha: z.string().nullable().optional(),
+    min_compatible_rollback_sha: z.string().nullable().optional()
   })
   .strict();
 
@@ -1128,12 +1129,16 @@ export async function completeRunnerShip(
     if (input.rollback_target_sha !== undefined) {
       runUpdate.rollbackTargetSha = input.rollback_target_sha;
     }
+    if (input.min_compatible_rollback_sha !== undefined) {
+      runUpdate.minCompatibleRollbackSha = input.min_compatible_rollback_sha;
+    }
 
     await tx.update(runs).set(runUpdate).where(eq(runs.id, run.id));
     await tx
       .update(packages)
       .set({ status: "SHIPPED", updatedAt: now })
       .where(and(eq(packages.id, input.package_id), eq(packages.projectId, input.project_id)));
+    await tx.delete(revisionDrafts).where(eq(revisionDrafts.runId, run.id));
 
     let stagingLockReleased = false;
     if (project.activeStagingRunId === run.id) {
@@ -1282,12 +1287,15 @@ export async function transitionRun(
 
     const staysActiveWithLease =
       isWorkingStateForRecovery(input.to_status) || input.to_status === "SHIPPING";
+    const releasesLeaseForReclaim =
+      OWNER_GATED_OR_TERMINAL_STATES.has(input.to_status) ||
+      (run.status === "SHIPPING" && input.to_status === "VERIFYING");
 
     const runUpdate: Partial<typeof runs.$inferInsert> = {
       status: input.to_status,
       updatedAt: now
     };
-    if (OWNER_GATED_OR_TERMINAL_STATES.has(input.to_status)) {
+    if (releasesLeaseForReclaim) {
       runUpdate.runnerId = null;
       runUpdate.leaseExpiresAt = null;
       runUpdate.activePgid = null;
@@ -1302,6 +1310,8 @@ export async function transitionRun(
     if (input.base_trunk_sha !== undefined) runUpdate.baseTrunkSha = input.base_trunk_sha;
     if (input.stage_verified_sha !== undefined) {
       runUpdate.stageVerifiedSha = input.stage_verified_sha;
+    } else if (run.status === "SHIPPING" && input.to_status === "VERIFYING") {
+      runUpdate.stageVerifiedSha = null;
     }
     if (input.plan_sha256 !== undefined) runUpdate.planSha256 = input.plan_sha256;
     if (input.stage_url !== undefined) runUpdate.stageUrl = input.stage_url;
@@ -1398,6 +1408,20 @@ export async function transitionRun(
             payloadJson: safePayload
           }
         });
+    }
+
+    const shouldClearRevisionDraft =
+      (run.status === "EXECUTING" &&
+        input.to_status === "VERIFYING" &&
+        (run.revisionNo > 0 || Boolean(input.checkpoint?.step_key?.startsWith("revision:")))) ||
+      input.to_status === "SHIPPING" ||
+      input.to_status === "SHIPPED" ||
+      input.to_status === "CANCELLED" ||
+      input.to_status === "FAILED" ||
+      input.to_status === "NEEDS_RESCOPE";
+
+    if (shouldClearRevisionDraft) {
+      await tx.delete(revisionDrafts).where(eq(revisionDrafts.runId, run.id));
     }
 
     let stagingLockReleased = false;

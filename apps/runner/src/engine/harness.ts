@@ -13,7 +13,11 @@ import {
 import { z } from "zod";
 import {
   createDefaultAdapterRegistry,
+  extractJsonObject,
   filterAllowedAdapterEnv,
+  isAuditReportCandidate,
+  isPremergeVerdictCandidate,
+  isReviewVerdictCandidate,
   resolveModelFamily,
   type AgentAdapter
 } from "../adapters/index.js";
@@ -38,9 +42,10 @@ import {
   getDiffText,
   getHeadSha,
   getRefSha,
+  keepFailedWorktree as preserveFailedWorktree,
+  makeRunBranchAndWorktree,
   pruneExpiredFailedWorktrees,
-  rebaseOntoBase,
-  runGit
+  rebaseOntoBase
 } from "./git.js";
 import { HeartbeatController } from "./heartbeat.js";
 import { countClosedPhases, markPhaseCompleted, parseOpenPhases } from "./phase-parser.js";
@@ -71,27 +76,6 @@ export interface HarnessRunnerOptions {
   secretsToRedact?: readonly string[];
   floorGuardScriptPath?: string;
   onVerifyCommandStart?: (cmd: string) => void;
-}
-
-function extractJsonObject(raw: string): unknown {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    throw new Error("Empty model response; expected JSON object");
-  }
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
-    if (fenced?.[1]) {
-      return JSON.parse(fenced[1].trim());
-    }
-    const firstBrace = trimmed.indexOf("{");
-    const lastBrace = trimmed.lastIndexOf("}");
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
-    }
-    throw new Error("Could not extract JSON object from model output");
-  }
 }
 
 function computeErrorSignature(cmd: string, exitCode: number | null, output: string): string {
@@ -343,11 +327,21 @@ export class HarnessRunner {
           const planSha256 = crypto.createHash("sha256").update(planBytes).digest("hex");
 
           const auditPromptTemplate = await loadBuiltinAuditPrompt();
+          const ownerInputCheckpoint = claimed.checkpoints.find(
+            (c) => c.step_key === "owner_input"
+          );
+          const ownerInputResponse =
+            typeof ownerInputCheckpoint?.payload_json?.response === "string"
+              ? ownerInputCheckpoint.payload_json.response.trim()
+              : "";
           const prompt = [
             auditPromptTemplate,
             workflowContext ? `\n## Repository Context (.shipqueue/WORKFLOW.md)\n${workflowContext}` : "",
+            ownerInputResponse ? `\n## Owner Clarification (owner_input)\n${ownerInputResponse}` : "",
             `\n## Target Plan (${claimed.package.plan_path})\n${planBytes.toString("utf8")}`
-          ].join("\n");
+          ]
+            .filter(Boolean)
+            .join("\n");
 
           const auditorCfg = this.config.models.auditor ?? this.config.models.reviewer;
           const auditor = this.getAdapter(auditorCfg);
@@ -373,7 +367,9 @@ export class HarnessRunner {
             return await blockRun(`AUDIT_FAILED: exit=${auditOut.exitCode}`);
           }
 
-          const parsedReport = auditReportSchema.safeParse(extractJsonObject(auditOut.stdout));
+          const parsedReport = auditReportSchema.safeParse(
+            extractJsonObject(auditOut.stdout, isAuditReportCandidate)
+          );
           if (!parsedReport.success) {
             return await blockRun(
               `AUDIT_SCHEMA_INVALID: ${parsedReport.error.issues.map((i) => i.message).join("; ")}`
@@ -433,13 +429,16 @@ export class HarnessRunner {
       }
 
       // Prepare clean git worktree for EXECUTING / VERIFYING / PREMERGE
-      // Include attempt_no in branch name so rescope_restart starts clean from fresh base_ref
-      const branchSafeKey = claimed.package.key.toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
-      const branchName = `shipqueue/${branchSafeKey}-a${claimed.run.attempt_no}`;
-      worktreePath = path.join(
+      // Include attempt_no and short runId so branches never collide across attempts or case-insensitive keys
+      const branchAndWt = makeRunBranchAndWorktree(
         this.config.runner.worktree_root,
-        `${claimed.project.slug}-${branchSafeKey}-a${claimed.run.attempt_no}-${claimed.run.id.slice(0, 8)}`
+        claimed.project.slug,
+        claimed.package.key,
+        claimed.run.attempt_no,
+        claimed.run.id
       );
+      const branchName = branchAndWt.branchName;
+      worktreePath = branchAndWt.worktreePath;
 
       const wt = await createCleanWorktree({
         repoPath: projectCfg.repo_path,
@@ -538,7 +537,9 @@ export class HarnessRunner {
             if (revOut.exitCode !== 0) {
               return { approved: false, summary: `Reviewer exited with ${revOut.exitCode}` };
             }
-            const parsed = reviewVerdictSchema.safeParse(extractJsonObject(revOut.stdout));
+            const parsed = reviewVerdictSchema.safeParse(
+              extractJsonObject(revOut.stdout, isReviewVerdictCandidate)
+            );
             if (!parsed.success) {
               return { approved: false, summary: "Reviewer returned invalid JSON verdict" };
             }
@@ -552,7 +553,7 @@ export class HarnessRunner {
         };
 
         const syncRebaseIfBaseMoved = async (): Promise<
-          { ok: true } | { ok: false; outcome: HarnessRunOutcome }
+          { ok: true; rebased: boolean } | { ok: false; outcome: HarnessRunOutcome }
         > => {
           const latestBaseSha = await getRefSha(projectCfg.repo_path, projectCfg.base_ref);
           if (latestBaseSha !== baseTrunkSha) {
@@ -584,8 +585,9 @@ export class HarnessRunner {
             }
             baseTrunkSha = latestBaseSha;
             headCommitSha = rebased.headSha;
+            return { ok: true, rebased: true };
           }
-          return { ok: true };
+          return { ok: true, rebased: false };
         };
 
         // Check scope_files drift against base_ref since AUDITING before starting work
@@ -831,6 +833,9 @@ export class HarnessRunner {
                 headCommitSha = await commitAll(worktreePath, `feat(shipqueue): ${phase.title}`);
                 const postRebase = await syncRebaseIfBaseMoved();
                 if (!postRebase.ok) return postRebase.outcome;
+                if (postRebase.rebased) {
+                  planContent = await fs.readFile(planFilePath, "utf8");
+                }
 
                 const diffText = await getDiffText(worktreePath, projectCfg.base_ref);
                 const reviewRes = await runReadOnlyReview(
@@ -849,8 +854,11 @@ export class HarnessRunner {
                 return await blockRun(`PHASE_VERIFY_OR_REVIEW_FAILED: ${phase.title}`);
               }
 
-              // ONLY after green phase_verify_cmds AND reviewer APPROVED: harness marks [x] and commits
-              planContent = markPhaseCompleted(planContent, phase);
+              // ONLY after green phase_verify_cmds AND reviewer APPROVED: re-read plan from disk, mark [x], and commit
+              planContent = await fs.readFile(planFilePath, "utf8");
+              const freshPhase =
+                parseOpenPhases(planContent).find((p) => p.title === phase.title) ?? phase;
+              planContent = markPhaseCompleted(planContent, freshPhase);
               await fs.writeFile(planFilePath, planContent, "utf8");
               headCommitSha = await commitAll(worktreePath, `docs(plan): mark ${phase.title} [x]`);
 
@@ -1065,7 +1073,9 @@ export class HarnessRunner {
             return await blockRun(`PREMERGE_AGENT_FAILED: exit=${out.exitCode}`);
           }
 
-          const parsed = premergeVerdictSchema.safeParse(extractJsonObject(out.stdout));
+          const parsed = premergeVerdictSchema.safeParse(
+            extractJsonObject(out.stdout, isPremergeVerdictCandidate)
+          );
           if (!parsed.success) {
             return await blockRun("PREMERGE_NOT_GREEN: verdict failed schema or evidence check");
           }
@@ -1203,15 +1213,8 @@ export class HarnessRunner {
       heartbeat.stop();
       if (worktreePath) {
         if (keepFailedWorktree) {
-          // Rename failed worktree with failed- prefix for 48h TTL diagnostics
-          const failedPath = path.join(
-            path.dirname(worktreePath),
-            `failed-${path.basename(worktreePath)}`
-          );
-          await fs.rename(worktreePath, failedPath).catch(() => undefined);
-          await runGit(projectCfg.repo_path, ["worktree", "prune"], { allowFailure: true }).catch(
-            () => undefined
-          );
+          // Rename failed worktree with unique timestamped failed- prefix for 48h TTL diagnostics
+          await preserveFailedWorktree(projectCfg.repo_path, worktreePath).catch(() => undefined);
         } else {
           await cleanupWorktree(projectCfg.repo_path, worktreePath).catch(() => undefined);
         }

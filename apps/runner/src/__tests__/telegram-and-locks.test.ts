@@ -860,6 +860,7 @@ describe("Telegram acceptance bridge, staging locks, rebase conflict, protected_
     const api2 = createInMemoryRunnerApi({
       projectSlug: "prot-retry",
       planPath: fixture.planRelPath,
+      runId: api1.runId,
       initialStatusOverride: "VERIFYING",
       approvedProtectedCommitSha: null
     });

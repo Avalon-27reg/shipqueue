@@ -40,6 +40,7 @@ export interface CompleteShipInput {
   projectId: string;
   packageId: string;
   rollbackTargetSha?: string | null;
+  minCompatibleRollbackSha?: string | null;
 }
 
 export interface CompleteShipResult {
@@ -94,6 +95,9 @@ export async function completeShipTransaction(
     };
     if (input.rollbackTargetSha !== undefined) {
       runUpdate.rollbackTargetSha = input.rollbackTargetSha;
+    }
+    if (input.minCompatibleRollbackSha !== undefined) {
+      runUpdate.minCompatibleRollbackSha = input.minCompatibleRollbackSha;
     }
 
     const updatedRuns = await tx
