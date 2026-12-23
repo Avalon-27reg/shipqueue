@@ -1,0 +1,43 @@
+name: shipqueue
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-shipqueue}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-shipqueue_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-shipqueue}
+    ports:
+      - "${SHIPQUEUE_PG_BIND:-127.0.0.1}:${SHIPQUEUE_PG_PORT:-5434}:5432"
+    volumes:
+      - shipqueue_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-shipqueue} -d ${POSTGRES_DB:-shipqueue}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
+      DATABASE_URL: ${SHIPQUEUE_WEB_DATABASE_URL:-postgres://shipqueue:shipqueue_dev_password@postgres:5432/shipqueue}
+    ports:
+      - "${SHIPQUEUE_WEB_BIND:-127.0.0.1}:${SHIPQUEUE_WEB_PORT:-3200}:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  shipqueue_pgdata:

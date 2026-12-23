@@ -1,0 +1,68 @@
+# Trusted ShipQueue Runner Configuration Example
+# Place your real config outside any git repo at:
+#   ~/.config/shipqueue/config.yaml   (permissions: 0600)
+#
+# All executable commands, trusted script hashes, and local repository paths
+# live strictly here - never inside the target repo or Contour A database.
+
+api:
+  base_url: "http://127.0.0.1:3200"
+  runner_name: "local-dev-runner"
+  token_env: "SHIPQUEUE_RUNNER_TOKEN"
+
+runner:
+  max_concurrent_runs: 1
+  min_free_disk_gb: 20
+  heartbeat_interval_sec: 20
+  lease_ttl_sec: 90
+  max_fix_attempts: 3
+  max_revision_rounds: 3
+  worktree_root: "$HOME/.cache/shipqueue/worktrees"
+  agent_home: "$HOME/.cache/shipqueue/agent-home"
+
+telegram:
+  bot_token_env: "SHIPQUEUE_TELEGRAM_BOT_TOKEN"
+  allowed_chat_ids: []
+
+models:
+  executor:
+    adapter: "codex"
+    model: "gpt-example-executor"
+  reviewer:
+    adapter: "claude"
+    model: "claude-example-reviewer"
+  auditor:
+    adapter: "opencode-deepseek"
+    model: "deepseek-example-auditor"
+
+projects:
+  acme-app:
+    repo_path: "$HOME/repos/acme-app"
+    base_ref: "origin/main"
+    has_remote: true
+    stage_url_template: "https://stage.acme-app.example.com"
+    protected_paths:
+      - "infra/**"
+      - "Dockerfile*"
+      - ".github/**"
+    budget_cap:
+      max_phase_minutes: 30
+      max_run_minutes: 180
+      max_tokens: 500000
+    phase_verify_cmds:
+      - "pnpm typecheck"
+      - "pnpm test"
+    verify_cmds:
+      - "pnpm typecheck"
+      - "pnpm lint"
+      - "pnpm build"
+      - "pnpm test"
+    trusted_scripts:
+      stage_cmd: "$HOME/.config/shipqueue/adapters/acme-stage.sh"
+      stage_cmd_sha256: "replace-with-sha256-of-trusted-script"
+      migrate_cmd: "$HOME/.config/shipqueue/adapters/acme-migrate-expand.sh"
+      migrate_cmd_sha256: "replace-with-sha256-of-trusted-script"
+      ship_cmd: "$HOME/.config/shipqueue/adapters/acme-ship.sh"
+      ship_cmd_sha256: "replace-with-sha256-of-trusted-script"
+      post_ship_cmd: "$HOME/.config/shipqueue/adapters/acme-post-ship.sh"
+      post_ship_cmd_sha256: "replace-with-sha256-of-trusted-script"

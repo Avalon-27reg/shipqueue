@@ -1,0 +1,36 @@
+{
+  "project_slug": "acme-app",
+  "packages": [
+    {
+      "key": "PKG-01",
+      "title": "Add structured audit log table and additive columns",
+      "plan_path": "plans/pkg-01-audit-log.md",
+      "priority_score": 100,
+      "depends_on": [],
+      "external_gates": [],
+      "destructive_gate": false
+    },
+    {
+      "key": "PKG-02",
+      "title": "Export billing ledger snapshots to CSV",
+      "plan_path": "plans/pkg-02-billing-export.md",
+      "priority_score": 80,
+      "depends_on": ["PKG-01"],
+      "external_gates": [
+        "Finance team confirmed CSV column mapping for quarterly export"
+      ],
+      "destructive_gate": false
+    },
+    {
+      "key": "PKG-03",
+      "title": "Drop deprecated legacy invoice columns after backfill",
+      "plan_path": "plans/pkg-03-drop-legacy-columns.md",
+      "priority_score": 50,
+      "depends_on": ["PKG-02"],
+      "external_gates": [
+        "Verify zero reads on legacy columns for 7 days in production metrics"
+      ],
+      "destructive_gate": true
+    }
+  ]
+}

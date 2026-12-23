@@ -1,0 +1,59 @@
+import { z } from "zod";
+import { validatePackageDag } from "./dag.js";
+
+export const importPackageItemSchema = z
+  .object({
+    key: z
+      .string()
+      .trim()
+      .min(1)
+      .regex(/^[A-Za-z0-9._-]+$/, "Package key must contain only letters, digits, ., _, -"),
+    title: z.string().trim().min(1),
+    plan_path: z.string().trim().min(1),
+    audit_path: z.string().trim().min(1).optional(),
+    priority_score: z.number().int().default(0),
+    depends_on: z.array(z.string().trim().min(1)).default([]),
+    external_gates: z.array(z.string().trim().min(1)).default([]),
+    destructive_gate: z.boolean().default(false)
+  })
+  .strict();
+
+export const importPackagesFileSchema = z
+  .object({
+    project_slug: z
+      .string()
+      .trim()
+      .min(1)
+      .regex(/^[a-z0-9-]+$/, "project_slug must be lowercase alphanumeric with hyphens"),
+    packages: z.array(importPackageItemSchema).min(1)
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    const seen = new Set<string>();
+    for (let i = 0; i < data.packages.length; i += 1) {
+      const pkg = data.packages[i];
+      if (!pkg) continue;
+      if (seen.has(pkg.key)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["packages", i, "key"],
+          message: `Duplicate package key: ${pkg.key}`
+        });
+      }
+      seen.add(pkg.key);
+    }
+
+    const dagResult = validatePackageDag(
+      data.packages.map((p) => ({ key: p.key, depends_on: p.depends_on }))
+    );
+    if (!dagResult.ok) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["packages"],
+        message: `${dagResult.code}: ${dagResult.message}`
+      });
+    }
+  });
+
+export type ImportPackageItem = z.infer<typeof importPackageItemSchema>;
+export type ImportPackagesFile = z.infer<typeof importPackagesFileSchema>;

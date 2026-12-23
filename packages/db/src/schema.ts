@@ -1,0 +1,254 @@
+import {
+  bigint,
+  bigserial,
+  boolean,
+  check,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  primaryKey,
+  text,
+  timestamp,
+  unique,
+  uniqueIndex,
+  uuid
+} from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+import type { PackageRunStatus, PremergeVerdict } from "@shipqueue/contracts";
+
+const STATUS_CHECK_SQL = sql`status IN (
+  'DRAFT','QUEUED','AUDITING','AWAITING_OWNER_INPUT','EXECUTING','VERIFYING',
+  'PREMERGE','READY_FOR_STAGING','STAGING','AWAITING_ACCEPTANCE','REVISION_QUEUED',
+  'AWAITING_OWNER_MIGRATION','SHIPPING','SHIPPED','PAUSED','PAUSED_BUDGET',
+  'PAUSED_RECOVERY','CONFLICT_BLOCKED','NEEDS_RESCOPE','SHIP_LOCK_BUSY',
+  'DEPLOY_UNKNOWN','BLOCKED','FAILED','CANCELLED'
+)`;
+
+export const projects = pgTable("projects", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  slug: text("slug").notNull().unique(),
+  name: text("name").notNull(),
+  stageUrlTemplate: text("stage_url_template"),
+  activeStagingRunId: uuid("active_staging_run_id"),
+  lastEventSeq: bigint("last_event_seq", { mode: "number" }).notNull().default(0),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const packages = pgTable(
+  "packages",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    key: text("key").notNull(),
+    title: text("title").notNull(),
+    planPath: text("plan_path").notNull(),
+    auditPath: text("audit_path"),
+    status: text("status").$type<PackageRunStatus>().notNull().default("DRAFT"),
+    priorityScore: integer("priority_score").notNull().default(0),
+    destructiveGate: boolean("destructive_gate").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    unique("packages_project_id_key_key").on(table.projectId, table.key),
+    index("packages_project_status_priority_idx").on(
+      table.projectId,
+      table.status,
+      sql`${table.priorityScore} DESC`
+    ),
+    check("packages_status_check", STATUS_CHECK_SQL)
+  ]
+);
+
+export const packageDependencies = pgTable(
+  "package_dependencies",
+  {
+    packageId: uuid("package_id")
+      .notNull()
+      .references(() => packages.id, { onDelete: "cascade" }),
+    dependsOnPackageId: uuid("depends_on_package_id")
+      .notNull()
+      .references(() => packages.id, { onDelete: "cascade" })
+  },
+  (table) => [
+    primaryKey({ columns: [table.packageId, table.dependsOnPackageId] }),
+    index("package_dependencies_depends_on_idx").on(table.dependsOnPackageId),
+    check("package_dependencies_no_self_dep", sql`${table.packageId} <> ${table.dependsOnPackageId}`)
+  ]
+);
+
+export const externalGates = pgTable(
+  "external_gates",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    packageId: uuid("package_id")
+      .notNull()
+      .references(() => packages.id, { onDelete: "cascade" }),
+    label: text("label").notNull(),
+    status: text("status").$type<"pending" | "satisfied">().notNull().default("pending"),
+    satisfiedBy: text("satisfied_by"),
+    satisfiedAt: timestamp("satisfied_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  () => [check("external_gates_status_check", sql`status IN ('pending', 'satisfied')`)]
+);
+
+export const runners = pgTable("runners", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  name: text("name").notNull().unique(),
+  tokenHash: text("token_hash").notNull().unique(),
+  lastSeenAt: timestamp("last_seen_at", { withTimezone: true }),
+  revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const adminSessions = pgTable("admin_sessions", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  tokenHash: text("token_hash").notNull().unique(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const runs = pgTable(
+  "runs",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    packageId: uuid("package_id")
+      .notNull()
+      .references(() => packages.id, { onDelete: "cascade" }),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    status: text("status").$type<PackageRunStatus>().notNull(),
+    attemptNo: integer("attempt_no").notNull().default(1),
+    revisionNo: integer("revision_no").notNull().default(0),
+    runnerId: uuid("runner_id").references(() => runners.id, { onDelete: "set null" }),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+    activePgid: integer("active_pgid"),
+    baseTrunkSha: text("base_trunk_sha"),
+    headCommitSha: text("head_commit_sha"),
+    stageVerifiedSha: text("stage_verified_sha"),
+    planSha256: text("plan_sha256"),
+    stageUrl: text("stage_url"),
+    rollbackTargetSha: text("rollback_target_sha"),
+    minCompatibleRollbackSha: text("min_compatible_rollback_sha"),
+    hasContractMigration: boolean("has_contract_migration").notNull().default(false),
+    premergeVerdictJson: jsonb("premerge_verdict_json").$type<PremergeVerdict | null>(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    check("runs_status_check", STATUS_CHECK_SQL),
+    uniqueIndex("runs_one_active_per_package_uniq")
+      .on(table.packageId)
+      .where(
+        sql`status NOT IN ('SHIPPED', 'FAILED', 'BLOCKED', 'PAUSED', 'CANCELLED', 'NEEDS_RESCOPE')`
+      ),
+    uniqueIndex("runs_one_shipping_per_project_uniq")
+      .on(table.projectId)
+      .where(
+        sql`status IN ('SHIPPING', 'AWAITING_OWNER_MIGRATION', 'DEPLOY_UNKNOWN', 'SHIP_LOCK_BUSY')`
+      )
+  ]
+);
+
+export const runPhases = pgTable(
+  "run_phases",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    runId: uuid("run_id")
+      .notNull()
+      .references(() => runs.id, { onDelete: "cascade" }),
+    phaseIndex: integer("phase_index").notNull(),
+    title: text("title").notNull(),
+    status: text("status").notNull(),
+    executorModel: text("executor_model"),
+    reviewerModel: text("reviewer_model"),
+    commitSha: text("commit_sha"),
+    durationMs: integer("duration_ms"),
+    inputTokens: integer("input_tokens"),
+    outputTokens: integer("output_tokens"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [unique("run_phases_run_id_phase_index_key").on(table.runId, table.phaseIndex)]
+);
+
+export const stepCheckpoints = pgTable(
+  "step_checkpoints",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    runId: uuid("run_id")
+      .notNull()
+      .references(() => runs.id, { onDelete: "cascade" }),
+    stepKey: text("step_key").notNull(),
+    commitSha: text("commit_sha"),
+    payloadJson: jsonb("payload_json").$type<Record<string, unknown> | null>(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [unique("step_checkpoints_run_id_step_key_key").on(table.runId, table.stepKey)]
+);
+
+export const revisionDrafts = pgTable("revision_drafts", {
+  runId: uuid("run_id")
+    .primaryKey()
+    .references(() => runs.id, { onDelete: "cascade" }),
+  chatId: text("chat_id").notNull(),
+  itemsJson: jsonb("items_json").$type<unknown[]>().notNull().default(sql`'[]'::jsonb`),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const runEvents = pgTable(
+  "run_events",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    runId: uuid("run_id")
+      .notNull()
+      .references(() => runs.id, { onDelete: "cascade" }),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    seq: bigint("seq", { mode: "number" }).notNull(),
+    eventType: text("event_type").notNull(),
+    level: text("level").notNull().default("info"),
+    message: text("message").notNull(),
+    payloadJson: jsonb("payload_json").$type<Record<string, unknown> | null>(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    unique("run_events_project_id_seq_key").on(table.projectId, table.seq),
+    index("run_events_run_seq_idx").on(table.runId, table.seq)
+  ]
+);
+
+export const ownerDecisions = pgTable("owner_decisions", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  runId: uuid("run_id")
+    .notNull()
+    .references(() => runs.id, { onDelete: "cascade" }),
+  decisionType: text("decision_type").notNull(),
+  expectedCommitSha: text("expected_commit_sha"),
+  idempotencyKey: text("idempotency_key").notNull().unique(),
+  actor: text("actor").notNull(),
+  source: text("source").notNull(),
+  comment: text("comment"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const schema = {
+  projects,
+  packages,
+  packageDependencies,
+  externalGates,
+  runners,
+  adminSessions,
+  runs,
+  runPhases,
+  stepCheckpoints,
+  revisionDrafts,
+  runEvents,
+  ownerDecisions
+};

@@ -1,0 +1,66 @@
+import { z } from "zod";
+
+export const premergeItemStatusSchema = z.enum(["pass", "fail", "unchecked"]);
+
+export const premergeCheckItemSchema = z
+  .object({
+    status: premergeItemStatusSchema,
+    evidence: z.string()
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.status === "pass" && val.evidence.trim().length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["evidence"],
+        message: "evidence must be non-empty when status is pass"
+      });
+    }
+  });
+
+export const floorGuardVerdictSchema = z
+  .object({
+    status: premergeItemStatusSchema,
+    exit_code: z.number().int(),
+    notes: z.array(z.string()).optional()
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.status === "pass" && val.exit_code !== 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["exit_code"],
+        message: "exit_code must be 0 when floor_guard status is pass"
+      });
+    }
+  });
+
+export const premergeVerdictSchema = z
+  .object({
+    regression: premergeCheckItemSchema,
+    side_effects: premergeCheckItemSchema,
+    think_ahead: premergeCheckItemSchema,
+    compatibility: premergeCheckItemSchema,
+    floor_guard: floorGuardVerdictSchema
+  })
+  .strict();
+
+export type PremergeItemStatus = z.infer<typeof premergeItemStatusSchema>;
+export type PremergeCheckItem = z.infer<typeof premergeCheckItemSchema>;
+export type FloorGuardVerdict = z.infer<typeof floorGuardVerdictSchema>;
+export type PremergeVerdict = z.infer<typeof premergeVerdictSchema>;
+
+export function isPremergeGreen(verdict: PremergeVerdict): boolean {
+  const parsed = premergeVerdictSchema.safeParse(verdict);
+  if (!parsed.success) {
+    return false;
+  }
+
+  const v = parsed.data;
+  const items = [v.regression, v.side_effects, v.think_ahead, v.compatibility];
+  const allItemsGreen = items.every(
+    (item) => item.status === "pass" && item.evidence.trim().length > 0
+  );
+
+  return allItemsGreen && v.floor_guard.status === "pass" && v.floor_guard.exit_code === 0;
+}
