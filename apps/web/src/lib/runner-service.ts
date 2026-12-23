@@ -21,6 +21,7 @@ import {
   packages,
   projects,
   revisionDrafts,
+  runEvents,
   runPhases,
   runners,
   runs,
@@ -49,6 +50,20 @@ const OWNER_GATED_OR_TERMINAL_STATES = new Set<PackageRunStatus>([
   "DEPLOY_UNKNOWN",
   "SHIP_LOCK_BUSY"
 ]);
+
+export const PENDING_CARD_STATUSES: readonly PackageRunStatus[] = [
+  "AWAITING_OWNER_INPUT",
+  "AWAITING_ACCEPTANCE",
+  "AWAITING_OWNER_MIGRATION",
+  "PAUSED_RECOVERY",
+  "PAUSED",
+  "PAUSED_BUDGET",
+  "BLOCKED",
+  "CONFLICT_BLOCKED",
+  "SHIP_LOCK_BUSY",
+  "NEEDS_RESCOPE",
+  "DEPLOY_UNKNOWN"
+];
 
 const PREMERGE_INVALIDATING_STATES = new Set<PackageRunStatus>([
   "REVISION_QUEUED",
@@ -327,14 +342,28 @@ async function fetchClaimExtras(db: ShipQueueDb, runId: string) {
     .orderBy(desc(ownerDecisions.createdAt))
     .limit(1);
 
+  const [latestShipOrExpandDecision] = await db
+    .select({ decisionType: ownerDecisions.decisionType })
+    .from(ownerDecisions)
+    .where(
+      and(
+        eq(ownerDecisions.runId, runId),
+        inArray(ownerDecisions.decisionType, ["ship", "apply_expand_migrations"])
+      )
+    )
+    .orderBy(desc(ownerDecisions.createdAt))
+    .limit(1);
+
   return {
-    revision_draft: draft?.itemsJson ?? [],
+    revision_draft: Array.isArray(draft?.itemsJson) ? draft.itemsJson : [],
     checkpoints: checkpoints.map((c) => ({
       step_key: c.stepKey,
       commit_sha: c.commitSha,
       payload_json: c.payloadJson
     })),
-    approved_protected_commit_sha: approvedProtected?.expectedCommitSha ?? null
+    approved_protected_commit_sha: approvedProtected?.expectedCommitSha ?? null,
+    owner_approved_expand_migrations:
+      latestShipOrExpandDecision?.decisionType === "apply_expand_migrations"
   };
 }
 
@@ -389,7 +418,99 @@ export async function claimNextRun(
         continue;
       }
 
-      // 1. Check for REVISION_QUEUED runs first
+      // (a) Unassigned SHIPPING runs (owner clicked "ship" or "apply_expand_migrations")
+      const [shippingRun] = await tx
+        .select()
+        .from(runs)
+        .where(
+          and(
+            eq(runs.projectId, project.id),
+            eq(runs.status, "SHIPPING"),
+            isNull(runs.runnerId)
+          )
+        )
+        .orderBy(asc(runs.updatedAt))
+        .limit(1);
+
+      if (shippingRun) {
+        const [pkg] = await tx
+          .select()
+          .from(packages)
+          .where(eq(packages.id, shippingRun.packageId))
+          .limit(1);
+        if (pkg) {
+          const [updatedRun] = await tx
+            .update(runs)
+            .set({
+              runnerId,
+              leaseExpiresAt,
+              updatedAt: now
+            })
+            .where(eq(runs.id, shippingRun.id))
+            .returning();
+
+          if (updatedRun) {
+            return {
+              run: updatedRun,
+              pkg,
+              project,
+              mode: "ship" as const
+            };
+          }
+        }
+      }
+
+      // (b) READY_FOR_STAGING runs when staging lock is free or already owned by this run
+      const readyStageWhere = [
+        eq(runs.projectId, project.id),
+        eq(runs.status, "READY_FOR_STAGING"),
+        or(
+          isNull(runs.runnerId),
+          eq(runs.runnerId, runnerId),
+          isNull(runs.leaseExpiresAt),
+          lt(runs.leaseExpiresAt, now)
+        )
+      ];
+      if (project.activeStagingRunId !== null) {
+        readyStageWhere.push(eq(runs.id, project.activeStagingRunId));
+      }
+
+      const [readyStageRun] = await tx
+        .select()
+        .from(runs)
+        .where(and(...readyStageWhere))
+        .orderBy(asc(runs.updatedAt))
+        .limit(1);
+
+      if (readyStageRun) {
+        const [pkg] = await tx
+          .select()
+          .from(packages)
+          .where(eq(packages.id, readyStageRun.packageId))
+          .limit(1);
+        if (pkg) {
+          const [updatedRun] = await tx
+            .update(runs)
+            .set({
+              runnerId,
+              leaseExpiresAt,
+              updatedAt: now
+            })
+            .where(eq(runs.id, readyStageRun.id))
+            .returning();
+
+          if (updatedRun) {
+            return {
+              run: updatedRun,
+              pkg,
+              project,
+              mode: "stage" as const
+            };
+          }
+        }
+      }
+
+      // (c) REVISION_QUEUED runs
       const [revisionRun] = await tx
         .select()
         .from(runs)
@@ -434,21 +555,27 @@ export async function claimNextRun(
         }
       }
 
-      // 2. Check for resumed unassigned runs (runner_id IS NULL in working/shipping state after owner decide)
-      const [resumedRun] = await tx
+      // (d) Resumed unassigned working runs (runner_id IS NULL after owner decide)
+      const resumedCandidates = await tx
         .select()
         .from(runs)
         .where(
           and(
             eq(runs.projectId, project.id),
-            inArray(runs.status, [...ACTIVE_CONCURRENCY_STATES]),
+            inArray(runs.status, [...WORKING_STATES_FOR_RECOVERY]),
             isNull(runs.runnerId)
           )
         )
-        .orderBy(asc(runs.updatedAt))
-        .limit(1);
+        .orderBy(asc(runs.updatedAt));
 
-      if (resumedRun) {
+      for (const resumedRun of resumedCandidates) {
+        if (
+          resumedRun.status === "STAGING" &&
+          project.activeStagingRunId !== null &&
+          project.activeStagingRunId !== resumedRun.id
+        ) {
+          continue;
+        }
         const [pkg] = await tx
           .select()
           .from(packages)
@@ -467,16 +594,22 @@ export async function claimNextRun(
           .returning();
 
         if (updatedRun) {
+          const mode =
+            updatedRun.status === "STAGING"
+              ? ("stage" as const)
+              : updatedRun.revisionNo > 0
+                ? ("revision" as const)
+                : ("plan" as const);
           return {
             run: updatedRun,
             pkg,
             project,
-            mode: updatedRun.revisionNo > 0 ? ("revision" as const) : ("plan" as const)
+            mode
           };
         }
       }
 
-      // 3. Find highest-priority QUEUED package whose dependencies are all SHIPPED and external_gates all satisfied
+      // (e) Highest-priority QUEUED package whose dependencies are all SHIPPED and external_gates all satisfied
       const queuedPackages = await tx
         .select()
         .from(packages)
@@ -1187,4 +1320,196 @@ export async function deleteRevisionDraft(
     deleted: removed.length > 0,
     run_id: runId
   };
+}
+
+export interface PublicExternalGateDto {
+  id: string;
+  package_id: string;
+  label: string;
+  status: "pending" | "satisfied";
+  satisfied_by: string | null;
+  satisfied_at: string | null;
+  created_at: string;
+}
+
+export interface PublicRunEventSummaryDto {
+  event_type: string;
+  level: string;
+  message: string;
+  payload_json: Record<string, unknown> | null;
+  created_at: string;
+}
+
+function toPublicExternalGateDto(row: typeof externalGates.$inferSelect): PublicExternalGateDto {
+  return {
+    id: row.id,
+    package_id: row.packageId,
+    label: row.label,
+    status: row.status,
+    satisfied_by: row.satisfiedBy ?? null,
+    satisfied_at: row.satisfiedAt ? row.satisfiedAt.toISOString() : null,
+    created_at: row.createdAt.toISOString()
+  };
+}
+
+export async function getRunnerRunContext(
+  db: ShipQueueDb,
+  runnerId: string,
+  runId: string
+): Promise<
+  | {
+      ok: true;
+      data: {
+        run: ReturnType<typeof toPublicRunDto>;
+        package: ReturnType<typeof toPublicPackageDto>;
+        project: ReturnType<typeof toPublicProjectDto>;
+        checkpoints: Array<{
+          step_key: string;
+          commit_sha: string | null;
+          payload_json: Record<string, unknown> | null;
+        }>;
+        approved_protected_commit_sha: string | null;
+        external_gates: PublicExternalGateDto[];
+        revision_draft: unknown[];
+      };
+    }
+  | { ok: false; status: number; code: string; error: string }
+> {
+  const [run] = await db.select().from(runs).where(eq(runs.id, runId)).limit(1);
+  if (!run) {
+    return { ok: false, status: 404, code: "RUN_NOT_FOUND", error: "Run not found" };
+  }
+  if (run.runnerId !== null && run.runnerId !== runnerId) {
+    return {
+      ok: false,
+      status: 409,
+      code: "RUNNER_MISMATCH",
+      error: "Run is owned by a different runner"
+    };
+  }
+
+  const [[pkg], [project], extras, gateRows] = await Promise.all([
+    db.select().from(packages).where(eq(packages.id, run.packageId)).limit(1),
+    db.select().from(projects).where(eq(projects.id, run.projectId)).limit(1),
+    fetchClaimExtras(db, run.id),
+    db
+      .select()
+      .from(externalGates)
+      .where(eq(externalGates.packageId, run.packageId))
+      .orderBy(asc(externalGates.createdAt))
+  ]);
+
+  if (!pkg || !project) {
+    return { ok: false, status: 404, code: "RUN_CONTEXT_INCOMPLETE", error: "Run package or project missing" };
+  }
+
+  return {
+    ok: true,
+    data: {
+      run: toPublicRunDto(run as unknown as Record<string, unknown>),
+      package: toPublicPackageDto(pkg as unknown as Record<string, unknown>),
+      project: toPublicProjectDto(project as unknown as Record<string, unknown>),
+      checkpoints: extras.checkpoints,
+      approved_protected_commit_sha: extras.approved_protected_commit_sha,
+      external_gates: gateRows.map(toPublicExternalGateDto),
+      revision_draft: extras.revision_draft
+    }
+  };
+}
+
+export interface PendingCardDto {
+  run: ReturnType<typeof toPublicRunDto>;
+  package: ReturnType<typeof toPublicPackageDto>;
+  project: ReturnType<typeof toPublicProjectDto>;
+  checkpoints: Array<{
+    step_key: string;
+    commit_sha: string | null;
+    payload_json: Record<string, unknown> | null;
+  }>;
+  external_gates: PublicExternalGateDto[];
+  latest_event: PublicRunEventSummaryDto | null;
+}
+
+export async function listPendingCards(
+  db: ShipQueueDb,
+  runnerId: string,
+  projectSlugs?: readonly string[]
+): Promise<{ cards: PendingCardDto[] }> {
+  const projectRows =
+    projectSlugs && projectSlugs.length > 0
+      ? await db.select().from(projects).where(inArray(projects.slug, [...projectSlugs]))
+      : await db.select().from(projects);
+
+  if (projectRows.length === 0) {
+    return { cards: [] };
+  }
+
+  const projectById = new Map(projectRows.map((p) => [p.id, p]));
+  const projectIds = projectRows.map((p) => p.id);
+
+  const candidateRuns = await db
+    .select()
+    .from(runs)
+    .where(
+      and(
+        inArray(runs.projectId, projectIds),
+        inArray(runs.status, [...PENDING_CARD_STATUSES]),
+        or(isNull(runs.runnerId), eq(runs.runnerId, runnerId))
+      )
+    )
+    .orderBy(asc(runs.updatedAt));
+
+  if (candidateRuns.length === 0) {
+    return { cards: [] };
+  }
+
+  const cards: PendingCardDto[] = [];
+  for (const run of candidateRuns) {
+    const project = projectById.get(run.projectId);
+    if (!project) continue;
+    const [[pkg], checkpoints, gateRows, [lastEvent]] = await Promise.all([
+      db.select().from(packages).where(eq(packages.id, run.packageId)).limit(1),
+      db
+        .select()
+        .from(stepCheckpoints)
+        .where(eq(stepCheckpoints.runId, run.id))
+        .orderBy(asc(stepCheckpoints.createdAt)),
+      db
+        .select()
+        .from(externalGates)
+        .where(eq(externalGates.packageId, run.packageId))
+        .orderBy(asc(externalGates.createdAt)),
+      db
+        .select()
+        .from(runEvents)
+        .where(eq(runEvents.runId, run.id))
+        .orderBy(desc(runEvents.seq))
+        .limit(1)
+    ]);
+
+    if (!pkg) continue;
+
+    cards.push({
+      run: toPublicRunDto(run as unknown as Record<string, unknown>),
+      package: toPublicPackageDto(pkg as unknown as Record<string, unknown>),
+      project: toPublicProjectDto(project as unknown as Record<string, unknown>),
+      checkpoints: checkpoints.map((c) => ({
+        step_key: c.stepKey,
+        commit_sha: c.commitSha,
+        payload_json: c.payloadJson
+      })),
+      external_gates: gateRows.map(toPublicExternalGateDto),
+      latest_event: lastEvent
+        ? {
+            event_type: lastEvent.eventType,
+            level: lastEvent.level,
+            message: lastEvent.message,
+            payload_json: lastEvent.payloadJson,
+            created_at: lastEvent.createdAt.toISOString()
+          }
+        : null
+    });
+  }
+
+  return { cards };
 }

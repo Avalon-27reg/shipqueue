@@ -4,8 +4,26 @@ import os from "node:os";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
-import { resolveModelFamily } from "./adapters/types.js";
+import { ADAPTER_ENV_ALLOWLIST, resolveModelFamily } from "./adapters/types.js";
 import { SANDBOX_USER_RE } from "./security/sandbox.js";
+
+const ALLOWED_ADAPTER_ENV_KEY_SET = new Set<string>(ADAPTER_ENV_ALLOWLIST);
+
+const adapterEnvEntrySchema = z
+  .record(z.string().trim().min(1), z.string().trim().min(1))
+  .superRefine((entry, ctx) => {
+    for (const key of Object.keys(entry)) {
+      if (!ALLOWED_ADAPTER_ENV_KEY_SET.has(key)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [key],
+          message: `adapter_env key "${key}" is not allowed (allowed: ${ADAPTER_ENV_ALLOWLIST.join(", ")})`
+        });
+      }
+    }
+  });
+
+export const adapterEnvSchema = z.record(z.string().trim().min(1), adapterEnvEntrySchema);
 
 const modelRoleConfigSchema = z
   .object({
@@ -85,7 +103,8 @@ export const runnerConfigSchema = z
           .string()
           .trim()
           .regex(SANDBOX_USER_RE, "sandbox_user must match ^[a-z_][a-z0-9_-]{0,31}$")
-          .optional()
+          .optional(),
+        adapter_env: adapterEnvSchema.optional()
       })
       .strict(),
     telegram: z
@@ -255,12 +274,25 @@ export async function loadRunnerConfig(configPath = getDefaultConfigPath()): Pro
     };
   }
 
+  let expandedAdapterEnv: Record<string, Record<string, string>> | undefined;
+  if (config.runner.adapter_env) {
+    expandedAdapterEnv = {};
+    for (const [adapterName, envMap] of Object.entries(config.runner.adapter_env)) {
+      const expandedMap: Record<string, string> = {};
+      for (const [k, v] of Object.entries(envMap)) {
+        expandedMap[k] = expandHomePath(v);
+      }
+      expandedAdapterEnv[adapterName] = expandedMap;
+    }
+  }
+
   return {
     ...config,
     runner: {
       ...config.runner,
       worktree_root: expandHomePath(config.runner.worktree_root),
-      agent_home: expandHomePath(config.runner.agent_home)
+      agent_home: expandHomePath(config.runner.agent_home),
+      adapter_env: expandedAdapterEnv
     },
     projects: expandedProjects
   };

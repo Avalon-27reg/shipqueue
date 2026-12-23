@@ -2,6 +2,7 @@ import { runInSandbox } from "../security/sandbox.js";
 import {
   AdapterCapabilityError,
   assertAdapterSupportsRole,
+  filterAllowedAdapterEnv,
   resolveModelFamily,
   type AgentAdapter,
   type AgentInvocationInput,
@@ -31,6 +32,7 @@ export function createOpenCodeDeepSeekAdapter(binary = "opencode-deepseek"): Age
         signal: input.signal,
         agentHomeBaseDir: input.agentHomeBaseDir,
         sandboxUser: input.sandboxUser,
+        extraEnv: filterAllowedAdapterEnv(input.extraEnv),
         onSpawn: input.onSpawn
       });
 

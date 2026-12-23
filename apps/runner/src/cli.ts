@@ -3,12 +3,24 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { getDefaultConfigPath, loadRunnerConfig, type RunnerConfig } from "./config.js";
+import { ShipQueueDaemon } from "./daemon.js";
+import { HttpRunnerApiClient } from "./engine/api-client.js";
+
+export interface DaemonRunInvocation {
+  configPath: string;
+  config: RunnerConfig;
+  runnerToken: string;
+  telegramToken?: string;
+  pollIntervalMs: number;
+}
 
 export interface CliDependencies {
   fetchImpl?: typeof fetch;
   writeStdout?: (text: string) => void;
   writeStderr?: (text: string) => void;
   env?: NodeJS.ProcessEnv;
+  runDaemonImpl?: (options: DaemonRunInvocation) => Promise<void>;
 }
 
 interface ParsedFlags {
@@ -49,6 +61,7 @@ function usageText(): string {
     "ShipQueue CLI",
     "",
     "Usage:",
+    "  shipqueue daemon [--config <path>] [--poll-interval-ms <ms>]",
     "  shipqueue project register --slug <slug> --name <name> [--stage-url-template <url>]",
     "  shipqueue import-packages <file.json>",
     "  shipqueue gate satisfy <gate_id> [--by <actor>]",
@@ -102,6 +115,71 @@ export async function runCli(
   if (!cmd || cmd === "help" || flags.help === "true") {
     writeStdout(`${usageText()}\n`);
     return 0;
+  }
+
+  if (cmd === "daemon") {
+    try {
+      const configPath = path.resolve(flags.config ?? getDefaultConfigPath());
+      const pollRaw = flags["poll-interval-ms"];
+      const pollIntervalMs = pollRaw !== undefined ? Number(pollRaw) : 5_000;
+      if (!Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0) {
+        writeStderr("--poll-interval-ms must be a positive number\n");
+        return 1;
+      }
+
+      const config = await loadRunnerConfig(configPath);
+      const runnerToken = flags.token ?? env[config.api.token_env] ?? "";
+      if (!runnerToken) {
+        writeStderr(
+          `Missing runner token: pass --token or set ${config.api.token_env}\n`
+        );
+        return 1;
+      }
+
+      const tgEnvName = config.telegram?.bot_token_env;
+      const telegramToken = tgEnvName ? env[tgEnvName]?.trim() || undefined : undefined;
+
+      if (deps.runDaemonImpl) {
+        await deps.runDaemonImpl({
+          configPath,
+          config,
+          runnerToken,
+          telegramToken,
+          pollIntervalMs
+        });
+        return 0;
+      }
+
+      const apiClient = new HttpRunnerApiClient({
+        baseUrl: config.api.base_url,
+        token: runnerToken,
+        fetchImpl
+      });
+      const daemon = new ShipQueueDaemon({
+        config,
+        apiClient,
+        telegramToken,
+        fetchImpl,
+        pollIntervalMs,
+        secretsToRedact: [runnerToken]
+      });
+
+      const onSignal = () => {
+        daemon.stop();
+      };
+      process.on("SIGTERM", onSignal);
+      process.on("SIGINT", onSignal);
+      try {
+        await daemon.start();
+      } finally {
+        process.off("SIGTERM", onSignal);
+        process.off("SIGINT", onSignal);
+      }
+      return 0;
+    } catch (err) {
+      writeStderr(`Daemon error: ${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
   }
 
   const apiUrl = flags["api-url"] ?? env.SHIPQUEUE_API_URL ?? "http://127.0.0.1:3200";

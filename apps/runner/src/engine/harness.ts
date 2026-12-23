@@ -13,6 +13,7 @@ import {
 import { z } from "zod";
 import {
   createDefaultAdapterRegistry,
+  filterAllowedAdapterEnv,
   resolveModelFamily,
   type AgentAdapter
 } from "../adapters/index.js";
@@ -58,6 +59,9 @@ export interface HarnessRunOutcome {
   runId?: string;
   status?: PackageRunStatus;
   reason?: string;
+  headCommitSha?: string | null;
+  baseTrunkSha?: string | null;
+  premergeVerdict?: PremergeVerdict | null;
 }
 
 export interface HarnessRunnerOptions {
@@ -161,6 +165,10 @@ export class HarnessRunner {
     return adapter;
   }
 
+  private getAdapterEnv(adapterName: string): Record<string, string> | undefined {
+    return filterAllowedAdapterEnv(this.config.runner.adapter_env?.[adapterName]);
+  }
+
   private async emitEvent(
     claimed: ClaimedWorkResponse,
     eventType: string,
@@ -178,7 +186,7 @@ export class HarnessRunner {
     });
   }
 
-  private async executeClaimedRun(claimed: ClaimedWorkResponse): Promise<HarnessRunOutcome> {
+  async executeClaimedRun(claimed: ClaimedWorkResponse): Promise<HarnessRunOutcome> {
     const projectCfg = this.config.projects[claimed.project.slug];
     if (!projectCfg) {
       await this.apiClient.transition({
@@ -327,6 +335,7 @@ export class HarnessRunner {
             signal: heartbeat.signal,
             agentHomeBaseDir: this.config.runner.agent_home,
             sandboxUser: this.config.runner.sandbox_user,
+            extraEnv: this.getAdapterEnv(auditorCfg.adapter),
             onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
           });
           heartbeat.setActivePgid(null);
@@ -475,6 +484,7 @@ export class HarnessRunner {
               signal: heartbeat.signal,
               agentHomeBaseDir: this.config.runner.agent_home,
               sandboxUser: this.config.runner.sandbox_user,
+              extraEnv: this.getAdapterEnv(reviewerCfg.adapter),
               onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
             });
             heartbeat.setActivePgid(null);
@@ -619,6 +629,7 @@ export class HarnessRunner {
               signal: heartbeat.signal,
               agentHomeBaseDir: this.config.runner.agent_home,
               sandboxUser: this.config.runner.sandbox_user,
+              extraEnv: this.getAdapterEnv(executorCfg.adapter),
               onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
             });
             heartbeat.setActivePgid(null);
@@ -731,6 +742,7 @@ export class HarnessRunner {
                   signal: heartbeat.signal,
                   agentHomeBaseDir: this.config.runner.agent_home,
                   sandboxUser: this.config.runner.sandbox_user,
+                  extraEnv: this.getAdapterEnv(executorCfg.adapter),
                   onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
                 });
                 heartbeat.setActivePgid(null);
@@ -911,6 +923,7 @@ export class HarnessRunner {
               signal: heartbeat.signal,
               agentHomeBaseDir: this.config.runner.agent_home,
               sandboxUser: this.config.runner.sandbox_user,
+              extraEnv: this.getAdapterEnv(executorCfg.adapter),
               onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
             });
             heartbeat.setActivePgid(null);
@@ -970,6 +983,7 @@ export class HarnessRunner {
             signal: heartbeat.signal,
             agentHomeBaseDir: this.config.runner.agent_home,
             sandboxUser: this.config.runner.sandbox_user,
+            extraEnv: this.getAdapterEnv(premergeCfg.adapter),
             onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
           });
           heartbeat.setActivePgid(null);
@@ -1003,7 +1017,10 @@ export class HarnessRunner {
         return {
           claimed: true,
           runId: claimed.run.id,
-          status: "READY_FOR_STAGING"
+          status: "READY_FOR_STAGING",
+          headCommitSha,
+          baseTrunkSha,
+          premergeVerdict: verdict
         };
       }
 

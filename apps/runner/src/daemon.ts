@@ -1,0 +1,1019 @@
+import path from "node:path";
+import type {
+  PackageRunStatus,
+  PremergeVerdict,
+  PublicPackageDto,
+  PublicProjectDto,
+  PublicRunDto
+} from "@shipqueue/contracts";
+import { createDefaultAdapterRegistry, type AgentAdapter } from "./adapters/index.js";
+import type { RunnerConfig } from "./config.js";
+import {
+  executeShipFlow,
+  isRollbackCompatible,
+  ShellProdAdapter,
+  type ExecuteShipFlowResult
+} from "./deploy/prod-adapter.js";
+import {
+  buildAcceptanceBrief,
+  StageAdapter,
+  type ScreenshotCapturer,
+  type StageDeployResult
+} from "./deploy/stage-adapter.js";
+import {
+  HttpApiError,
+  type ClaimedWorkResponse,
+  type ClaimMode,
+  type PendingCardItem,
+  type ReconcileResponse,
+  type RunnerApiClient
+} from "./engine/api-client.js";
+import { cleanupWorktree, createCleanWorktree, getHeadSha } from "./engine/git.js";
+import { HarnessRunner, type HarnessRunOutcome } from "./engine/harness.js";
+import { HeartbeatController } from "./engine/heartbeat.js";
+import { SecretRedactor } from "./security/redactor.js";
+import {
+  TelegramAcceptanceBridge,
+  type DecideRunRequest,
+  type DecideRunResult,
+  type RevisionDraftItem,
+  type RevisionDraftRecord,
+  type TelegramBridgeApi,
+  type TelegramRunContext
+} from "./telegram/bridge.js";
+import { TelegramBotClient } from "./telegram/client.js";
+
+export interface DaemonLogger {
+  info(message: string): void;
+  warn(message: string): void;
+  error(message: string): void;
+}
+
+const defaultLogger: DaemonLogger = {
+  info: (msg) => process.stdout.write(`[shipqueue-daemon] ${msg}\n`),
+  warn: (msg) => process.stderr.write(`[shipqueue-daemon][warn] ${msg}\n`),
+  error: (msg) => process.stderr.write(`[shipqueue-daemon][error] ${msg}\n`)
+};
+
+export interface ShipQueueDaemonOptions {
+  config: RunnerConfig;
+  apiClient: RunnerApiClient;
+  adapters?: Map<string, AgentAdapter>;
+  stageAdapter?: StageAdapter;
+  prodAdapter?: ShellProdAdapter;
+  screenshotCapturer?: ScreenshotCapturer;
+  telegramToken?: string;
+  telegramClient?: TelegramBotClient;
+  forbiddenTelegramTokens?: readonly string[];
+  fetchImpl?: typeof fetch;
+  pollIntervalMs?: number;
+  secretsToRedact?: readonly string[];
+  logger?: DaemonLogger;
+}
+
+export interface DaemonTickResult {
+  claimed: boolean;
+  mode?: ClaimMode;
+  runId?: string;
+  finalStatus?: PackageRunStatus;
+  cardsDispatched: number;
+  harnessOutcome?: HarnessRunOutcome;
+  stageOutcome?: StageDeployResult;
+  shipOutcome?: ExecuteShipFlowResult;
+}
+
+function makeBranchAndWorktree(
+  worktreeRoot: string,
+  projectSlug: string,
+  packageKey: string,
+  attemptNo: number,
+  runId: string,
+  suffix: string
+): { branchName: string; worktreePath: string } {
+  const branchSafeKey = packageKey.toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+  const branchName = `shipqueue/${branchSafeKey}-a${attemptNo}`;
+  const worktreePath = path.join(
+    worktreeRoot,
+    `${projectSlug}-${branchSafeKey}-a${attemptNo}-${runId.slice(0, 8)}-${suffix}`
+  );
+  return { branchName, worktreePath };
+}
+
+function makeCardDedupKey(runId: string, status: PackageRunStatus, headCommitSha: string | null): string {
+  return `${runId}:${status}:${headCommitSha ?? ""}`;
+}
+
+function extractStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+}
+
+function extractProtectedPathsFromReason(message?: string | null): string[] | undefined {
+  if (!message) return undefined;
+  const match = /PROTECTED_PATHS_MODIFIED:\s*([^(]+)/i.exec(message);
+  if (!match?.[1]) return undefined;
+  const paths = match[1]
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  return paths.length > 0 ? paths : undefined;
+}
+
+function extractMigrationFilesFromCheckpoints(
+  checkpoints: ReadonlyArray<{ step_key: string; payload_json: Record<string, unknown> | null }>,
+  latestEventPayload?: Record<string, unknown> | null
+): string[] {
+  const cp = checkpoints.find((c) => c.step_key === "expand_migrations");
+  const fromCp = extractStringArray(cp?.payload_json?.files);
+  if (fromCp.length > 0) return fromCp;
+  return extractStringArray(latestEventPayload?.files);
+}
+
+function normalizeDraftItems(rawItems: unknown[]): RevisionDraftItem[] {
+  const out: RevisionDraftItem[] = [];
+  for (const item of rawItems) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (rec.type !== "text" && rec.type !== "photo") continue;
+    out.push({
+      type: rec.type,
+      text: typeof rec.text === "string" ? rec.text : undefined,
+      file_id: typeof rec.file_id === "string" ? rec.file_id : undefined,
+      caption: typeof rec.caption === "string" ? rec.caption : undefined,
+      at: typeof rec.at === "string" ? rec.at : new Date().toISOString()
+    });
+  }
+  return out;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, Math.max(10, ms));
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function linkSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
+  if (a && b) return AbortSignal.any([a, b]);
+  return a ?? b;
+}
+
+export class ShipQueueDaemon {
+  private readonly config: RunnerConfig;
+  private readonly apiClient: RunnerApiClient;
+  private readonly harness: HarnessRunner;
+  private readonly stageAdapter: StageAdapter;
+  private readonly prodAdapter: ShellProdAdapter;
+  private readonly screenshotCapturer?: ScreenshotCapturer;
+  private readonly redactor: SecretRedactor;
+  private readonly pollIntervalMs: number;
+  private readonly logger: DaemonLogger;
+  private readonly telegramClient: TelegramBotClient | null;
+  private readonly telegramBridge: TelegramAcceptanceBridge | null;
+  private readonly sentCardKeys = new Set<string>();
+  private abortController: AbortController | null = null;
+
+  constructor(options: ShipQueueDaemonOptions) {
+    this.config = options.config;
+    this.apiClient = options.apiClient;
+    this.pollIntervalMs = options.pollIntervalMs ?? 5_000;
+    this.logger = options.logger ?? defaultLogger;
+    this.screenshotCapturer = options.screenshotCapturer;
+    this.stageAdapter = options.stageAdapter ?? new StageAdapter();
+    this.prodAdapter = options.prodAdapter ?? new ShellProdAdapter();
+
+    const secrets = [...(options.secretsToRedact ?? [])];
+    if (options.telegramToken) {
+      secrets.push(options.telegramToken);
+    }
+    this.redactor = new SecretRedactor(secrets);
+
+    this.harness = new HarnessRunner({
+      apiClient: options.apiClient,
+      config: options.config,
+      adapters: options.adapters ?? createDefaultAdapterRegistry(),
+      secretsToRedact: secrets
+    });
+
+    const tgConfig = options.config.telegram;
+    if (options.telegramClient) {
+      this.telegramClient = options.telegramClient;
+    } else if (tgConfig && options.telegramToken && options.telegramToken.trim().length > 0) {
+      this.telegramClient = new TelegramBotClient({
+        token: options.telegramToken.trim(),
+        apiBaseUrl: tgConfig.api_base_url,
+        fetchImpl: options.fetchImpl,
+        forbiddenTokens: options.forbiddenTelegramTokens,
+        redactor: this.redactor
+      });
+    } else {
+      this.telegramClient = null;
+    }
+
+    if (this.telegramClient && tgConfig) {
+      this.telegramBridge = new TelegramAcceptanceBridge({
+        telegramClient: this.telegramClient,
+        authConfig: {
+          allowedChatIds: tgConfig.allowed_chat_ids,
+          allowedUserIds: tgConfig.allowed_user_ids
+        },
+        api: this.createTelegramBridgeApi(),
+        maxRevisionRounds: options.config.runner.max_revision_rounds,
+        redactor: this.redactor
+      });
+    } else {
+      this.telegramBridge = null;
+    }
+  }
+
+  getTelegramBridge(): TelegramAcceptanceBridge | null {
+    return this.telegramBridge;
+  }
+
+  getTelegramClient(): TelegramBotClient | null {
+    return this.telegramClient;
+  }
+
+  private getAllowedChatIds(): Array<string | number> {
+    return this.config.telegram?.allowed_chat_ids ?? [];
+  }
+
+  private createTelegramBridgeApi(): TelegramBridgeApi {
+    const projectSlugs = Object.keys(this.config.projects);
+
+    return {
+      getRunContext: async (runId: string): Promise<TelegramRunContext | null> => {
+        if (!this.apiClient.getRunContext) return null;
+        try {
+          const ctx = await this.apiClient.getRunContext(runId);
+          return {
+            run: ctx.run,
+            package: ctx.package,
+            project: ctx.project,
+            migrationFiles: extractMigrationFilesFromCheckpoints(ctx.checkpoints)
+          };
+        } catch (err) {
+          if (err instanceof HttpApiError && err.status === 404) return null;
+          throw err;
+        }
+      },
+
+      findAwaitingOwnerInputRun: async (): Promise<TelegramRunContext | null> => {
+        if (!this.apiClient.getPendingCards) return null;
+        const { cards } = await this.apiClient.getPendingCards({ project_slugs: projectSlugs });
+        const found = cards.find((c) => c.run.status === "AWAITING_OWNER_INPUT");
+        if (!found) return null;
+        return {
+          run: found.run,
+          package: found.package,
+          project: found.project,
+          openQuestions: extractStringArray(found.latest_event?.payload_json?.open_questions)
+        };
+      },
+
+      decideRun: async (input: DecideRunRequest): Promise<DecideRunResult> => {
+        if (!this.apiClient.decideRun) {
+          return {
+            ok: false,
+            status: 501,
+            code: "DECIDE_NOT_SUPPORTED",
+            error: "RunnerApiClient.decideRun is not available"
+          };
+        }
+        try {
+          const raw = (await this.apiClient.decideRun(
+            input as unknown as Record<string, unknown>
+          )) as {
+            idempotent: boolean;
+            run: PublicRunDto;
+            new_run?: PublicRunDto;
+            staging_lock_released?: boolean;
+          };
+          return { ok: true, data: raw };
+        } catch (err) {
+          if (err instanceof HttpApiError) {
+            const body =
+              err.body && typeof err.body === "object"
+                ? (err.body as Record<string, unknown>)
+                : {};
+            return {
+              ok: false,
+              status: err.status,
+              code: typeof body.code === "string" ? body.code : `HTTP_${err.status}`,
+              error: typeof body.error === "string" ? body.error : err.message,
+              confirm_nonce:
+                typeof body.confirm_nonce === "string" ? body.confirm_nonce : undefined,
+              expires_at: typeof body.expires_at === "string" ? body.expires_at : undefined
+            };
+          }
+          return {
+            ok: false,
+            status: 500,
+            code: "INTERNAL_ERROR",
+            error: err instanceof Error ? err.message : String(err)
+          };
+        }
+      },
+
+      satisfyGate: async (input: {
+        gate_id: string;
+        satisfied_by: string;
+      }): Promise<{ ok: boolean; error?: string }> => {
+        if (!this.apiClient.satisfyGate) {
+          return { ok: false, error: "RunnerApiClient.satisfyGate is not available" };
+        }
+        try {
+          await this.apiClient.satisfyGate(input);
+          return { ok: true };
+        } catch (err) {
+          if (err instanceof HttpApiError) {
+            const body =
+              err.body && typeof err.body === "object"
+                ? (err.body as Record<string, unknown>)
+                : {};
+            return {
+              ok: false,
+              error: typeof body.error === "string" ? body.error : err.message
+            };
+          }
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      },
+
+      getRevisionDraft: async (runId: string): Promise<RevisionDraftRecord | null> => {
+        if (!this.apiClient.getRevisionDraft) return null;
+        try {
+          const res = await this.apiClient.getRevisionDraft({ run_id: runId });
+          if (!res.chat_id && res.items.length === 0) return null;
+          return {
+            run_id: res.run_id,
+            chat_id: res.chat_id ?? "",
+            items: normalizeDraftItems(res.items),
+            updated_at: res.updated_at ?? new Date().toISOString()
+          };
+        } catch (err) {
+          if (err instanceof HttpApiError && err.status === 404) return null;
+          throw err;
+        }
+      },
+
+      findActiveRevisionDraftByChat: async (chatId: string): Promise<RevisionDraftRecord | null> => {
+        if (!this.apiClient.getRevisionDraft) return null;
+        try {
+          const res = await this.apiClient.getRevisionDraft({ chat_id: chatId });
+          if (!res.chat_id) return null;
+          return {
+            run_id: res.run_id,
+            chat_id: res.chat_id,
+            items: normalizeDraftItems(res.items),
+            updated_at: res.updated_at ?? new Date().toISOString()
+          };
+        } catch (err) {
+          if (err instanceof HttpApiError && err.status === 404) return null;
+          throw err;
+        }
+      },
+
+      saveRevisionDraft: async (input: {
+        run_id: string;
+        chat_id: string;
+        items: RevisionDraftItem[];
+        append?: boolean;
+      }): Promise<RevisionDraftRecord> => {
+        if (!this.apiClient.putRevisionDraft) {
+          throw new Error("RunnerApiClient.putRevisionDraft is not available");
+        }
+        const res = await this.apiClient.putRevisionDraft(input);
+        return {
+          run_id: res.run_id,
+          chat_id: res.chat_id ?? input.chat_id,
+          items: normalizeDraftItems(res.items),
+          updated_at: res.updated_at ?? new Date().toISOString()
+        };
+      },
+
+      deleteRevisionDraft: async (runId: string): Promise<void> => {
+        if (!this.apiClient.deleteRevisionDraft) return;
+        await this.apiClient.deleteRevisionDraft(runId);
+      },
+
+      verifyRollbackCompatible: async (runId: string): Promise<boolean> => {
+        if (!this.apiClient.getRunContext) return false;
+        try {
+          const ctx = await this.apiClient.getRunContext(runId);
+          const projCfg = this.config.projects[ctx.project.slug];
+          if (!projCfg) return false;
+          return isRollbackCompatible(
+            projCfg.repo_path,
+            ctx.run.min_compatible_rollback_sha,
+            ctx.run.rollback_target_sha,
+            ctx.run.has_contract_migration
+          );
+        } catch {
+          return false;
+        }
+      }
+    };
+  }
+
+  async reconcile(): Promise<ReconcileResponse> {
+    const res = await this.harness.reconcileStaleRuns();
+    if (res.recovered_run_ids.length > 0 || res.deploy_unknown_run_ids.length > 0) {
+      this.logger.warn(
+        `Startup reconcile: recovered=${res.recovered_run_ids.length}, deploy_unknown=${res.deploy_unknown_run_ids.length}`
+      );
+    }
+    return res;
+  }
+
+  private async notifyChatsText(text: string): Promise<void> {
+    if (!this.telegramClient) return;
+    const chatIds = this.getAllowedChatIds();
+    const safeText = this.redactor.redactString(text);
+    for (const chatId of chatIds) {
+      await this.telegramClient.sendMessage({ chatId, text: safeText });
+    }
+  }
+
+  private async executeStageForRun(
+    params: {
+      project: PublicProjectDto;
+      pkg: PublicPackageDto;
+      run: PublicRunDto;
+      premergeVerdict: PremergeVerdict | null;
+    },
+    signal?: AbortSignal
+  ): Promise<StageDeployResult> {
+    const projectCfg = this.config.projects[params.project.slug];
+    if (!projectCfg) {
+      const reason = `PROJECT_NOT_CONFIGURED: ${params.project.slug}`;
+      await this.apiClient.transition({
+        run_id: params.run.id,
+        to_status: "BLOCKED",
+        reason
+      });
+      return { outcome: "blocked", status: "BLOCKED", reason };
+    }
+
+    if (!params.premergeVerdict) {
+      const reason = "PREMERGE_VERDICT_MISSING: cannot deploy to staging without green premerge";
+      await this.apiClient.transition({
+        run_id: params.run.id,
+        to_status: "BLOCKED",
+        reason
+      });
+      return { outcome: "blocked", status: "BLOCKED", reason };
+    }
+
+    const { branchName, worktreePath } = makeBranchAndWorktree(
+      this.config.runner.worktree_root,
+      params.project.slug,
+      params.pkg.key,
+      params.run.attempt_no,
+      params.run.id,
+      "stage"
+    );
+
+    const heartbeat = new HeartbeatController({
+      intervalMs: Math.max(25, Math.round(this.config.runner.heartbeat_interval_sec * 1000)),
+      maxConsecutiveFailures: 3,
+      sandboxUser: this.config.runner.sandbox_user,
+      sendHeartbeat: async (pgid) => {
+        await this.apiClient.heartbeat({
+          run_id: params.run.id,
+          active_pgid: pgid,
+          lease_ttl_sec: this.config.runner.lease_ttl_sec
+        });
+      }
+    });
+
+    try {
+      await createCleanWorktree({
+        repoPath: projectCfg.repo_path,
+        worktreePath,
+        baseRef: projectCfg.base_ref,
+        branchName,
+        hasRemote: projectCfg.has_remote
+      });
+
+      const headCommitSha = params.run.head_commit_sha ?? (await getHeadSha(worktreePath));
+      heartbeat.start();
+
+      const stageRes = await this.stageAdapter.deploy({
+        apiClient: this.apiClient,
+        project: params.project,
+        pkg: params.pkg,
+        run: params.run,
+        projectConfig: projectCfg,
+        worktreePath,
+        headCommitSha,
+        premergeVerdict: params.premergeVerdict,
+        screenshotCapturer: this.screenshotCapturer,
+        redactor: this.redactor,
+        signal: linkSignals(signal, heartbeat.signal)
+      });
+
+      if (stageRes.outcome === "awaiting_acceptance" && this.telegramBridge) {
+        const dedupKey = makeCardDedupKey(
+          params.run.id,
+          "AWAITING_ACCEPTANCE",
+          stageRes.stageVerifiedSha
+        );
+        if (!this.sentCardKeys.has(dedupKey)) {
+          const updatedRun: PublicRunDto = {
+            ...params.run,
+            status: "AWAITING_ACCEPTANCE",
+            head_commit_sha: headCommitSha,
+            stage_verified_sha: stageRes.stageVerifiedSha,
+            stage_url: stageRes.stageUrl
+          };
+          for (const chatId of this.getAllowedChatIds()) {
+            await this.telegramBridge.sendAcceptanceCard(
+              chatId,
+              { run: updatedRun, package: params.pkg, project: params.project },
+              stageRes.brief
+            );
+          }
+          this.sentCardKeys.add(dedupKey);
+          this.sentCardKeys.add(
+            makeCardDedupKey(params.run.id, "AWAITING_ACCEPTANCE", headCommitSha)
+          );
+        }
+      }
+
+      return stageRes;
+    } finally {
+      heartbeat.stop();
+      await cleanupWorktree(projectCfg.repo_path, worktreePath).catch(() => undefined);
+    }
+  }
+
+  private async executeShipForClaim(
+    claimed: ClaimedWorkResponse,
+    signal?: AbortSignal
+  ): Promise<ExecuteShipFlowResult> {
+    const projectCfg = this.config.projects[claimed.project.slug];
+    if (!projectCfg) {
+      const reason = `PROJECT_NOT_CONFIGURED: ${claimed.project.slug}`;
+      await this.apiClient.transition({
+        run_id: claimed.run.id,
+        to_status: "DEPLOY_UNKNOWN",
+        reason
+      });
+      return {
+        outcome: "deploy_unknown",
+        status: "DEPLOY_UNKNOWN",
+        deployStarted: false,
+        reason
+      };
+    }
+
+    const { branchName, worktreePath } = makeBranchAndWorktree(
+      this.config.runner.worktree_root,
+      claimed.project.slug,
+      claimed.package.key,
+      claimed.run.attempt_no,
+      claimed.run.id,
+      "ship"
+    );
+
+    const heartbeat = new HeartbeatController({
+      intervalMs: Math.max(25, Math.round(this.config.runner.heartbeat_interval_sec * 1000)),
+      maxConsecutiveFailures: 3,
+      sandboxUser: this.config.runner.sandbox_user,
+      sendHeartbeat: async (pgid) => {
+        await this.apiClient.heartbeat({
+          run_id: claimed.run.id,
+          active_pgid: pgid,
+          lease_ttl_sec: this.config.runner.lease_ttl_sec
+        });
+      }
+    });
+
+    try {
+      await createCleanWorktree({
+        repoPath: projectCfg.repo_path,
+        worktreePath,
+        baseRef: projectCfg.base_ref,
+        branchName,
+        hasRemote: projectCfg.has_remote
+      });
+
+      heartbeat.start();
+
+      const shipRes = await executeShipFlow({
+        apiClient: this.apiClient,
+        prodAdapter: this.prodAdapter,
+        project: claimed.project,
+        pkg: claimed.package,
+        run: claimed.run,
+        projectConfig: projectCfg,
+        worktreePath,
+        ownerApprovedExpandMigrations: Boolean(claimed.owner_approved_expand_migrations),
+        redactor: this.redactor,
+        signal: linkSignals(signal, heartbeat.signal)
+      });
+
+      await this.notifyShipOutcome(claimed, shipRes);
+      return shipRes;
+    } finally {
+      heartbeat.stop();
+      await cleanupWorktree(projectCfg.repo_path, worktreePath).catch(() => undefined);
+    }
+  }
+
+  private async notifyShipOutcome(
+    claimed: ClaimedWorkResponse,
+    shipRes: ExecuteShipFlowResult
+  ): Promise<void> {
+    const chatIds = this.getAllowedChatIds();
+    if (chatIds.length === 0) return;
+
+    const headSha = claimed.run.head_commit_sha;
+
+    if (shipRes.outcome === "shipped") {
+      const dedupKey = makeCardDedupKey(claimed.run.id, "SHIPPED", headSha);
+      if (this.sentCardKeys.has(dedupKey)) return;
+      const lines = [
+        `[${claimed.project.name}] Пакет ${claimed.package.key} (${claimed.package.title}) выкачен в прод (SHIPPED).`
+      ];
+      if (shipRes.rollbackTargetSha) {
+        lines.push(`Rollback target: ${shipRes.rollbackTargetSha.slice(0, 12)}`);
+      }
+      if (shipRes.postShipWarning) {
+        lines.push(`Предупреждение post_ship: ${shipRes.postShipWarning}`);
+      }
+      await this.notifyChatsText(lines.join("\n"));
+      this.sentCardKeys.add(dedupKey);
+      return;
+    }
+
+    if (!this.telegramBridge) return;
+
+    if (shipRes.outcome === "awaiting_owner_migration") {
+      const dedupKey = makeCardDedupKey(claimed.run.id, "AWAITING_OWNER_MIGRATION", headSha);
+      if (this.sentCardKeys.has(dedupKey)) return;
+      const ctx: TelegramRunContext = {
+        run: {
+          ...claimed.run,
+          status: "AWAITING_OWNER_MIGRATION",
+          has_contract_migration: false
+        },
+        package: claimed.package,
+        project: claimed.project,
+        migrationFiles: shipRes.migrationFiles
+      };
+      for (const chatId of chatIds) {
+        await this.telegramBridge.sendOwnerMigrationCard(chatId, ctx);
+      }
+      this.sentCardKeys.add(dedupKey);
+      return;
+    }
+
+    if (shipRes.outcome === "contract_migration_blocked") {
+      const dedupKey = makeCardDedupKey(claimed.run.id, "BLOCKED", headSha);
+      if (this.sentCardKeys.has(dedupKey)) return;
+      const ctx: TelegramRunContext = {
+        run: {
+          ...claimed.run,
+          status: "BLOCKED",
+          has_contract_migration: true
+        },
+        package: claimed.package,
+        project: claimed.project,
+        migrationFiles: shipRes.migrationFiles
+      };
+      for (const chatId of chatIds) {
+        await this.telegramBridge.sendOwnerMigrationCard(chatId, ctx, shipRes.reasons);
+      }
+      this.sentCardKeys.add(dedupKey);
+      return;
+    }
+
+    if (shipRes.outcome === "conflict_blocked") {
+      const dedupKey = makeCardDedupKey(claimed.run.id, "CONFLICT_BLOCKED", headSha);
+      if (this.sentCardKeys.has(dedupKey)) return;
+      const ctx: TelegramRunContext = {
+        run: { ...claimed.run, status: "CONFLICT_BLOCKED" },
+        package: claimed.package,
+        project: claimed.project
+      };
+      for (const chatId of chatIds) {
+        await this.telegramBridge.sendAttentionCard(
+          chatId,
+          ctx,
+          shipRes.stderr || "REBASE_CONFLICT_ON_SHIP"
+        );
+      }
+      this.sentCardKeys.add(dedupKey);
+      return;
+    }
+
+    if (shipRes.outcome === "ship_lock_busy") {
+      const dedupKey = makeCardDedupKey(claimed.run.id, "SHIP_LOCK_BUSY", headSha);
+      if (this.sentCardKeys.has(dedupKey)) return;
+      const ctx: TelegramRunContext = {
+        run: { ...claimed.run, status: "SHIP_LOCK_BUSY" },
+        package: claimed.package,
+        project: claimed.project
+      };
+      for (const chatId of chatIds) {
+        await this.telegramBridge.sendAttentionCard(chatId, ctx, shipRes.reason);
+      }
+      this.sentCardKeys.add(dedupKey);
+      return;
+    }
+
+    if (shipRes.outcome === "deploy_unknown") {
+      const dedupKey = makeCardDedupKey(claimed.run.id, "DEPLOY_UNKNOWN", headSha);
+      if (this.sentCardKeys.has(dedupKey)) return;
+      const ctx: TelegramRunContext = {
+        run: {
+          ...claimed.run,
+          status: "DEPLOY_UNKNOWN",
+          rollback_target_sha: shipRes.rollbackTargetSha ?? claimed.run.rollback_target_sha
+        },
+        package: claimed.package,
+        project: claimed.project
+      };
+      for (const chatId of chatIds) {
+        await this.telegramBridge.sendDeployUnknownCard(chatId, ctx, shipRes.reason);
+      }
+      this.sentCardKeys.add(dedupKey);
+    }
+  }
+
+  private async dispatchCardItem(item: PendingCardItem): Promise<boolean> {
+    if (!this.telegramBridge) return false;
+    const chatIds = this.getAllowedChatIds();
+    if (chatIds.length === 0) return false;
+
+    const dedupKey = makeCardDedupKey(
+      item.run.id,
+      item.run.status,
+      item.run.head_commit_sha
+    );
+    if (this.sentCardKeys.has(dedupKey)) {
+      return false;
+    }
+
+    const reason = item.latest_event?.message ?? `Статус запуска: ${item.run.status}`;
+    const ctx: TelegramRunContext = {
+      run: item.run,
+      package: item.package,
+      project: item.project,
+      openQuestions: extractStringArray(item.latest_event?.payload_json?.open_questions),
+      migrationFiles: extractMigrationFilesFromCheckpoints(
+        item.checkpoints,
+        item.latest_event?.payload_json
+      ),
+      protectedPaths: extractProtectedPathsFromReason(item.latest_event?.message)
+    };
+
+    for (const chatId of chatIds) {
+      switch (item.run.status) {
+        case "AWAITING_OWNER_INPUT":
+          await this.telegramBridge.sendOwnerInputCard(chatId, ctx);
+          break;
+
+        case "AWAITING_ACCEPTANCE": {
+          if (item.run.premerge_verdict_json && (item.run.stage_verified_sha || item.run.head_commit_sha)) {
+            const stageCp = item.checkpoints.find((c) => c.step_key === "staging");
+            const desktopPath =
+              typeof stageCp?.payload_json?.screenshots_desktop === "string"
+                ? stageCp.payload_json.screenshots_desktop
+                : undefined;
+            const mobilePath =
+              typeof stageCp?.payload_json?.screenshots_mobile === "string"
+                ? stageCp.payload_json.screenshots_mobile
+                : undefined;
+            const brief = buildAcceptanceBrief(
+              {
+                projectName: item.project.name,
+                packageKey: item.package.key,
+                packageTitle: item.package.title,
+                summary: item.package.title,
+                stageUrl: item.run.stage_url,
+                stageVerifiedSha: item.run.stage_verified_sha ?? item.run.head_commit_sha!,
+                premergeVerdict: item.run.premerge_verdict_json,
+                destructiveGate: item.package.destructive_gate || item.run.has_contract_migration,
+                hasContractMigration: item.run.has_contract_migration,
+                migrationFiles: ctx.migrationFiles,
+                screenshots: {
+                  desktopPath,
+                  mobilePath,
+                  warnings: []
+                }
+              },
+              this.redactor
+            );
+            await this.telegramBridge.sendAcceptanceCard(chatId, ctx, brief);
+          } else {
+            await this.telegramBridge.sendAttentionCard(chatId, ctx, reason);
+          }
+          break;
+        }
+
+        case "AWAITING_OWNER_MIGRATION":
+          await this.telegramBridge.sendOwnerMigrationCard(chatId, ctx);
+          break;
+
+        case "NEEDS_RESCOPE":
+          await this.telegramBridge.sendNeedsRescopeCard(chatId, ctx, reason);
+          break;
+
+        case "DEPLOY_UNKNOWN":
+          await this.telegramBridge.sendDeployUnknownCard(chatId, ctx, reason);
+          break;
+
+        case "PAUSED_RECOVERY":
+        case "PAUSED":
+        case "PAUSED_BUDGET":
+        case "BLOCKED":
+        case "CONFLICT_BLOCKED":
+        case "SHIP_LOCK_BUSY":
+          await this.telegramBridge.sendAttentionCard(chatId, ctx, reason);
+          break;
+
+        default:
+          break;
+      }
+    }
+
+    this.sentCardKeys.add(dedupKey);
+    return true;
+  }
+
+  async dispatchPendingCards(): Promise<number> {
+    if (!this.telegramBridge || !this.apiClient.getPendingCards) {
+      return 0;
+    }
+    const { cards } = await this.apiClient.getPendingCards({
+      project_slugs: Object.keys(this.config.projects)
+    });
+    let dispatched = 0;
+    for (const item of cards) {
+      const sent = await this.dispatchCardItem(item);
+      if (sent) dispatched += 1;
+    }
+    return dispatched;
+  }
+
+  async tickOnce(signal?: AbortSignal): Promise<DaemonTickResult> {
+    const claimRes = await this.apiClient.claim({
+      project_slugs: Object.keys(this.config.projects),
+      lease_ttl_sec: this.config.runner.lease_ttl_sec
+    });
+
+    let mode: ClaimMode | undefined;
+    let runId: string | undefined;
+    let finalStatus: PackageRunStatus | undefined;
+    let harnessOutcome: HarnessRunOutcome | undefined;
+    let stageOutcome: StageDeployResult | undefined;
+    let shipOutcome: ExecuteShipFlowResult | undefined;
+
+    if (claimRes.claimed) {
+      mode = claimRes.mode;
+      runId = claimRes.run.id;
+
+      if (claimRes.mode === "ship") {
+        shipOutcome = await this.executeShipForClaim(claimRes, signal);
+        finalStatus = shipOutcome.status;
+      } else if (claimRes.mode === "stage") {
+        stageOutcome = await this.executeStageForRun(
+          {
+            project: claimRes.project,
+            pkg: claimRes.package,
+            run: claimRes.run,
+            premergeVerdict: claimRes.run.premerge_verdict_json
+          },
+          signal
+        );
+        finalStatus = stageOutcome.status;
+      } else {
+        harnessOutcome = await this.harness.executeClaimedRun(claimRes);
+        finalStatus = harnessOutcome.status;
+
+        if (harnessOutcome.status === "READY_FOR_STAGING") {
+          const readyRun: PublicRunDto = {
+            ...claimRes.run,
+            status: "READY_FOR_STAGING",
+            head_commit_sha: harnessOutcome.headCommitSha ?? claimRes.run.head_commit_sha,
+            base_trunk_sha: harnessOutcome.baseTrunkSha ?? claimRes.run.base_trunk_sha,
+            premerge_verdict_json:
+              harnessOutcome.premergeVerdict ?? claimRes.run.premerge_verdict_json
+          };
+          stageOutcome = await this.executeStageForRun(
+            {
+              project: claimRes.project,
+              pkg: claimRes.package,
+              run: readyRun,
+              premergeVerdict: readyRun.premerge_verdict_json
+            },
+            signal
+          );
+          finalStatus = stageOutcome.status;
+        }
+      }
+    }
+
+    const cardsDispatched = await this.dispatchPendingCards();
+
+    return {
+      claimed: claimRes.claimed,
+      mode,
+      runId,
+      finalStatus,
+      cardsDispatched,
+      harnessOutcome,
+      stageOutcome,
+      shipOutcome
+    };
+  }
+
+  async start(externalSignal?: AbortSignal): Promise<void> {
+    const controller = new AbortController();
+    this.abortController = controller;
+
+    const onExternalAbort = () => controller.abort(externalSignal?.reason);
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+
+    const signal = controller.signal;
+    let pollingPromise: Promise<void> | null = null;
+
+    try {
+      await this.reconcile();
+
+      if (this.telegramClient && this.telegramBridge && !signal.aborted) {
+        pollingPromise = this.telegramClient.startPolling({
+          onUpdate: async (update) => {
+            try {
+              await this.telegramBridge!.handleUpdate(update);
+            } catch (err) {
+              this.logger.error(
+                `Telegram update error: ${this.redactor.redactString(
+                  err instanceof Error ? err.message : String(err)
+                )}`
+              );
+            }
+          },
+          onError: (err) => {
+            this.logger.warn(`Telegram polling error: ${this.redactor.redactString(err.message)}`);
+          },
+          signal
+        });
+      }
+
+      while (!signal.aborted) {
+        try {
+          const tick = await this.tickOnce(signal);
+          if (tick.claimed) {
+            this.logger.info(
+              `Processed run ${tick.runId} (mode=${tick.mode}, status=${tick.finalStatus})`
+            );
+          }
+        } catch (err) {
+          if (signal.aborted) break;
+          this.logger.error(
+            `Daemon tick error: ${this.redactor.redactString(
+              err instanceof Error ? err.message : String(err)
+            )}`
+          );
+        }
+
+        if (!signal.aborted) {
+          await sleepWithAbort(this.pollIntervalMs, signal);
+        }
+      }
+    } finally {
+      controller.abort();
+      if (pollingPromise) {
+        await pollingPromise.catch(() => undefined);
+      }
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+      if (this.abortController === controller) {
+        this.abortController = null;
+      }
+    }
+  }
+
+  stop(): void {
+    this.abortController?.abort();
+  }
+}

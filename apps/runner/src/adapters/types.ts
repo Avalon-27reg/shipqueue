@@ -1,6 +1,35 @@
 export type AgentCapability = "audit" | "implement" | "review";
 export type AgentRole = AgentCapability;
 
+/**
+ * Strict allowlist of CLI-agent authentication/config directory variables that
+ * may be forwarded via runner.adapter_env to a matching CLI adapter only.
+ * Runner secrets and verify_cmds are strictly excluded.
+ */
+export const ADAPTER_ENV_ALLOWLIST = [
+  "CODEX_HOME",
+  "CLAUDE_CONFIG_DIR",
+  "OPENCODE_CONFIG_DIR",
+  "XDG_CONFIG_HOME"
+] as const;
+
+const ALLOWED_ADAPTER_ENV_KEYS = new Set<string>(ADAPTER_ENV_ALLOWLIST);
+
+export function filterAllowedAdapterEnv(
+  env?: Record<string, string>
+): Record<string, string> | undefined {
+  if (!env) return undefined;
+  const filtered: Record<string, string> = {};
+  let hasAny = false;
+  for (const [key, value] of Object.entries(env)) {
+    if (ALLOWED_ADAPTER_ENV_KEYS.has(key) && typeof value === "string" && value.length > 0) {
+      filtered[key] = value;
+      hasAny = true;
+    }
+  }
+  return hasAny ? filtered : undefined;
+}
+
 export interface AgentInvocationInput {
   role: AgentRole;
   model: string;
@@ -11,6 +40,7 @@ export interface AgentInvocationInput {
   signal?: AbortSignal;
   agentHomeBaseDir?: string;
   sandboxUser?: string;
+  extraEnv?: Record<string, string>;
   onSpawn?: (pgid: number) => void;
 }
 

@@ -11,9 +11,11 @@ export interface ReconcileResponse {
   deploy_unknown_run_ids: string[];
 }
 
+export type ClaimMode = "plan" | "revision" | "stage" | "ship";
+
 export interface ClaimedWorkResponse {
   claimed: true;
-  mode: "plan" | "revision";
+  mode: ClaimMode;
   run: PublicRunDto;
   package: PublicPackageDto;
   project: PublicProjectDto;
@@ -24,6 +26,61 @@ export interface ClaimedWorkResponse {
     payload_json: Record<string, unknown> | null;
   }>;
   approved_protected_commit_sha: string | null;
+  owner_approved_expand_migrations?: boolean;
+}
+
+export interface RunnerExternalGateDto {
+  id: string;
+  package_id: string;
+  label: string;
+  status: "pending" | "satisfied";
+  satisfied_by: string | null;
+  satisfied_at: string | null;
+  created_at: string;
+}
+
+export interface RunnerRunContextResponse {
+  run: PublicRunDto;
+  package: PublicPackageDto;
+  project: PublicProjectDto;
+  checkpoints: Array<{
+    step_key: string;
+    commit_sha: string | null;
+    payload_json: Record<string, unknown> | null;
+  }>;
+  approved_protected_commit_sha: string | null;
+  external_gates: RunnerExternalGateDto[];
+  revision_draft: unknown[];
+}
+
+export interface PendingCardItem {
+  run: PublicRunDto;
+  package: PublicPackageDto;
+  project: PublicProjectDto;
+  checkpoints: Array<{
+    step_key: string;
+    commit_sha: string | null;
+    payload_json: Record<string, unknown> | null;
+  }>;
+  external_gates: RunnerExternalGateDto[];
+  latest_event: {
+    event_type: string;
+    level: string;
+    message: string;
+    payload_json: Record<string, unknown> | null;
+    created_at: string;
+  } | null;
+}
+
+export interface PendingCardsResponse {
+  cards: PendingCardItem[];
+}
+
+export interface RevisionDraftHttpDto {
+  run_id: string;
+  chat_id: string | null;
+  items: unknown[];
+  updated_at: string | null;
 }
 
 export type ClaimResponse = ClaimedWorkResponse | { claimed: false };
@@ -86,6 +143,18 @@ export interface RunnerApiClient {
     package_id: string;
     rollback_target_sha?: string | null;
   }): Promise<{ run_id: string; package_id: string; staging_lock_released: boolean }>;
+  getRunContext?(runId: string): Promise<RunnerRunContextResponse>;
+  getPendingCards?(input?: { project_slugs?: string[] }): Promise<PendingCardsResponse>;
+  getRevisionDraft?(query: { run_id?: string; chat_id?: string }): Promise<RevisionDraftHttpDto>;
+  putRevisionDraft?(input: {
+    run_id: string;
+    chat_id: string;
+    items: unknown[];
+    append?: boolean;
+  }): Promise<RevisionDraftHttpDto>;
+  deleteRevisionDraft?(runId: string): Promise<{ deleted: boolean; run_id: string }>;
+  decideRun?(input: Record<string, unknown>): Promise<unknown>;
+  satisfyGate?(input: { gate_id: string; satisfied_by?: string }): Promise<unknown>;
 }
 
 export class HttpApiError extends Error {
@@ -192,10 +261,21 @@ export class HttpRunnerApiClient implements RunnerApiClient {
     return this.postJson("/api/runner/ship-complete", input);
   }
 
+  getRunContext(runId: string): Promise<RunnerRunContextResponse> {
+    return this.requestJson("GET", `/api/runner/runs/${encodeURIComponent(runId)}`);
+  }
+
+  getPendingCards(input?: { project_slugs?: string[] }): Promise<PendingCardsResponse> {
+    const slugs = input?.project_slugs?.filter(Boolean) ?? [];
+    const query =
+      slugs.length > 0 ? `?project_slugs=${encodeURIComponent(slugs.join(","))}` : "";
+    return this.requestJson("GET", `/api/runner/pending-cards${query}`);
+  }
+
   getRevisionDraft(query: {
     run_id?: string;
     chat_id?: string;
-  }): Promise<{ run_id: string; chat_id: string | null; items: unknown[]; updated_at: string | null }> {
+  }): Promise<RevisionDraftHttpDto> {
     const params = new URLSearchParams();
     if (query.run_id) params.set("run_id", query.run_id);
     if (query.chat_id) params.set("chat_id", query.chat_id);
@@ -207,7 +287,7 @@ export class HttpRunnerApiClient implements RunnerApiClient {
     chat_id: string;
     items: unknown[];
     append?: boolean;
-  }): Promise<{ run_id: string; chat_id: string | null; items: unknown[]; updated_at: string | null }> {
+  }): Promise<RevisionDraftHttpDto> {
     return this.requestJson("PUT", "/api/runner/revision-drafts", input);
   }
 

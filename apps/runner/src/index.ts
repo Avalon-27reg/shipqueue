@@ -13,6 +13,7 @@ export * from "./engine/preflight.js";
 export * from "./engine/harness.js";
 export * from "./deploy/index.js";
 export * from "./telegram/index.js";
+export * from "./daemon.js";
 export * from "./cli.js";
 
 export interface RunnerStubInfo {
