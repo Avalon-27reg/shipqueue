@@ -44,6 +44,11 @@ const ACTIVE_CONCURRENCY_STATES: readonly PackageRunStatus[] = [
   "SHIPPING"
 ];
 
+const SCOPE_HOLDING_STATES: readonly PackageRunStatus[] = [
+  ...ACTIVE_CONCURRENCY_STATES,
+  "WAITING_QUOTA"
+];
+
 const PAUSE_ORIGIN_STATES = new Set<PackageRunStatus>([
   "PAUSED",
   "PAUSED_BUDGET",
@@ -130,7 +135,21 @@ const PREMERGE_INVALIDATING_STATES = new Set<PackageRunStatus>([
 export const claimBodySchema = z
   .object({
     project_slugs: z.array(z.string().trim().min(1)).optional(),
-    lease_ttl_sec: z.number().int().min(10).max(600).default(DEFAULT_LEASE_TTL_SEC)
+    lease_ttl_sec: z.number().int().min(10).max(600).default(DEFAULT_LEASE_TTL_SEC),
+    max_concurrent_runs: z.number().int().min(1).max(8).default(1),
+    shared_merge_files_by_project: z
+      .record(z.string().trim().min(1), z.array(z.string().trim().min(1)))
+      .optional(),
+    base_ref_sha_by_project: z
+      .record(z.string().trim().min(1), z.string().trim().min(1))
+      .optional()
+  })
+  .strict();
+
+export const checkScopeBodySchema = z
+  .object({
+    changed_files: z.array(z.string().trim().min(1)),
+    shared_merge_files: z.array(z.string().trim().min(1)).optional()
   })
   .strict();
 
@@ -212,6 +231,7 @@ export const transitionBodySchema = z
     active_model: z.string().trim().min(1).nullable().optional(),
     executor_families_json: z.array(z.string().trim().min(1)).optional(),
     scope_files_json: z.array(z.string().trim().min(1)).nullable().optional(),
+    shared_merge_files: z.array(z.string().trim().min(1)).optional(),
     tier: z.enum(["standard", "complex"]).optional(),
     local_eligible: z.boolean().optional(),
     phase: runPhaseInputSchema.optional(),
@@ -506,30 +526,84 @@ function collectNormalizedScopePaths(list: unknown): string[] {
   return out;
 }
 
+function buildNormalizedScopeSet(list: unknown): Set<string> {
+  return new Set(collectNormalizedScopePaths(list));
+}
+
+function findScopeConflicts(
+  candidateFiles: readonly string[],
+  peerRuns: ReadonlyArray<{ id: string; scopeFilesJson: unknown }>,
+  sharedMergeFiles: ReadonlySet<string>
+): { conflictingFiles: string[]; conflictingRunIds: string[] } {
+  const candidateFiltered = new Set<string>();
+  for (const raw of candidateFiles) {
+    const norm = normalizeScopePath(raw);
+    if (norm && !sharedMergeFiles.has(norm)) {
+      candidateFiltered.add(norm);
+    }
+  }
+  if (candidateFiltered.size === 0) {
+    return { conflictingFiles: [], conflictingRunIds: [] };
+  }
+
+  const conflictingFiles = new Set<string>();
+  const conflictingRunIds = new Set<string>();
+  for (const peer of peerRuns) {
+    const peerPaths = collectNormalizedScopePaths(peer.scopeFilesJson);
+    let peerMatched = false;
+    for (const p of peerPaths) {
+      if (sharedMergeFiles.has(p)) continue;
+      if (candidateFiltered.has(p)) {
+        conflictingFiles.add(p);
+        peerMatched = true;
+      }
+    }
+    if (peerMatched) {
+      conflictingRunIds.add(peer.id);
+    }
+  }
+
+  return {
+    conflictingFiles: Array.from(conflictingFiles).sort(),
+    conflictingRunIds: Array.from(conflictingRunIds)
+  };
+}
+
 export async function claimNextRun(
   db: ShipQueueDb,
   runnerId: string,
-  input: z.infer<typeof claimBodySchema>
+  input: z.input<typeof claimBodySchema>
 ) {
   const now = new Date();
   const reaped = await reapExpiredLeases(db, now);
   await db.update(runners).set({ lastSeenAt: now }).where(eq(runners.id, runnerId));
 
-  const leaseExpiresAt = new Date(now.getTime() + input.lease_ttl_sec * 1000);
+  const leaseTtlSec = input.lease_ttl_sec ?? DEFAULT_LEASE_TTL_SEC;
+  const leaseExpiresAt = new Date(now.getTime() + leaseTtlSec * 1000);
+  const maxConcurrentRuns = input.max_concurrent_runs ?? 1;
 
   const claimed = await db.transaction(async (tx) => {
-    // Serialize claims per runner to strictly enforce max_concurrent_runs = 1 across ALL projects
+    // Serialize claims per runner to strictly enforce runner max_concurrent_runs across ALL projects
     await tx.execute(sql`SELECT id FROM runners WHERE id = ${runnerId} FOR UPDATE`);
 
-    const runnerBusy = await tx
+    const runnerActiveRuns = await tx
       .select({ id: runs.id })
       .from(runs)
       .where(
-        and(eq(runs.runnerId, runnerId), inArray(runs.status, [...ACTIVE_CONCURRENCY_STATES]))
-      )
-      .limit(1);
+        and(
+          eq(runs.runnerId, runnerId),
+          or(
+            inArray(runs.status, [...ACTIVE_CONCURRENCY_STATES]),
+            and(
+              eq(runs.status, "READY_FOR_STAGING"),
+              isNotNull(runs.leaseExpiresAt),
+              sql`${runs.leaseExpiresAt} >= ${now}`
+            )
+          )
+        )
+      );
 
-    if (runnerBusy.length > 0) {
+    if (runnerActiveRuns.length >= maxConcurrentRuns) {
       return null;
     }
 
@@ -551,21 +625,50 @@ export async function claimNextRun(
         .for("update");
       if (!project) continue;
 
-      const activeWorking = await tx
+      const sharedMergeSet = buildNormalizedScopeSet(
+        input.shared_merge_files_by_project?.[project.slug]
+      );
+      const currentBaseSha = input.base_ref_sha_by_project?.[project.slug];
+
+      // All active working/shipping runs AND WAITING_QUOTA runs in this project hold their scope_files_json
+      const scopeHoldingRuns = await tx
+        .select({
+          id: runs.id,
+          status: runs.status,
+          runnerId: runs.runnerId,
+          scopeFilesJson: runs.scopeFilesJson
+        })
+        .from(runs)
+        .where(
+          and(
+            eq(runs.projectId, project.id),
+            inArray(runs.status, [...SCOPE_HOLDING_STATES])
+          )
+        );
+
+      // Only runs actively holding a runner lease OR waiting on quota reserve scope against claims
+      // (avoids mutual deadlock between unassigned runner_id IS NULL resumed runs in branches (c)/(d)/(d2))
+      const activeScopeHolders = scopeHoldingRuns.filter(
+        (r) => r.runnerId !== null || r.status === "WAITING_QUOTA"
+      );
+
+      const hasActiveStagingRun = scopeHoldingRuns.some(
+        (r) => r.status === "STAGING" && r.runnerId !== null
+      );
+      const leasedReadyStage = await tx
         .select({ id: runs.id })
         .from(runs)
         .where(
           and(
             eq(runs.projectId, project.id),
-            inArray(runs.status, [...ACTIVE_CONCURRENCY_STATES]),
-            isNotNull(runs.runnerId)
+            eq(runs.status, "READY_FOR_STAGING"),
+            isNotNull(runs.runnerId),
+            isNotNull(runs.leaseExpiresAt),
+            sql`${runs.leaseExpiresAt} >= ${now}`
           )
         )
         .limit(1);
-
-      if (activeWorking.length > 0) {
-        continue;
-      }
+      const hasActiveOrLeasedStaging = hasActiveStagingRun || leasedReadyStage.length > 0;
 
       // (a) Unassigned SHIPPING runs (owner clicked "ship" or "apply_expand_migrations")
       const [shippingRun] = await tx
@@ -611,69 +714,59 @@ export async function claimNextRun(
       }
 
       // (b) READY_FOR_STAGING runs when staging lock is free or already owned by this run
-      const readyStageWhere = [
-        eq(runs.projectId, project.id),
-        eq(runs.status, "READY_FOR_STAGING"),
-        or(
-          isNull(runs.runnerId),
-          eq(runs.runnerId, runnerId),
-          isNull(runs.leaseExpiresAt),
-          lt(runs.leaseExpiresAt, now)
-        )
-      ];
-      if (project.activeStagingRunId !== null) {
-        readyStageWhere.push(eq(runs.id, project.activeStagingRunId));
-      }
+      if (!hasActiveOrLeasedStaging) {
+        const readyStageWhere = [
+          eq(runs.projectId, project.id),
+          eq(runs.status, "READY_FOR_STAGING"),
+          or(
+            isNull(runs.runnerId),
+            eq(runs.runnerId, runnerId),
+            isNull(runs.leaseExpiresAt),
+            lt(runs.leaseExpiresAt, now)
+          )
+        ];
+        if (project.activeStagingRunId !== null) {
+          readyStageWhere.push(eq(runs.id, project.activeStagingRunId));
+        }
 
-      const [readyStageRun] = await tx
-        .select()
-        .from(runs)
-        .where(and(...readyStageWhere))
-        .orderBy(asc(runs.updatedAt), asc(runs.id))
-        .limit(1)
-        .for("update");
-
-      if (readyStageRun) {
-        const [pkg] = await tx
+        const [readyStageRun] = await tx
           .select()
-          .from(packages)
-          .where(eq(packages.id, readyStageRun.packageId))
-          .limit(1);
-        if (pkg) {
-          const [updatedRun] = await tx
-            .update(runs)
-            .set({
-              runnerId,
-              leaseExpiresAt,
-              updatedAt: now
-            })
-            .where(eq(runs.id, readyStageRun.id))
-            .returning();
+          .from(runs)
+          .where(and(...readyStageWhere))
+          .orderBy(asc(runs.updatedAt), asc(runs.id))
+          .limit(1)
+          .for("update");
 
-          if (updatedRun) {
-            return {
-              run: updatedRun,
-              pkg,
-              project,
-              mode: "stage" as const
-            };
+        if (readyStageRun) {
+          const [pkg] = await tx
+            .select()
+            .from(packages)
+            .where(eq(packages.id, readyStageRun.packageId))
+            .limit(1);
+          if (pkg) {
+            const [updatedRun] = await tx
+              .update(runs)
+              .set({
+                runnerId,
+                leaseExpiresAt,
+                updatedAt: now
+              })
+              .where(eq(runs.id, readyStageRun.id))
+              .returning();
+
+            if (updatedRun) {
+              return {
+                run: updatedRun,
+                pkg,
+                project,
+                mode: "stage" as const
+              };
+            }
           }
         }
       }
 
-      // Reserve normalized scope_files_json of WAITING_QUOTA runs in this project against conflicting (c) and (d) claims
-      const waitingQuotaScopeRows = await tx
-        .select({ id: runs.id, scopeFilesJson: runs.scopeFilesJson })
-        .from(runs)
-        .where(and(eq(runs.projectId, project.id), eq(runs.status, "WAITING_QUOTA")));
-      const reservedQuotaFiles = new Set<string>();
-      for (const wq of waitingQuotaScopeRows) {
-        for (const norm of collectNormalizedScopePaths(wq.scopeFilesJson)) {
-          reservedQuotaFiles.add(norm);
-        }
-      }
-
-      // (c) REVISION_QUEUED runs
+      // (c) REVISION_QUEUED runs (blocked if scope_files overlap any active or WAITING_QUOTA peer)
       const revisionCandidates = await tx
         .select()
         .from(runs)
@@ -682,12 +775,12 @@ export async function claimNextRun(
         .for("update");
 
       for (const revisionRun of revisionCandidates) {
-        if (
-          reservedQuotaFiles.size > 0 &&
-          collectNormalizedScopePaths(revisionRun.scopeFilesJson).some((f) =>
-            reservedQuotaFiles.has(f)
-          )
-        ) {
+        const revConflicts = findScopeConflicts(
+          collectNormalizedScopePaths(revisionRun.scopeFilesJson),
+          activeScopeHolders.filter((r) => r.id !== revisionRun.id),
+          sharedMergeSet
+        );
+        if (revConflicts.conflictingFiles.length > 0) {
           continue;
         }
         const [pkg] = await tx
@@ -726,7 +819,7 @@ export async function claimNextRun(
         }
       }
 
-      // (d) Resumed unassigned working runs (runner_id IS NULL after owner decide)
+      // (d) Resumed unassigned working runs (runner_id IS NULL after owner decide / wake-waiting-quota)
       const resumedCandidates = await tx
         .select()
         .from(runs)
@@ -743,17 +836,17 @@ export async function claimNextRun(
       for (const resumedRun of resumedCandidates) {
         if (
           resumedRun.status === "STAGING" &&
-          project.activeStagingRunId !== null &&
-          project.activeStagingRunId !== resumedRun.id
+          (hasActiveStagingRun ||
+            (project.activeStagingRunId !== null && project.activeStagingRunId !== resumedRun.id))
         ) {
           continue;
         }
-        if (
-          reservedQuotaFiles.size > 0 &&
-          collectNormalizedScopePaths(resumedRun.scopeFilesJson).some((f) =>
-            reservedQuotaFiles.has(f)
-          )
-        ) {
+        const resumedConflicts = findScopeConflicts(
+          collectNormalizedScopePaths(resumedRun.scopeFilesJson),
+          activeScopeHolders.filter((r) => r.id !== resumedRun.id),
+          sharedMergeSet
+        );
+        if (resumedConflicts.conflictingFiles.length > 0) {
           continue;
         }
         const [pkg] = await tx
@@ -787,6 +880,166 @@ export async function claimNextRun(
             pkg,
             project,
             mode
+          };
+        }
+      }
+
+      // (d2) WAITING_SCOPE runs (strictly HIGHER priority than (e) QUEUED so unblocked runs never starve)
+      const waitingScopeCandidates = await tx
+        .select()
+        .from(runs)
+        .where(and(eq(runs.projectId, project.id), eq(runs.status, "WAITING_SCOPE")))
+        .orderBy(asc(runs.updatedAt), asc(runs.id))
+        .for("update");
+
+      for (const waitingRun of waitingScopeCandidates) {
+        const wsConflicts = findScopeConflicts(
+          collectNormalizedScopePaths(waitingRun.scopeFilesJson),
+          activeScopeHolders.filter((r) => r.id !== waitingRun.id),
+          sharedMergeSet
+        );
+        if (wsConflicts.conflictingFiles.length > 0) {
+          continue;
+        }
+
+        const [pkg] = await tx
+          .select()
+          .from(packages)
+          .where(eq(packages.id, waitingRun.packageId))
+          .limit(1);
+        if (!pkg) continue;
+
+        const trunkMoved = Boolean(
+          currentBaseSha &&
+            waitingRun.baseTrunkSha &&
+            waitingRun.baseTrunkSha !== currentBaseSha
+        );
+
+        if (trunkMoved) {
+          if (waitingRun.revisionNo > 0) {
+            await tx
+              .update(runs)
+              .set({
+                status: "CONFLICT_BLOCKED",
+                runnerId: null,
+                leaseExpiresAt: null,
+                activePgid: null,
+                updatedAt: now
+              })
+              .where(eq(runs.id, waitingRun.id));
+
+            await tx
+              .update(packages)
+              .set({ status: "CONFLICT_BLOCKED", updatedAt: now })
+              .where(eq(packages.id, pkg.id));
+
+            await appendRunEventTx(tx, {
+              runId: waitingRun.id,
+              projectId: project.id,
+              eventType: "scope.wake.revision_trunk_moved",
+              level: "warn",
+              message: `Moved revision run (revision_no=${waitingRun.revisionNo}) from WAITING_SCOPE to CONFLICT_BLOCKED because base_ref moved (${waitingRun.baseTrunkSha?.slice(0, 12)} -> ${currentBaseSha?.slice(0, 12)})`,
+              payloadJson: {
+                revision_no: waitingRun.revisionNo,
+                previous_base_sha: waitingRun.baseTrunkSha,
+                current_base_sha: currentBaseSha
+              }
+            });
+            continue;
+          }
+
+          const [reAuditRun] = await tx
+            .update(runs)
+            .set({
+              status: "AUDITING",
+              runnerId,
+              leaseExpiresAt,
+              activePgid: null,
+              baseTrunkSha: null,
+              headCommitSha: null,
+              planSha256: null,
+              premergeVerdictJson: null,
+              stageVerifiedSha: null,
+              stageUrl: null,
+              hasContractMigration: false,
+              scopeFilesJson: null,
+              executorFamiliesJson: [],
+              updatedAt: now
+            })
+            .where(eq(runs.id, waitingRun.id))
+            .returning();
+
+          await tx
+            .update(packages)
+            .set({ status: "AUDITING", updatedAt: now })
+            .where(eq(packages.id, pkg.id));
+
+          await tx
+            .delete(stepCheckpoints)
+            .where(
+              and(
+                eq(stepCheckpoints.runId, waitingRun.id),
+                sql`(${stepCheckpoints.stepKey} = 'audit' OR ${stepCheckpoints.stepKey} LIKE 'phase:%')`
+              )
+            );
+
+          await appendRunEventTx(tx, {
+            runId: waitingRun.id,
+            projectId: project.id,
+            eventType: "scope.wake.re_audit",
+            level: "info",
+            message: `Woke from WAITING_SCOPE into AUDITING because base_ref moved (${waitingRun.baseTrunkSha?.slice(0, 12)} -> ${currentBaseSha?.slice(0, 12)})`,
+            payloadJson: {
+              previous_base_sha: waitingRun.baseTrunkSha,
+              current_base_sha: currentBaseSha
+            }
+          });
+
+          if (reAuditRun) {
+            return {
+              run: reAuditRun,
+              pkg: { ...pkg, status: "AUDITING" as PackageRunStatus, updatedAt: now },
+              project,
+              mode: "plan" as const
+            };
+          }
+          continue;
+        }
+
+        const [execRun] = await tx
+          .update(runs)
+          .set({
+            status: "EXECUTING",
+            runnerId,
+            leaseExpiresAt,
+            activePgid: null,
+            updatedAt: now
+          })
+          .where(eq(runs.id, waitingRun.id))
+          .returning();
+
+        await tx
+          .update(packages)
+          .set({ status: "EXECUTING", updatedAt: now })
+          .where(eq(packages.id, pkg.id));
+
+        await appendRunEventTx(tx, {
+          runId: waitingRun.id,
+          projectId: project.id,
+          eventType: "scope.wake.resumed",
+          level: "info",
+          message: "Woke from WAITING_SCOPE directly into EXECUTING (trunk unchanged)",
+          payloadJson: {
+            base_trunk_sha: waitingRun.baseTrunkSha
+          }
+        });
+
+        if (execRun) {
+          return {
+            run: execRun,
+            pkg: { ...pkg, status: "EXECUTING" as PackageRunStatus, updatedAt: now },
+            project,
+            mode: execRun.revisionNo > 0 ? ("revision" as const) : ("plan" as const)
           };
         }
       }
@@ -1281,13 +1534,112 @@ export async function assertRunnerOwnsRun(
   return { ok: true };
 }
 
+export async function checkRunScopeConflicts(
+  db: ShipQueueDb,
+  runnerId: string,
+  runId: string,
+  input: z.infer<typeof checkScopeBodySchema>
+): Promise<
+  | {
+      ok: true;
+      data: {
+        conflict: boolean;
+        out_of_scope_files: string[];
+        conflicting_files: string[];
+        conflicting_run_ids: string[];
+        merged_scope_files: string[];
+      };
+    }
+  | { ok: false; status: number; code: string; error: string }
+> {
+  const now = new Date();
+  return db.transaction(async (tx) => {
+    const [runMeta] = await tx
+      .select({ id: runs.id, projectId: runs.projectId })
+      .from(runs)
+      .where(eq(runs.id, runId))
+      .limit(1);
+
+    if (!runMeta) {
+      return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found" };
+    }
+
+    // Canonical lock order: projects first, then runs
+    await tx.execute(sql`SELECT id FROM projects WHERE id = ${runMeta.projectId} FOR UPDATE`);
+
+    const [run] = await tx.select().from(runs).where(eq(runs.id, runId)).for("update");
+    if (!run) {
+      return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found" };
+    }
+
+    const ownership = checkRunnerOwnershipAndLease(run, runnerId, now);
+    if (!ownership.ok) return ownership;
+
+    const reserved = buildNormalizedScopeSet(run.scopeFilesJson);
+    const shared = buildNormalizedScopeSet(input.shared_merge_files);
+    const outOfScopeSet = new Set<string>();
+    for (const raw of input.changed_files) {
+      const norm = normalizeScopePath(raw);
+      if (!norm || shared.has(norm)) continue;
+      if (!reserved.has(norm)) {
+        outOfScopeSet.add(norm);
+      }
+    }
+
+    const outOfScopeFiles = Array.from(outOfScopeSet).sort();
+    if (outOfScopeFiles.length === 0) {
+      return {
+        ok: true as const,
+        data: {
+          conflict: false,
+          out_of_scope_files: [],
+          conflicting_files: [],
+          conflicting_run_ids: [],
+          merged_scope_files: Array.from(reserved).sort()
+        }
+      };
+    }
+
+    const peerRuns = await tx
+      .select({ id: runs.id, scopeFilesJson: runs.scopeFilesJson })
+      .from(runs)
+      .where(
+        and(
+          eq(runs.projectId, run.projectId),
+          inArray(runs.status, [...SCOPE_HOLDING_STATES]),
+          sql`${runs.id} <> ${run.id}`
+        )
+      );
+
+    const conflicts = findScopeConflicts(outOfScopeFiles, peerRuns, shared);
+    const mergedScopeFiles = Array.from(new Set([...reserved, ...outOfScopeFiles])).sort();
+
+    return {
+      ok: true as const,
+      data: {
+        conflict: conflicts.conflictingFiles.length > 0,
+        out_of_scope_files: outOfScopeFiles,
+        conflicting_files: conflicts.conflictingFiles,
+        conflicting_run_ids: conflicts.conflictingRunIds,
+        merged_scope_files: mergedScopeFiles
+      }
+    };
+  });
+}
+
 export async function transitionRun(
   db: ShipQueueDb,
   runnerId: string,
   input: z.infer<typeof transitionBodySchema>
 ): Promise<
   | { ok: true; run: ReturnType<typeof toPublicRunDto>; staging_lock_released: boolean }
-  | { ok: false; status: number; code: string; error: string }
+  | {
+      ok: false;
+      status: number;
+      code: string;
+      error: string;
+      details?: Record<string, unknown>;
+    }
 > {
   if (input.checkpoint && RESERVED_SERVER_CHECKPOINT_KEYS.has(input.checkpoint.step_key)) {
     return {
@@ -1379,6 +1731,42 @@ export async function transitionRun(
       }
     }
 
+    // Atomic scope conflict check under project FOR UPDATE when entering EXECUTING from AUDITING
+    if (run.status === "AUDITING" && input.to_status === "EXECUTING") {
+      const effectiveScope = collectNormalizedScopePaths(
+        input.scope_files_json !== undefined ? input.scope_files_json : run.scopeFilesJson
+      );
+      if (effectiveScope.length > 0) {
+        const peerRuns = await tx
+          .select({ id: runs.id, scopeFilesJson: runs.scopeFilesJson })
+          .from(runs)
+          .where(
+            and(
+              eq(runs.projectId, run.projectId),
+              inArray(runs.status, [...SCOPE_HOLDING_STATES]),
+              sql`${runs.id} <> ${run.id}`
+            )
+          );
+        const conflicts = findScopeConflicts(
+          effectiveScope,
+          peerRuns,
+          buildNormalizedScopeSet(input.shared_merge_files)
+        );
+        if (conflicts.conflictingFiles.length > 0) {
+          return {
+            ok: false,
+            status: 409,
+            code: "SCOPE_CONFLICT",
+            error: `Scope overlaps active/waiting peer run(s) on: ${conflicts.conflictingFiles.join(", ")}`,
+            details: {
+              conflicting_files: conflicts.conflictingFiles,
+              conflicting_run_ids: conflicts.conflictingRunIds
+            }
+          };
+        }
+      }
+    }
+
     const staysActiveWithLease =
       isWorkingStateForRecovery(input.to_status) || input.to_status === "SHIPPING";
     const releasesLeaseForReclaim =
@@ -1418,7 +1806,20 @@ export async function transitionRun(
         new Set(input.executor_families_json.map((f) => f.trim().toLowerCase()).filter(Boolean))
       );
     }
-    if (input.scope_files_json !== undefined) runUpdate.scopeFilesJson = input.scope_files_json;
+    if (input.scope_files_json !== undefined) {
+      if (input.scope_files_json === null) {
+        runUpdate.scopeFilesJson = null;
+      } else if (input.to_status === "WAITING_SCOPE") {
+        // Atomically merge existing scope_files_json + newly added/breaching paths (normalized, deduplicated)
+        const existingNorm = collectNormalizedScopePaths(run.scopeFilesJson);
+        const incomingNorm = collectNormalizedScopePaths(input.scope_files_json);
+        runUpdate.scopeFilesJson = Array.from(new Set([...existingNorm, ...incomingNorm])).sort();
+      } else {
+        runUpdate.scopeFilesJson = Array.from(
+          new Set(collectNormalizedScopePaths(input.scope_files_json))
+        ).sort();
+      }
+    }
     if (input.tier !== undefined) runUpdate.tier = input.tier;
     if (input.local_eligible !== undefined) runUpdate.localEligible = input.local_eligible;
     if (input.head_commit_sha !== undefined) runUpdate.headCommitSha = input.head_commit_sha;

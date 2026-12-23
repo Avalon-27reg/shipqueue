@@ -135,6 +135,31 @@ export async function getDiffText(cwd: string, baseRef: string): Promise<string>
   return res.stdout;
 }
 
+export async function getWorkingTreeChangedFiles(cwd: string): Promise<string[]> {
+  const res = await runGit(cwd, [
+    "-c",
+    "core.quotepath=false",
+    "status",
+    "--porcelain",
+    "-uall"
+  ]);
+  const files: string[] = [];
+  for (const rawLine of res.stdout.split(/\r?\n/)) {
+    if (rawLine.length < 4) continue;
+    let filePart = rawLine.slice(3).trim();
+    if (!filePart) continue;
+    const renameIdx = filePart.indexOf(" -> ");
+    if (renameIdx !== -1) {
+      filePart = filePart.slice(renameIdx + 4).trim();
+    }
+    if (filePart.startsWith('"') && filePart.endsWith('"') && filePart.length >= 2) {
+      filePart = filePart.slice(1, -1);
+    }
+    if (filePart) files.push(filePart);
+  }
+  return files;
+}
+
 export async function assertCleanWorkingTree(cwd: string): Promise<void> {
   const res = await runGit(cwd, ["status", "--porcelain"]);
   if (res.stdout.trim().length > 0) {
@@ -362,14 +387,112 @@ export async function commitAll(cwd: string, message: string): Promise<string> {
   return getHeadSha(cwd);
 }
 
+function normalizeGitRelPath(raw: string): string {
+  let s = raw.trim().replace(/\\/g, "/");
+  while (s.startsWith("./")) {
+    s = s.slice(2);
+  }
+  s = s.replace(/\/{2,}/g, "/");
+  if (s.length > 1 && s.endsWith("/")) {
+    s = s.slice(0, -1);
+  }
+  return s;
+}
+
 export async function rebaseOntoBase(
   cwd: string,
-  baseRef: string
-): Promise<{ ok: true; headSha: string } | { ok: false; conflicted: true; stderr: string }> {
+  baseRef: string,
+  options?: { sharedMergeFiles?: readonly string[]; maxSteps?: number }
+): Promise<
+  | { ok: true; headSha: string; resolvedSharedMergeFiles: string[] }
+  | { ok: false; conflicted: true; stderr: string }
+> {
   const res = await runGit(cwd, ["rebase", baseRef], { allowFailure: true });
   if (res.exitCode === 0) {
-    return { ok: true, headSha: await getHeadSha(cwd) };
+    return { ok: true, headSha: await getHeadSha(cwd), resolvedSharedMergeFiles: [] };
   }
+
+  const sharedMergeSet = new Set(
+    (options?.sharedMergeFiles ?? []).map(normalizeGitRelPath).filter(Boolean)
+  );
+  if (sharedMergeSet.size === 0) {
+    await runGit(cwd, ["rebase", "--abort"], { allowFailure: true });
+    return { ok: false, conflicted: true, stderr: res.stderr || res.stdout };
+  }
+
+  const maxSteps = Math.max(1, options?.maxSteps ?? 50);
+  const resolvedSet = new Set<string>();
+  let lastStderr = res.stderr || res.stdout;
+
+  for (let step = 0; step < maxSteps; step += 1) {
+    const unmergedRes = await runGit(
+      cwd,
+      ["-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=U"],
+      { allowFailure: true }
+    );
+    const unmergedFiles = unmergedRes.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    if (unmergedRes.exitCode !== 0 || unmergedFiles.length === 0) {
+      await runGit(cwd, ["rebase", "--abort"], { allowFailure: true });
+      return { ok: false, conflicted: true, stderr: lastStderr };
+    }
+
+    const allShared = unmergedFiles.every((f) => sharedMergeSet.has(normalizeGitRelPath(f)));
+    if (!allShared) {
+      await runGit(cwd, ["rebase", "--abort"], { allowFailure: true });
+      return { ok: false, conflicted: true, stderr: lastStderr };
+    }
+
+    for (const file of unmergedFiles) {
+      const checkoutRes = await runGit(cwd, ["checkout", "--ours", "--", file], {
+        allowFailure: true
+      });
+      if (checkoutRes.exitCode !== 0) {
+        await runGit(cwd, ["rebase", "--abort"], { allowFailure: true });
+        return {
+          ok: false,
+          conflicted: true,
+          stderr: checkoutRes.stderr || checkoutRes.stdout || lastStderr
+        };
+      }
+      const addRes = await runGit(cwd, ["add", "--", file], { allowFailure: true });
+      if (addRes.exitCode !== 0) {
+        await runGit(cwd, ["rebase", "--abort"], { allowFailure: true });
+        return {
+          ok: false,
+          conflicted: true,
+          stderr: addRes.stderr || addRes.stdout || lastStderr
+        };
+      }
+      resolvedSet.add(normalizeGitRelPath(file));
+    }
+
+    // If resolving shared-only conflicts left an empty commit (matching upstream), skip it cleanly
+    const stagedDiff = await runGit(cwd, ["diff", "--cached", "--quiet"], { allowFailure: true });
+    const contRes =
+      stagedDiff.exitCode === 0
+        ? await runGit(cwd, ["rebase", "--skip"], { allowFailure: true })
+        : await runGit(cwd, ["rebase", "--continue"], {
+            allowFailure: true,
+            env: { GIT_EDITOR: "true" }
+          });
+    if (contRes.exitCode === 0) {
+      return {
+        ok: true,
+        headSha: await getHeadSha(cwd),
+        resolvedSharedMergeFiles: Array.from(resolvedSet).sort()
+      };
+    }
+    lastStderr = contRes.stderr || contRes.stdout || lastStderr;
+  }
+
   await runGit(cwd, ["rebase", "--abort"], { allowFailure: true });
-  return { ok: false, conflicted: true, stderr: res.stderr || res.stdout };
+  return {
+    ok: false,
+    conflicted: true,
+    stderr: `rebase exceeded maxSteps (${maxSteps}): ${lastStderr}`
+  };
 }

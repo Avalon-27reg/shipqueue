@@ -95,6 +95,28 @@ export interface RevisionDraftHttpDto {
 
 export type ClaimResponse = ClaimedWorkResponse | { claimed: false };
 
+export interface ClaimRequest {
+  project_slugs?: string[];
+  lease_ttl_sec?: number;
+  max_concurrent_runs?: number;
+  shared_merge_files_by_project?: Record<string, string[]>;
+  base_ref_sha_by_project?: Record<string, string>;
+}
+
+export interface CheckScopeRequest {
+  run_id: string;
+  changed_files: string[];
+  shared_merge_files?: string[];
+}
+
+export interface CheckScopeResponse {
+  conflict: boolean;
+  out_of_scope_files: string[];
+  conflicting_files: string[];
+  conflicting_run_ids: string[];
+  merged_scope_files: string[];
+}
+
 export interface TransitionRequest {
   run_id: string;
   to_status: PackageRunStatus;
@@ -112,6 +134,7 @@ export interface TransitionRequest {
   active_model?: string | null;
   executor_families_json?: string[];
   scope_files_json?: string[] | null;
+  shared_merge_files?: string[];
   tier?: "standard" | "complex";
   local_eligible?: boolean;
   phase?: {
@@ -144,7 +167,7 @@ export interface RunnerEventRequest {
 
 export interface RunnerApiClient {
   reconcile(): Promise<ReconcileResponse>;
-  claim(input: { project_slugs?: string[]; lease_ttl_sec?: number }): Promise<ClaimResponse>;
+  claim(input: ClaimRequest): Promise<ClaimResponse>;
   heartbeat(input: {
     run_id: string;
     active_pgid?: number | null;
@@ -152,6 +175,7 @@ export interface RunnerApiClient {
   }): Promise<{ ok: true; lease_expires_at: string }>;
   appendEvent(input: RunnerEventRequest): Promise<void>;
   transition(input: TransitionRequest): Promise<{ run: PublicRunDto; staging_lock_released: boolean }>;
+  checkScope?(input: CheckScopeRequest): Promise<CheckScopeResponse>;
   acquireStagingLock(projectId: string, runId: string): Promise<{ acquired: boolean }>;
   releaseStagingLock(projectId: string, runId: string): Promise<{ released: boolean }>;
   completeShip(input: {
@@ -304,8 +328,18 @@ export class HttpRunnerApiClient implements RunnerApiClient {
     return this.postJson<ReconcileResponse>("/api/runner/reconcile", {});
   }
 
-  claim(input: { project_slugs?: string[]; lease_ttl_sec?: number }): Promise<ClaimResponse> {
+  claim(input: ClaimRequest): Promise<ClaimResponse> {
     return this.postJson<ClaimResponse>("/api/runner/claim", input);
+  }
+
+  checkScope(input: CheckScopeRequest): Promise<CheckScopeResponse> {
+    return this.postJson<CheckScopeResponse>(
+      `/api/runner/runs/${encodeURIComponent(input.run_id)}/check-scope`,
+      {
+        changed_files: input.changed_files,
+        ...(input.shared_merge_files ? { shared_merge_files: input.shared_merge_files } : {})
+      }
+    );
   }
 
   heartbeat(input: {

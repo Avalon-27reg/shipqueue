@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import {
   classifySqlMigrations,
@@ -9,7 +10,9 @@ import {
 } from "@shipqueue/contracts";
 import type { ProjectConfig } from "../config.js";
 import type { RunnerApiClient } from "../engine/api-client.js";
+import type { BuildSemaphore } from "../engine/build-semaphore.js";
 import { getRefSha, rebaseOntoBase, runGit } from "../engine/git.js";
+import { regenerateSharedMergeFiles } from "../engine/shared-merge.js";
 import { SecretRedactor } from "../security/redactor.js";
 import {
   createStepOutputFile,
@@ -471,6 +474,9 @@ export interface ExecuteShipFlowInput {
   worktreePath: string;
   ownerApprovedExpandMigrations?: boolean;
   migrationPathRegexes?: readonly RegExp[];
+  buildSemaphore?: BuildSemaphore;
+  agentHomeBaseDir?: string;
+  sandboxUser?: string;
   redactor?: SecretRedactor;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -550,7 +556,15 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
   );
 
   if (input.run.base_trunk_sha && latestBaseSha !== input.run.base_trunk_sha) {
-    const rebased = await rebaseOntoBase(input.worktreePath, input.projectConfig.base_ref);
+    // Only auto-resolve shared_merge_files via --ours when regenerate cmds are configured;
+    // otherwise fail-closed to CONFLICT_BLOCKED so branch edits are never silently dropped.
+    const autoResolveSharedFiles =
+      (input.projectConfig.shared_merge_regenerate_cmds?.length ?? 0) > 0
+        ? input.projectConfig.shared_merge_files
+        : undefined;
+    const rebased = await rebaseOntoBase(input.worktreePath, input.projectConfig.base_ref, {
+      sharedMergeFiles: autoResolveSharedFiles
+    });
     if (!rebased.ok) {
       const safeStderr = redactor.redactString(rebased.stderr);
       await input.apiClient.appendEvent({
@@ -577,6 +591,64 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
       };
     }
 
+    let finalRebasedSha = rebased.headSha;
+    if (
+      rebased.resolvedSharedMergeFiles.length > 0 &&
+      (input.projectConfig.shared_merge_regenerate_cmds?.length ?? 0) > 0
+    ) {
+      const regen = await regenerateSharedMergeFiles({
+        worktreePath: input.worktreePath,
+        cmds: input.projectConfig.shared_merge_regenerate_cmds ?? [],
+        resolvedSharedMergeFiles: rebased.resolvedSharedMergeFiles,
+        agentHomeBaseDir: input.agentHomeBaseDir ?? os.tmpdir(),
+        sandboxUser: input.sandboxUser,
+        buildSemaphore: input.buildSemaphore,
+        redactor,
+        signal: input.signal,
+        onSpawn: input.onSpawn,
+        extraEnv: {
+          SHIPQUEUE_PACKAGE_KEY: input.pkg.key,
+          SHIPQUEUE_PACKAGE_TITLE: input.pkg.title
+        }
+      });
+      if (!regen.ok) {
+        const safeReason = redactor.redactString(regen.reason);
+        await input.apiClient.appendEvent({
+          run_id: input.run.id,
+          project_id: input.project.id,
+          event_type: "ship.shared_merge_regenerate.failed",
+          level: "error",
+          message: safeReason
+        });
+        await input.beforeLeaseRelease?.();
+        await input.apiClient.transition({
+          run_id: input.run.id,
+          to_status: "CONFLICT_BLOCKED",
+          head_commit_sha: finalRebasedSha,
+          base_trunk_sha: latestBaseSha,
+          reason: safeReason
+        });
+        return {
+          outcome: "conflict_blocked",
+          status: "CONFLICT_BLOCKED",
+          latestBaseSha,
+          stderr: safeReason
+        };
+      }
+      finalRebasedSha = regen.headSha;
+      await input.apiClient.appendEvent({
+        run_id: input.run.id,
+        project_id: input.project.id,
+        event_type: "ship.shared_merge.regenerated",
+        level: "info",
+        message: `Regenerated shared merge file(s) after ship rebase: ${rebased.resolvedSharedMergeFiles.join(", ")}`,
+        payload_json: {
+          resolved_shared_merge_files: rebased.resolvedSharedMergeFiles,
+          new_head_sha: finalRebasedSha
+        }
+      });
+    }
+
     await input.apiClient.appendEvent({
       run_id: input.run.id,
       project_id: input.project.id,
@@ -586,21 +658,21 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
       payload_json: {
         previous_base_sha: input.run.base_trunk_sha,
         new_base_sha: latestBaseSha,
-        new_head_sha: rebased.headSha
+        new_head_sha: finalRebasedSha
       }
     });
     await input.beforeLeaseRelease?.();
     await input.apiClient.transition({
       run_id: input.run.id,
       to_status: "VERIFYING",
-      head_commit_sha: rebased.headSha,
+      head_commit_sha: finalRebasedSha,
       base_trunk_sha: latestBaseSha,
       reason: "REBASED_NEEDS_REVERIFY"
     });
     return {
       outcome: "rebased_needs_reverify",
       status: "VERIFYING",
-      newHeadCommitSha: rebased.headSha,
+      newHeadCommitSha: finalRebasedSha,
       newBaseTrunkSha: latestBaseSha
     };
   }

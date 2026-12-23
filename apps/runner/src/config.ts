@@ -157,6 +157,8 @@ export const projectConfigSchema = z
     worktree_setup_cmds: z.array(z.string().trim().min(1)).default([]),
     phase_verify_cmds: z.array(z.string().trim().min(1)).default([]),
     verify_cmds: z.array(z.string().trim().min(1)).default([]),
+    shared_merge_files: z.array(z.string().trim().min(1)).default([]),
+    shared_merge_regenerate_cmds: z.array(z.string().trim().min(1)).default([]),
     trusted_scripts: trustedScriptsSchema.optional()
   })
   .strict();
@@ -173,7 +175,8 @@ export const runnerConfigSchema = z
       .strict(),
     runner: z
       .object({
-        max_concurrent_runs: z.literal(1).default(1),
+        max_concurrent_runs: z.number().int().min(1).max(8).default(2),
+        max_concurrent_builds: z.number().int().min(1).max(4).default(1),
         min_free_disk_gb: z.number().positive().default(20),
         heartbeat_interval_sec: z.number().positive().default(20),
         lease_ttl_sec: z.number().positive().default(90),

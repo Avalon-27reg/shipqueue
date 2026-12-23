@@ -72,6 +72,7 @@ export async function createTempGitRepoWithPlan(options: {
         },
         runner: {
           max_concurrent_runs: 1,
+          max_concurrent_builds: 1,
           min_free_disk_gb: 0.001,
           heartbeat_interval_sec: 0.2,
           lease_ttl_sec: 90,
@@ -96,8 +97,11 @@ export async function createTempGitRepoWithPlan(options: {
               max_run_minutes: 30,
               max_tokens: 100_000
             },
+            worktree_setup_cmds: [],
             phase_verify_cmds: ["true"],
             verify_cmds: ["true"],
+            shared_merge_files: [],
+            shared_merge_regenerate_cmds: [],
             ...projOverrides
           }
         }

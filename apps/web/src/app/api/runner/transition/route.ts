@@ -16,7 +16,11 @@ export async function POST(request: Request): Promise<Response> {
 
   const result = await transitionRun(db, runner.id, parsed.data);
   if (!result.ok) {
-    return jsonResponse(result.status, { code: result.code, error: result.error });
+    return jsonResponse(result.status, {
+      code: result.code,
+      error: result.error,
+      ...(result.details ?? {})
+    });
   }
 
   return jsonResponse(200, {

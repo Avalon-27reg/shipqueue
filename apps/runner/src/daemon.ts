@@ -28,10 +28,12 @@ import {
   type BridgeApiClient,
   type ClaimedWorkResponse,
   type ClaimMode,
+  type ClaimRequest,
   type PendingCardItem,
   type ReconcileResponse,
   type RunnerApiClient
 } from "./engine/api-client.js";
+import { BuildSemaphore } from "./engine/build-semaphore.js";
 import {
   cleanupWorktree,
   createCleanWorktree,
@@ -41,6 +43,7 @@ import {
 } from "./engine/git.js";
 import { HarnessRunner, type HarnessRunOutcome } from "./engine/harness.js";
 import { HeartbeatController } from "./engine/heartbeat.js";
+import { PoolSemaphore } from "./engine/pool-semaphore.js";
 import { QuotaManager } from "./engine/quota-manager.js";
 import { SecretRedactor } from "./security/redactor.js";
 import { runInSandbox } from "./security/sandbox.js";
@@ -73,6 +76,8 @@ export interface ShipQueueDaemonOptions {
   bridgeApiClient?: BridgeApiClient;
   adapters?: Map<string, AgentAdapter>;
   quotaManager?: QuotaManager;
+  buildSemaphore?: BuildSemaphore;
+  poolSemaphore?: PoolSemaphore;
   stageAdapter?: StageAdapter;
   prodAdapter?: ShellProdAdapter;
   screenshotCapturer?: ScreenshotCapturer;
@@ -185,6 +190,8 @@ export class ShipQueueDaemon {
   private readonly bridgeApiClient: BridgeApiClient | null;
   private readonly harness: HarnessRunner;
   private readonly quotaManager: QuotaManager;
+  private readonly buildSemaphore: BuildSemaphore;
+  private readonly poolSemaphore: PoolSemaphore;
   private readonly stageAdapter: StageAdapter;
   private readonly prodAdapter: ShellProdAdapter;
   private readonly screenshotCapturer?: ScreenshotCapturer;
@@ -197,6 +204,7 @@ export class ShipQueueDaemon {
   private readonly telegramBridge: TelegramAcceptanceBridge | null;
   private readonly sentCardKeys = new Map<string, number>();
   private readonly pendingDirectAck = new Set<string>();
+  private readonly activeRuns = new Map<string, Promise<void>>();
   private readonly maxSentCardKeys: number;
   private abortController: AbortController | null = null;
 
@@ -219,6 +227,10 @@ export class ShipQueueDaemon {
     this.redactor = new SecretRedactor(secrets);
 
     const normalizedPools = normalizeProviderPools(options.config);
+    this.buildSemaphore =
+      options.buildSemaphore ??
+      new BuildSemaphore(options.config.runner.max_concurrent_builds ?? 1);
+    this.poolSemaphore = options.poolSemaphore ?? new PoolSemaphore(normalizedPools);
     this.quotaManager =
       options.quotaManager ??
       new QuotaManager({
@@ -235,6 +247,8 @@ export class ShipQueueDaemon {
       config: options.config,
       adapters: options.adapters ?? createDefaultAdapterRegistry(),
       quotaManager: this.quotaManager,
+      buildSemaphore: this.buildSemaphore,
+      poolSemaphore: this.poolSemaphore,
       secretsToRedact: secrets
     });
 
@@ -279,6 +293,25 @@ export class ShipQueueDaemon {
 
   getQuotaManager(): QuotaManager {
     return this.quotaManager;
+  }
+
+  getBuildSemaphore(): BuildSemaphore {
+    return this.buildSemaphore;
+  }
+
+  getPoolSemaphore(): PoolSemaphore {
+    return this.poolSemaphore;
+  }
+
+  getActiveRunCount(): number {
+    return this.activeRuns.size;
+  }
+
+  async waitForActiveRuns(): Promise<void> {
+    while (this.activeRuns.size > 0) {
+      const batch = Array.from(this.activeRuns.values());
+      await Promise.allSettled(batch);
+    }
   }
 
   async checkQuotaAttentionAndNotify(): Promise<boolean> {
@@ -364,29 +397,33 @@ export class ShipQueueDaemon {
     signal?: AbortSignal
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
     const cmds = projectCfg.worktree_setup_cmds ?? [];
-    for (const setupCmd of cmds) {
-      const setupRes = await runInSandbox({
-        command: "/bin/sh",
-        args: ["-c", setupCmd],
-        cwd: worktreePath,
-        agentHomeBaseDir: this.config.runner.agent_home,
-        sandboxUser: this.config.runner.sandbox_user,
-        signal: linkSignals(signal, heartbeat.signal),
-        onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
-      });
-      heartbeat.setActivePgid(null);
-      if (setupRes.exitCode !== 0) {
-        const output = this.redactor
-          .redactString(`${setupRes.stdout}\n${setupRes.stderr}`)
-          .trim()
-          .slice(0, 800);
-        return {
-          ok: false,
-          reason: `WORKTREE_SETUP_FAILED: "${setupCmd}" exited ${String(setupRes.exitCode)}: ${output}`
-        };
+    if (cmds.length === 0) return { ok: true };
+    const combinedSignal = linkSignals(signal, heartbeat.signal);
+    return this.buildSemaphore.withPermit(async () => {
+      for (const setupCmd of cmds) {
+        const setupRes = await runInSandbox({
+          command: "/bin/sh",
+          args: ["-c", setupCmd],
+          cwd: worktreePath,
+          agentHomeBaseDir: this.config.runner.agent_home,
+          sandboxUser: this.config.runner.sandbox_user,
+          signal: combinedSignal,
+          onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
+        });
+        heartbeat.setActivePgid(null);
+        if (setupRes.exitCode !== 0) {
+          const output = this.redactor
+            .redactString(`${setupRes.stdout}\n${setupRes.stderr}`)
+            .trim()
+            .slice(0, 800);
+          return {
+            ok: false as const,
+            reason: `WORKTREE_SETUP_FAILED: "${setupCmd}" exited ${String(setupRes.exitCode)}: ${output}`
+          };
+        }
       }
-    }
-    return { ok: true };
+      return { ok: true as const };
+    }, combinedSignal);
   }
 
   private createTelegramBridgeApi(): TelegramBridgeApi {
@@ -669,6 +706,7 @@ export class ShipQueueDaemon {
         headCommitSha,
         premergeVerdict: params.premergeVerdict,
         screenshotCapturer: this.screenshotCapturer,
+        buildSemaphore: this.buildSemaphore,
         redactor: this.redactor,
         signal: linkSignals(signal, heartbeat.signal),
         onSpawn: (pgid) => heartbeat.setActivePgid(pgid),
@@ -801,6 +839,9 @@ export class ShipQueueDaemon {
         projectConfig: projectCfg,
         worktreePath,
         ownerApprovedExpandMigrations: Boolean(claimed.owner_approved_expand_migrations),
+        buildSemaphore: this.buildSemaphore,
+        agentHomeBaseDir: this.config.runner.agent_home,
+        sandboxUser: this.config.runner.sandbox_user,
         redactor: this.redactor,
         signal: linkSignals(signal, heartbeat.signal),
         postShipSignal: signal,
@@ -1101,76 +1142,163 @@ export class ShipQueueDaemon {
     return dispatched;
   }
 
-  async tickOnce(signal?: AbortSignal): Promise<DaemonTickResult> {
-    const claimRes = await this.apiClient.claim({
-      project_slugs: Object.keys(this.config.projects),
-      lease_ttl_sec: this.config.runner.lease_ttl_sec
-    });
+  private async buildClaimPayload(): Promise<ClaimRequest> {
+    const sharedMergeFilesByProject: Record<string, string[]> = {};
+    const baseRefShaByProject: Record<string, string> = {};
 
-    let mode: ClaimMode | undefined;
-    let runId: string | undefined;
+    for (const [slug, projCfg] of Object.entries(this.config.projects)) {
+      if (projCfg.shared_merge_files && projCfg.shared_merge_files.length > 0) {
+        sharedMergeFilesByProject[slug] = [...projCfg.shared_merge_files];
+      }
+      const sha = await getRefSha(projCfg.repo_path, projCfg.base_ref).catch(() => null);
+      if (sha) {
+        baseRefShaByProject[slug] = sha;
+      }
+    }
+
+    return {
+      project_slugs: Object.keys(this.config.projects),
+      lease_ttl_sec: this.config.runner.lease_ttl_sec,
+      max_concurrent_runs: this.config.runner.max_concurrent_runs,
+      ...(Object.keys(sharedMergeFilesByProject).length > 0
+        ? { shared_merge_files_by_project: sharedMergeFilesByProject }
+        : {}),
+      ...(Object.keys(baseRefShaByProject).length > 0
+        ? { base_ref_sha_by_project: baseRefShaByProject }
+        : {})
+    };
+  }
+
+  private async processClaimedWork(
+    claimRes: ClaimedWorkResponse,
+    signal?: AbortSignal
+  ): Promise<Omit<DaemonTickResult, "cardsDispatched">> {
+    const mode = claimRes.mode;
+    const runId = claimRes.run.id;
     let finalStatus: PackageRunStatus | undefined;
     let harnessOutcome: HarnessRunOutcome | undefined;
     let stageOutcome: StageDeployResult | undefined;
     let shipOutcome: ExecuteShipFlowResult | undefined;
 
-    if (claimRes.claimed) {
-      mode = claimRes.mode;
-      runId = claimRes.run.id;
+    if (claimRes.mode === "ship") {
+      shipOutcome = await this.executeShipForClaim(claimRes, signal);
+      finalStatus = shipOutcome.status;
+    } else if (claimRes.mode === "stage") {
+      stageOutcome = await this.executeStageForRun(
+        {
+          project: claimRes.project,
+          pkg: claimRes.package,
+          run: claimRes.run,
+          premergeVerdict: claimRes.run.premerge_verdict_json
+        },
+        signal
+      );
+      finalStatus = stageOutcome.status;
+    } else {
+      harnessOutcome = await this.harness.executeClaimedRun(claimRes);
+      finalStatus = harnessOutcome.status;
 
-      if (claimRes.mode === "ship") {
-        shipOutcome = await this.executeShipForClaim(claimRes, signal);
-        finalStatus = shipOutcome.status;
-      } else if (claimRes.mode === "stage") {
+      if (harnessOutcome.status === "READY_FOR_STAGING") {
+        const readyRun: PublicRunDto = {
+          ...claimRes.run,
+          status: "READY_FOR_STAGING",
+          head_commit_sha: harnessOutcome.headCommitSha ?? claimRes.run.head_commit_sha,
+          base_trunk_sha: harnessOutcome.baseTrunkSha ?? claimRes.run.base_trunk_sha,
+          premerge_verdict_json:
+            harnessOutcome.premergeVerdict ?? claimRes.run.premerge_verdict_json
+        };
         stageOutcome = await this.executeStageForRun(
           {
             project: claimRes.project,
             pkg: claimRes.package,
-            run: claimRes.run,
-            premergeVerdict: claimRes.run.premerge_verdict_json
+            run: readyRun,
+            premergeVerdict: readyRun.premerge_verdict_json
           },
           signal
         );
         finalStatus = stageOutcome.status;
-      } else {
-        harnessOutcome = await this.harness.executeClaimedRun(claimRes);
-        finalStatus = harnessOutcome.status;
-
-        if (harnessOutcome.status === "READY_FOR_STAGING") {
-          const readyRun: PublicRunDto = {
-            ...claimRes.run,
-            status: "READY_FOR_STAGING",
-            head_commit_sha: harnessOutcome.headCommitSha ?? claimRes.run.head_commit_sha,
-            base_trunk_sha: harnessOutcome.baseTrunkSha ?? claimRes.run.base_trunk_sha,
-            premerge_verdict_json:
-              harnessOutcome.premergeVerdict ?? claimRes.run.premerge_verdict_json
-          };
-          stageOutcome = await this.executeStageForRun(
-            {
-              project: claimRes.project,
-              pkg: claimRes.package,
-              run: readyRun,
-              premergeVerdict: readyRun.premerge_verdict_json
-            },
-            signal
-          );
-          finalStatus = stageOutcome.status;
-        }
       }
     }
 
-    const cardsDispatched = await this.dispatchPendingCards();
-
     return {
-      claimed: claimRes.claimed,
+      claimed: true,
       mode,
       runId,
       finalStatus,
-      cardsDispatched,
       harnessOutcome,
       stageOutcome,
       shipOutcome
     };
+  }
+
+  async dispatchAvailableSlots(signal?: AbortSignal): Promise<{
+    launchedRunIds: string[];
+    cardsDispatched: number;
+  }> {
+    const launchedRunIds: string[] = [];
+    const maxSlots = Math.max(1, this.config.runner.max_concurrent_runs);
+
+    while (!signal?.aborted && this.activeRuns.size < maxSlots) {
+      const claimPayload = await this.buildClaimPayload();
+      const claimRes = await this.apiClient.claim(claimPayload);
+      if (!claimRes.claimed) break;
+
+      const runId = claimRes.run.id;
+      if (this.activeRuns.has(runId)) break;
+
+      const workerPromise = this.processClaimedWork(claimRes, signal)
+        .then((res) => {
+          this.logger.info(
+            `Processed run ${res.runId} (mode=${res.mode}, status=${res.finalStatus})`
+          );
+        })
+        .catch((err) => {
+          if (signal?.aborted) return;
+          this.logger.error(
+            `Worker run ${runId} error: ${this.redactor.redactString(
+              err instanceof Error ? err.message : String(err)
+            )}`
+          );
+        })
+        .finally(() => {
+          this.activeRuns.delete(runId);
+        });
+
+      this.activeRuns.set(runId, workerPromise);
+      launchedRunIds.push(runId);
+    }
+
+    const cardsDispatched = await this.dispatchPendingCards();
+    return { launchedRunIds, cardsDispatched };
+  }
+
+  async tickOnce(signal?: AbortSignal): Promise<DaemonTickResult> {
+    if (this.activeRuns.size >= Math.max(1, this.config.runner.max_concurrent_runs)) {
+      const cardsDispatched = await this.dispatchPendingCards();
+      return { claimed: false, cardsDispatched };
+    }
+
+    const claimPayload = await this.buildClaimPayload();
+    const claimRes = await this.apiClient.claim(claimPayload);
+
+    let outcome: Omit<DaemonTickResult, "cardsDispatched"> = { claimed: false };
+    if (claimRes.claimed) {
+      const runId = claimRes.run.id;
+      const execPromise = this.processClaimedWork(claimRes, signal);
+      const tracked = execPromise.then(
+        () => undefined,
+        () => undefined
+      );
+      this.activeRuns.set(runId, tracked);
+      try {
+        outcome = await execPromise;
+      } finally {
+        this.activeRuns.delete(runId);
+      }
+    }
+
+    const cardsDispatched = await this.dispatchPendingCards();
+    return { ...outcome, cardsDispatched };
   }
 
   async start(externalSignal?: AbortSignal): Promise<void> {
@@ -1225,12 +1353,7 @@ export class ShipQueueDaemon {
             });
           }
 
-          const tick = await this.tickOnce(signal);
-          if (tick.claimed) {
-            this.logger.info(
-              `Processed run ${tick.runId} (mode=${tick.mode}, status=${tick.finalStatus})`
-            );
-          }
+          await this.dispatchAvailableSlots(signal);
         } catch (err) {
           if (signal.aborted) break;
           this.logger.error(
@@ -1241,11 +1364,25 @@ export class ShipQueueDaemon {
         }
 
         if (!signal.aborted) {
-          await sleepWithAbort(this.pollIntervalMs, signal);
+          if (this.activeRuns.size > 0) {
+            const sleepCtrl = new AbortController();
+            const sleepSignal = linkSignals(signal, sleepCtrl.signal);
+            try {
+              await Promise.race([
+                sleepWithAbort(this.pollIntervalMs, sleepSignal),
+                ...this.activeRuns.values()
+              ]);
+            } finally {
+              sleepCtrl.abort();
+            }
+          } else {
+            await sleepWithAbort(this.pollIntervalMs, signal);
+          }
         }
       }
     } finally {
       controller.abort();
+      await this.waitForActiveRuns();
       if (pollingPromise) {
         await pollingPromise.catch(() => undefined);
       }

@@ -1282,7 +1282,11 @@ export async function decideRun(
       const effectiveOriginStatus =
         run.status === "WAITING_QUOTA" && run.quotaOriginStatus
           ? run.quotaOriginStatus
-          : run.status;
+          : run.status === "WAITING_SCOPE"
+            ? run.headCommitSha || run.scopeFilesJson
+              ? "EXECUTING"
+              : "AUDITING"
+            : run.status;
       await tx
         .insert(stepCheckpoints)
         .values({

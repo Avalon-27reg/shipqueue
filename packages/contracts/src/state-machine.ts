@@ -163,7 +163,7 @@ export const ALLOWED_TRANSITIONS: Record<PackageRunStatus, readonly PackageRunSt
     "PAUSED",
     "CANCELLED"
   ],
-  WAITING_SCOPE: ["AUDITING", "EXECUTING", "PAUSED", "CANCELLED"]
+  WAITING_SCOPE: ["AUDITING", "EXECUTING", "CONFLICT_BLOCKED", "PAUSED", "CANCELLED"]
 };
 
 export const TERMINAL_OR_INACTIVE_FOR_PACKAGE: readonly PackageRunStatus[] = [

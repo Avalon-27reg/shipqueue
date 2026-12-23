@@ -9,6 +9,7 @@ import type {
 } from "@shipqueue/contracts";
 import type { ProjectConfig } from "../config.js";
 import type { RunnerApiClient } from "../engine/api-client.js";
+import type { BuildSemaphore } from "../engine/build-semaphore.js";
 import { SecretRedactor } from "../security/redactor.js";
 import {
   createStepOutputFile,
@@ -258,6 +259,7 @@ export interface StageDeployInput {
   migrationFiles?: readonly string[];
   screenshotCapturer?: ScreenshotCapturer;
   screenshotOutputDir?: string;
+  buildSemaphore?: BuildSemaphore;
   redactor?: SecretRedactor;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -348,23 +350,27 @@ export class StageAdapter {
     const outputHandle = await createStepOutputFile("sq-stage-out-");
     let stageOutput: Record<string, string> = {};
     try {
-      const cmdRes = await runTrustedCommand({
-        scriptPath: stageCmd,
-        args: [input.worktreePath, input.headCommitSha],
-        cwd: input.projectConfig.repo_path,
-        expectedSha256: input.projectConfig.trusted_scripts?.stage_cmd_sha256,
-        worktreePathToExclude: input.worktreePath,
-        timeoutMs: input.timeoutMs ?? 600_000,
-        signal: input.signal,
-        onSpawn: input.onSpawn,
-        env: {
-          SHIPQUEUE_OUTPUT: outputHandle.filePath,
-          SHIPQUEUE_WORKTREE_PATH: input.worktreePath,
-          SHIPQUEUE_HEAD_COMMIT_SHA: input.headCommitSha,
-          SHIPQUEUE_RUN_ID: input.run.id,
-          SHIPQUEUE_PROJECT_SLUG: input.project.slug
-        }
-      });
+      const execStageCmd = () =>
+        runTrustedCommand({
+          scriptPath: stageCmd,
+          args: [input.worktreePath, input.headCommitSha],
+          cwd: input.projectConfig.repo_path,
+          expectedSha256: input.projectConfig.trusted_scripts?.stage_cmd_sha256,
+          worktreePathToExclude: input.worktreePath,
+          timeoutMs: input.timeoutMs ?? 600_000,
+          signal: input.signal,
+          onSpawn: input.onSpawn,
+          env: {
+            SHIPQUEUE_OUTPUT: outputHandle.filePath,
+            SHIPQUEUE_WORKTREE_PATH: input.worktreePath,
+            SHIPQUEUE_HEAD_COMMIT_SHA: input.headCommitSha,
+            SHIPQUEUE_RUN_ID: input.run.id,
+            SHIPQUEUE_PROJECT_SLUG: input.project.slug
+          }
+        });
+      const cmdRes = input.buildSemaphore
+        ? await input.buildSemaphore.withPermit(execStageCmd, input.signal)
+        : await execStageCmd();
 
       // Strictly read from SHIPQUEUE_OUTPUT file, NEVER from stdout
       stageOutput = await readShipQueueOutputFile(outputHandle.filePath);

@@ -37,7 +37,13 @@ import {
 import { matchProtectedPaths, normalizeRelPath } from "../security/protected-paths.js";
 import { SecretRedactor } from "../security/redactor.js";
 import { runInSandbox, SandboxAbortedError } from "../security/sandbox.js";
-import type { ClaimedWorkResponse, ReconcileResponse, RunnerApiClient } from "./api-client.js";
+import {
+  HttpApiError,
+  type ClaimedWorkResponse,
+  type ReconcileResponse,
+  type RunnerApiClient
+} from "./api-client.js";
+import { BuildSemaphore, SemaphoreAbortError } from "./build-semaphore.js";
 import {
   assertCleanWorkingTree,
   cleanupWorktree,
@@ -49,6 +55,7 @@ import {
   getDiffText,
   getHeadSha,
   getRefSha,
+  getWorkingTreeChangedFiles,
   keepFailedWorktree as preserveFailedWorktree,
   makeRunBranchAndWorktree,
   pruneExpiredFailedWorktrees,
@@ -63,9 +70,11 @@ import {
   type ResolvedPoolCandidate
 } from "./model-router.js";
 import { countClosedPhases, markPhaseCompleted, parseOpenPhases } from "./phase-parser.js";
+import { PoolSemaphore } from "./pool-semaphore.js";
 import { checkFreeDiskSpaceGb } from "./preflight.js";
 import { QuotaManager } from "./quota-manager.js";
 import { classifyQuotaError } from "./quota-patterns.js";
+import { regenerateSharedMergeFiles } from "./shared-merge.js";
 
 const reviewVerdictSchema = z
   .object({
@@ -90,6 +99,8 @@ export interface HarnessRunnerOptions {
   config: RunnerConfig;
   adapters?: Map<string, AgentAdapter>;
   quotaManager?: QuotaManager;
+  buildSemaphore?: BuildSemaphore;
+  poolSemaphore?: PoolSemaphore;
   hostEnv?: NodeJS.ProcessEnv;
   secretsToRedact?: readonly string[];
   floorGuardScriptPath?: string;
@@ -157,6 +168,8 @@ export class HarnessRunner {
   private readonly pools: readonly ProviderPoolConfig[];
   private readonly router: ModelRouter;
   private readonly quotaManager: QuotaManager;
+  private readonly buildSemaphore: BuildSemaphore;
+  private readonly poolSemaphore: PoolSemaphore;
   private readonly hostEnv: NodeJS.ProcessEnv;
   private readonly redactor: SecretRedactor;
   private readonly floorGuardScriptPath?: string;
@@ -191,6 +204,10 @@ export class HarnessRunner {
         redactor: this.redactor,
         hostEnv: this.hostEnv
       });
+    this.buildSemaphore =
+      options.buildSemaphore ??
+      new BuildSemaphore(options.config.runner.max_concurrent_builds ?? 1);
+    this.poolSemaphore = options.poolSemaphore ?? new PoolSemaphore(this.pools);
     this.floorGuardScriptPath = options.floorGuardScriptPath;
     this.onVerifyCommandStart = options.onVerifyCommandStart;
   }
@@ -206,7 +223,8 @@ export class HarnessRunner {
   async runOnce(): Promise<HarnessRunOutcome> {
     const claimRes = await this.apiClient.claim({
       project_slugs: Object.keys(this.config.projects),
-      lease_ttl_sec: this.config.runner.lease_ttl_sec
+      lease_ttl_sec: this.config.runner.lease_ttl_sec,
+      max_concurrent_runs: this.config.runner.max_concurrent_runs
     });
 
     if (!claimRes.claimed) {
@@ -489,19 +507,25 @@ export class HarnessRunner {
         const candidate = sel.candidate;
         const adapter = this.resolveAdapterForPool(candidate.pool);
         const headBefore = await getHeadSha(cwd);
-        const out = await adapter.run({
-          role: "implement",
-          model: candidate.model,
-          familyOverride: candidate.family,
-          cwd,
-          prompt,
-          readOnly: false,
-          signal: heartbeat.signal,
-          agentHomeBaseDir: this.config.runner.agent_home,
-          sandboxUser: this.config.runner.sandbox_user,
-          extraEnv: this.getPoolEnv(candidate.pool),
-          onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
-        });
+        const out = await this.poolSemaphore.withPermit(
+          candidate.pool.id,
+          () =>
+            adapter.run({
+              role: "implement",
+              model: candidate.model,
+              familyOverride: candidate.family,
+              cwd,
+              prompt,
+              readOnly: false,
+              signal: heartbeat.signal,
+              agentHomeBaseDir: this.config.runner.agent_home,
+              sandboxUser: this.config.runner.sandbox_user,
+              extraEnv: this.getPoolEnv(candidate.pool),
+              onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
+            }),
+          heartbeat.signal,
+          candidate.pool.max_concurrency
+        );
         heartbeat.setActivePgid(null);
         trackTokens(out.inputTokens, out.outputTokens);
 
@@ -640,20 +664,26 @@ export class HarnessRunner {
               const cloneDir = cloneDirs[idx]!;
               const adapter = this.resolveAdapterForPool(candidate.pool);
               try {
-                const out = await adapter.run({
-                  role: "review",
-                  model: candidate.model,
-                  familyOverride: candidate.family,
-                  cwd: cloneDir,
-                  prompt: params.prompt,
-                  readOnly: true,
-                  readOnlyConfigPath: candidate.pool.read_only_config_path,
-                  signal: combinedSignal,
-                  agentHomeBaseDir: this.config.runner.agent_home,
-                  sandboxUser: this.config.runner.sandbox_user,
-                  extraEnv: this.getPoolEnv(candidate.pool),
-                  onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
-                });
+                const out = await this.poolSemaphore.withPermit(
+                  candidate.pool.id,
+                  () =>
+                    adapter.run({
+                      role: "review",
+                      model: candidate.model,
+                      familyOverride: candidate.family,
+                      cwd: cloneDir,
+                      prompt: params.prompt,
+                      readOnly: true,
+                      readOnlyConfigPath: candidate.pool.read_only_config_path,
+                      signal: combinedSignal,
+                      agentHomeBaseDir: this.config.runner.agent_home,
+                      sandboxUser: this.config.runner.sandbox_user,
+                      extraEnv: this.getPoolEnv(candidate.pool),
+                      onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
+                    }),
+                  combinedSignal,
+                  candidate.pool.max_concurrency
+                );
                 return { candidate, out, cloneDir };
               } catch (err) {
                 reviewAbort.abort(err);
@@ -786,20 +816,27 @@ export class HarnessRunner {
             }
             auditorCandidate = auditSel.candidate;
             const auditor = this.resolveAdapterForPool(auditorCandidate.pool);
-            const out = await auditor.run({
-              role: "audit",
-              model: auditorCandidate.model,
-              familyOverride: auditorCandidate.family,
-              cwd: auditCloneDir,
-              prompt,
-              readOnly: true,
-              readOnlyConfigPath: auditorCandidate.pool.read_only_config_path,
-              signal: heartbeat.signal,
-              agentHomeBaseDir: this.config.runner.agent_home,
-              sandboxUser: this.config.runner.sandbox_user,
-              extraEnv: this.getPoolEnv(auditorCandidate.pool),
-              onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
-            });
+            const activeAuditor = auditorCandidate;
+            const out = await this.poolSemaphore.withPermit(
+              activeAuditor.pool.id,
+              () =>
+                auditor.run({
+                  role: "audit",
+                  model: activeAuditor.model,
+                  familyOverride: activeAuditor.family,
+                  cwd: auditCloneDir,
+                  prompt,
+                  readOnly: true,
+                  readOnlyConfigPath: activeAuditor.pool.read_only_config_path,
+                  signal: heartbeat.signal,
+                  agentHomeBaseDir: this.config.runner.agent_home,
+                  sandboxUser: this.config.runner.sandbox_user,
+                  extraEnv: this.getPoolEnv(activeAuditor.pool),
+                  onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
+                }),
+              heartbeat.signal,
+              activeAuditor.pool.max_concurrency
+            );
             heartbeat.setActivePgid(null);
             trackTokens(out.inputTokens, out.outputTokens);
 
@@ -880,29 +917,85 @@ export class HarnessRunner {
             localEligible = false;
           }
 
-          await this.apiClient.transition({
-            run_id: claimed.run.id,
-            to_status: "EXECUTING",
-            base_trunk_sha: auditTrunkSha,
+          const auditCheckpointPayload = {
             plan_sha256: planSha256,
-            scope_files_json: parsedReport.data.scope_files,
+            audit_code_sha: auditCodeSha,
+            audit_trunk_sha: auditTrunkSha,
+            scope_files: parsedReport.data.scope_files,
             tier: currentTier,
-            local_eligible: localEligible,
-            active_pool_id: auditorCandidate?.pool.id ?? null,
-            active_model: auditorCandidate?.model ?? null,
-            checkpoint: {
-              step_key: "audit",
-              commit_sha: auditCodeSha,
-              payload_json: {
-                plan_sha256: planSha256,
-                audit_code_sha: auditCodeSha,
-                audit_trunk_sha: auditTrunkSha,
-                scope_files: parsedReport.data.scope_files,
-                tier: currentTier,
-                local_eligible: localEligible
+            local_eligible: localEligible
+          };
+
+          try {
+            await this.apiClient.transition({
+              run_id: claimed.run.id,
+              to_status: "EXECUTING",
+              base_trunk_sha: auditTrunkSha,
+              plan_sha256: planSha256,
+              scope_files_json: parsedReport.data.scope_files,
+              shared_merge_files: projectCfg.shared_merge_files,
+              tier: currentTier,
+              local_eligible: localEligible,
+              active_pool_id: auditorCandidate?.pool.id ?? null,
+              active_model: auditorCandidate?.model ?? null,
+              checkpoint: {
+                step_key: "audit",
+                commit_sha: auditCodeSha,
+                payload_json: auditCheckpointPayload
               }
+            });
+          } catch (transErr) {
+            const errBody =
+              transErr instanceof HttpApiError &&
+              transErr.body &&
+              typeof transErr.body === "object"
+                ? (transErr.body as Record<string, unknown>)
+                : null;
+            if (
+              transErr instanceof HttpApiError &&
+              transErr.status === 409 &&
+              errBody?.code === "SCOPE_CONFLICT"
+            ) {
+              const conflictingFiles = Array.isArray(errBody.conflicting_files)
+                ? errBody.conflicting_files
+                : [];
+              const conflictingRunIds = Array.isArray(errBody.conflicting_run_ids)
+                ? errBody.conflicting_run_ids
+                : [];
+              const reason = `SCOPE_CONFLICT: ${conflictingFiles.join(", ") || "overlapping peer run"}`;
+              await this.emitEvent(claimed, "scope.audit.conflict_deferred", reason, "warn", {
+                conflicting_files: conflictingFiles,
+                conflicting_run_ids: conflictingRunIds,
+                scope_files: parsedReport.data.scope_files
+              });
+              await this.apiClient.transition({
+                run_id: claimed.run.id,
+                to_status: "WAITING_SCOPE",
+                base_trunk_sha: auditTrunkSha,
+                plan_sha256: planSha256,
+                scope_files_json: parsedReport.data.scope_files,
+                tier: currentTier,
+                local_eligible: localEligible,
+                active_pool_id: auditorCandidate?.pool.id ?? null,
+                active_model: auditorCandidate?.model ?? null,
+                checkpoint: {
+                  step_key: "audit",
+                  commit_sha: auditCodeSha,
+                  payload_json: auditCheckpointPayload
+                },
+                reason
+              });
+              return {
+                claimed: true,
+                runId: claimed.run.id,
+                status: "WAITING_SCOPE",
+                reason,
+                headCommitSha,
+                baseTrunkSha: auditTrunkSha
+              };
             }
-          });
+            throw transErr;
+          }
           auditTrunkShaForDrift = auditTrunkSha;
           auditScopeFiles = parsedReport.data.scope_files;
           currentStatus = "EXECUTING";
@@ -929,27 +1022,37 @@ export class HarnessRunner {
         baseRef: projectCfg.base_ref,
         branchName,
         hasRemote: projectCfg.has_remote,
-        resetBranch: claimed.run.status === "AUDITING" && claimed.run.head_commit_sha === null
+        resetBranch:
+          claimed.run.head_commit_sha === null &&
+          claimed.run.revision_no === 0 &&
+          (claimed.run.status === "AUDITING" || claimed.run.status === "EXECUTING")
       });
       if (!baseTrunkSha) {
         baseTrunkSha = wt.baseSha;
       }
 
-      for (const setupCmd of projectCfg.worktree_setup_cmds ?? []) {
-        const setupRes = await runInSandbox({
-          command: "/bin/sh",
-          args: ["-c", setupCmd],
-          cwd: worktreePath,
-          agentHomeBaseDir: this.config.runner.agent_home,
-          sandboxUser: this.config.runner.sandbox_user,
-          signal: heartbeat.signal,
-          onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
-        });
-        heartbeat.setActivePgid(null);
-        if (setupRes.exitCode !== 0) {
-          return await blockRun(
-            `WORKTREE_SETUP_FAILED: "${setupCmd}" exited ${setupRes.exitCode}: ${this.redactor.redactString(`${setupRes.stdout}\n${setupRes.stderr}`).trim().slice(0, 800)}`
-          );
+      const setupCmds = projectCfg.worktree_setup_cmds ?? [];
+      if (setupCmds.length > 0) {
+        const setupError = await this.buildSemaphore.withPermit(async () => {
+          for (const setupCmd of setupCmds) {
+            const setupRes = await runInSandbox({
+              command: "/bin/sh",
+              args: ["-c", setupCmd],
+              cwd: worktreePath!,
+              agentHomeBaseDir: this.config.runner.agent_home,
+              sandboxUser: this.config.runner.sandbox_user,
+              signal: heartbeat.signal,
+              onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
+            });
+            heartbeat.setActivePgid(null);
+            if (setupRes.exitCode !== 0) {
+              return `WORKTREE_SETUP_FAILED: "${setupCmd}" exited ${setupRes.exitCode}: ${this.redactor.redactString(`${setupRes.stdout}\n${setupRes.stderr}`).trim().slice(0, 800)}`;
+            }
+          }
+          return null;
+        }, heartbeat.signal);
+        if (setupError) {
+          return await blockRun(setupError);
         }
       }
 
@@ -961,27 +1064,111 @@ export class HarnessRunner {
           cwd: string,
           cmds: readonly string[]
         ): Promise<{ ok: true } | { ok: false; cmd: string; exitCode: number | null; output: string }> => {
-          for (const cmd of cmds) {
-            const res = await runInSandbox({
-              command: "/bin/sh",
-              args: ["-c", cmd],
-              cwd,
-              agentHomeBaseDir: this.config.runner.agent_home,
-              sandboxUser: this.config.runner.sandbox_user,
-              signal: heartbeat.signal,
-              onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
-            });
-            heartbeat.setActivePgid(null);
-            if (res.exitCode !== 0) {
-              return {
-                ok: false,
-                cmd,
-                exitCode: res.exitCode,
-                output: `${res.stdout}\n${res.stderr}`.trim()
-              };
+          if (cmds.length === 0) return { ok: true };
+          return this.buildSemaphore.withPermit(async () => {
+            for (const cmd of cmds) {
+              const res = await runInSandbox({
+                command: "/bin/sh",
+                args: ["-c", cmd],
+                cwd,
+                agentHomeBaseDir: this.config.runner.agent_home,
+                sandboxUser: this.config.runner.sandbox_user,
+                signal: heartbeat.signal,
+                onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
+              });
+              heartbeat.setActivePgid(null);
+              if (res.exitCode !== 0) {
+                return {
+                  ok: false as const,
+                  cmd,
+                  exitCode: res.exitCode,
+                  output: `${res.stdout}\n${res.stderr}`.trim()
+                };
+              }
+            }
+            return { ok: true as const };
+          }, heartbeat.signal);
+        };
+
+        const checkAndDeferScopeBreach = async (
+          cwd: string,
+          rollbackHeadSha: string,
+          rollbackBaseTrunkSha: string
+        ): Promise<HarnessRunOutcome | null> => {
+          if (!this.apiClient.checkScope || auditScopeFiles.length === 0) {
+            return null;
+          }
+          const [diffFiles, wtFiles] = await Promise.all([
+            getDiffFiles(cwd, projectCfg.base_ref),
+            getWorkingTreeChangedFiles(cwd)
+          ]);
+          const sharedSet = new Set(
+            (projectCfg.shared_merge_files ?? [])
+              .map((f) => normalizeRelPath(f).normalized)
+              .filter(Boolean)
+          );
+          const reservedSet = new Set(
+            auditScopeFiles.map((f) => normalizeRelPath(f).normalized).filter(Boolean)
+          );
+          const allChangedSet = new Set<string>();
+          let hasOutOfScope = false;
+          for (const raw of [...diffFiles, ...wtFiles]) {
+            const norm = normalizeRelPath(raw).normalized;
+            if (!norm) continue;
+            allChangedSet.add(norm);
+            if (!sharedSet.has(norm) && !reservedSet.has(norm)) {
+              hasOutOfScope = true;
             }
           }
-          return { ok: true };
+          if (!hasOutOfScope) return null;
+
+          const checkRes = await this.apiClient.checkScope({
+            run_id: claimed.run.id,
+            changed_files: Array.from(allChangedSet).sort(),
+            shared_merge_files: projectCfg.shared_merge_files
+          });
+          if (!checkRes.conflict) return null;
+
+          // Fail-closed: revert uncommitted & committed conflicting phase step back to consistent (rollbackHeadSha, rollbackBaseTrunkSha)
+          await runGit(cwd, ["reset", "--hard", rollbackHeadSha]);
+          await runGit(cwd, ["clean", "-fd"]);
+          headCommitSha = rollbackHeadSha;
+          baseTrunkSha = rollbackBaseTrunkSha;
+
+          const mergedScope =
+            checkRes.merged_scope_files.length > 0
+              ? checkRes.merged_scope_files
+              : Array.from(new Set([...reservedSet, ...checkRes.conflicting_files])).sort();
+          auditScopeFiles = mergedScope;
+
+          const reason = `SCOPE_BREACH_DEFERRED: out-of-scope file(s) ${checkRes.conflicting_files.join(", ")} conflict with active peer run(s)`;
+          await this.emitEvent(claimed, "scope.breach.deferred", reason, "warn", {
+            conflicting_files: checkRes.conflicting_files,
+            conflicting_run_ids: checkRes.conflicting_run_ids,
+            out_of_scope_files: checkRes.out_of_scope_files,
+            merged_scope_files: mergedScope,
+            reverted_to_sha: rollbackHeadSha,
+            reverted_base_trunk_sha: rollbackBaseTrunkSha
+          });
+          await this.apiClient.transition({
+            run_id: claimed.run.id,
+            to_status: "WAITING_SCOPE",
+            head_commit_sha: rollbackHeadSha,
+            base_trunk_sha: rollbackBaseTrunkSha,
+            scope_files_json: mergedScope,
+            executor_families_json: Array.from(executorFamilies),
+            tier: currentTier,
+            local_eligible: localEligible,
+            reason
+          });
+          return {
+            claimed: true,
+            runId: claimed.run.id,
+            status: "WAITING_SCOPE",
+            reason,
+            headCommitSha: rollbackHeadSha,
+            baseTrunkSha: rollbackBaseTrunkSha
+          };
         };
 
         const runReadOnlyReview = async (
@@ -1041,7 +1228,15 @@ export class HarnessRunner {
         > => {
           const latestBaseSha = await getRefSha(projectCfg.repo_path, projectCfg.base_ref);
           if (latestBaseSha !== baseTrunkSha) {
-            const rebased = await rebaseOntoBase(worktreePath!, projectCfg.base_ref);
+            // Only auto-resolve shared_merge_files via --ours when regenerate cmds are configured;
+            // otherwise fail-closed to CONFLICT_BLOCKED so branch edits are never silently dropped.
+            const autoResolveSharedFiles =
+              (projectCfg.shared_merge_regenerate_cmds?.length ?? 0) > 0
+                ? projectCfg.shared_merge_files
+                : undefined;
+            const rebased = await rebaseOntoBase(worktreePath!, projectCfg.base_ref, {
+              sharedMergeFiles: autoResolveSharedFiles
+            });
             if (!rebased.ok) {
               await this.emitEvent(
                 claimed,
@@ -1070,6 +1265,42 @@ export class HarnessRunner {
             }
             baseTrunkSha = latestBaseSha;
             headCommitSha = rebased.headSha;
+
+            if (
+              rebased.resolvedSharedMergeFiles.length > 0 &&
+              (projectCfg.shared_merge_regenerate_cmds?.length ?? 0) > 0
+            ) {
+              const regen = await regenerateSharedMergeFiles({
+                worktreePath: worktreePath!,
+                cmds: projectCfg.shared_merge_regenerate_cmds ?? [],
+                resolvedSharedMergeFiles: rebased.resolvedSharedMergeFiles,
+                agentHomeBaseDir: this.config.runner.agent_home,
+                sandboxUser: this.config.runner.sandbox_user,
+                buildSemaphore: this.buildSemaphore,
+                redactor: this.redactor,
+                signal: heartbeat.signal,
+                onSpawn: (pgid) => heartbeat.setActivePgid(pgid),
+                onClearSpawn: () => heartbeat.setActivePgid(null),
+                extraEnv: {
+                  SHIPQUEUE_PACKAGE_KEY: claimed.package.key,
+                  SHIPQUEUE_PACKAGE_TITLE: claimed.package.title
+                }
+              });
+              if (!regen.ok) {
+                return { ok: false, outcome: await blockRun(regen.reason) };
+              }
+              headCommitSha = regen.headSha;
+              await this.emitEvent(
+                claimed,
+                "git.shared_merge.regenerated",
+                `Regenerated shared merge file(s) after rebase: ${rebased.resolvedSharedMergeFiles.join(", ")}`,
+                "info",
+                {
+                  resolved_shared_merge_files: rebased.resolvedSharedMergeFiles,
+                  head_commit_sha: headCommitSha
+                }
+              );
+            }
             return { ok: true, rebased: true };
           }
           return { ok: true, rebased: false };
@@ -1084,8 +1315,15 @@ export class HarnessRunner {
               auditTrunkShaForDrift,
               latestBaseSha
             );
+            const sharedMergeSet = new Set(
+              (projectCfg.shared_merge_files ?? [])
+                .map((f) => normalizeRelPath(f).normalized)
+                .filter(Boolean)
+            );
             const normalizedScope = new Set(
-              auditScopeFiles.map((f) => normalizeRelPath(f).normalized).filter(Boolean)
+              auditScopeFiles
+                .map((f) => normalizeRelPath(f).normalized)
+                .filter((f) => Boolean(f) && !sharedMergeSet.has(f))
             );
             const drifted = baseChangedFiles.filter((f) =>
               normalizedScope.has(normalizeRelPath(f).normalized)
@@ -1139,6 +1377,8 @@ export class HarnessRunner {
           }
 
           const phaseStart = Date.now();
+          const revStartHeadSha = await getHeadSha(worktreePath);
+          const revStartBaseTrunkSha = baseTrunkSha;
           let lastErrorSig: string | null = null;
           let lastFeedback: string | null = null;
           let revisionApproved = false;
@@ -1160,6 +1400,13 @@ export class HarnessRunner {
             if (execRun.kind === "outcome") return execRun.outcome;
             const execOut = execRun.out;
 
+            const revBreachEarly = await checkAndDeferScopeBreach(
+              worktreePath,
+              revStartHeadSha,
+              revStartBaseTrunkSha
+            );
+            if (revBreachEarly) return revBreachEarly;
+
             if (execOut.exitCode !== 0) {
               const sig = computeErrorSignature("executor:revision", execOut.exitCode, execOut.stderr);
               if (sig === lastErrorSig) {
@@ -1180,6 +1427,13 @@ export class HarnessRunner {
               lastFeedback = `Command "${verifyRes.cmd}" exited ${verifyRes.exitCode}:\n${this.redactor.redactString(verifyRes.output.slice(0, 3000))}`;
               continue;
             }
+
+            const revBreachBeforeCommit = await checkAndDeferScopeBreach(
+              worktreePath,
+              revStartHeadSha,
+              revStartBaseTrunkSha
+            );
+            if (revBreachBeforeCommit) return revBreachBeforeCommit;
 
             headCommitSha = await commitAll(worktreePath, `chore(shipqueue): revision #${revisionNo}`);
             const postRebase = await syncRebaseIfBaseMoved();
@@ -1251,6 +1505,8 @@ export class HarnessRunner {
           } else {
             for (const phase of openPhases) {
               const phaseStart = Date.now();
+              const phaseStartHeadSha = await getHeadSha(worktreePath);
+              const phaseStartBaseTrunkSha = baseTrunkSha;
               let lastErrorSig: string | null = null;
               let lastFeedback: string | null = null;
               let phasePassed = false;
@@ -1280,6 +1536,13 @@ export class HarnessRunner {
                 lastExecutorModel = execRun.candidate.model;
                 phaseInputTokens += execOut.inputTokens ?? 0;
                 phaseOutputTokens += execOut.outputTokens ?? 0;
+
+                const breachAfterExec = await checkAndDeferScopeBreach(
+                  worktreePath,
+                  phaseStartHeadSha,
+                  phaseStartBaseTrunkSha
+                );
+                if (breachAfterExec) return breachAfterExec;
 
                 if (execOut.exitCode !== 0) {
                   const sig = computeErrorSignature(`executor:${phase.index}`, execOut.exitCode, execOut.stderr);
@@ -1334,6 +1597,13 @@ export class HarnessRunner {
                   lastFeedback = `Command "${verifyRes.cmd}" exited ${verifyRes.exitCode}:\n${this.redactor.redactString(verifyRes.output.slice(0, 3000))}`;
                   continue;
                 }
+
+                const breachBeforeCommit = await checkAndDeferScopeBreach(
+                  worktreePath,
+                  phaseStartHeadSha,
+                  phaseStartBaseTrunkSha
+                );
+                if (breachBeforeCommit) return breachBeforeCommit;
 
                 // Commit phase implementation so read-only review clone and rebase see exact changes
                 headCommitSha = await commitAll(worktreePath, `feat(shipqueue): ${phase.title}`);
@@ -1479,28 +1749,32 @@ export class HarnessRunner {
           }
 
           let failedCmd: { cmd: string; exitCode: number | null; output: string } | null = null;
-          for (const cmd of projectCfg.verify_cmds) {
-            this.onVerifyCommandStart?.(cmd);
-            const res = await runInSandbox({
-              command: "/bin/sh",
-              args: ["-c", cmd],
-              cwd: worktreePath,
-              agentHomeBaseDir: this.config.runner.agent_home,
-              sandboxUser: this.config.runner.sandbox_user,
-              signal: heartbeat.signal,
-              onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
-            });
-            heartbeat.setActivePgid(null);
+          if (projectCfg.verify_cmds.length > 0) {
+            failedCmd = await this.buildSemaphore.withPermit(async () => {
+              for (const cmd of projectCfg.verify_cmds) {
+                this.onVerifyCommandStart?.(cmd);
+                const res = await runInSandbox({
+                  command: "/bin/sh",
+                  args: ["-c", cmd],
+                  cwd: worktreePath!,
+                  agentHomeBaseDir: this.config.runner.agent_home,
+                  sandboxUser: this.config.runner.sandbox_user,
+                  signal: heartbeat.signal,
+                  onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
+                });
+                heartbeat.setActivePgid(null);
 
-            // Any non-zero exit code (including floor-guard exit code 2) fails verification
-            if (res.exitCode !== 0) {
-              failedCmd = {
-                cmd,
-                exitCode: res.exitCode,
-                output: `${res.stdout}\n${res.stderr}`.trim()
-              };
-              break;
-            }
+                // Any non-zero exit code (including floor-guard exit code 2) fails verification
+                if (res.exitCode !== 0) {
+                  return {
+                    cmd,
+                    exitCode: res.exitCode,
+                    output: `${res.stdout}\n${res.stderr}`.trim()
+                  };
+                }
+              }
+              return null;
+            }, heartbeat.signal);
           }
 
           if (!failedCmd) {
@@ -1699,12 +1973,16 @@ export class HarnessRunner {
         status: currentStatus
       };
     } catch (err) {
-      if (err instanceof SandboxAbortedError) {
+      if (
+        err instanceof SandboxAbortedError ||
+        err instanceof SemaphoreAbortError ||
+        heartbeat.signal.aborted
+      ) {
         return {
           claimed: true,
           runId: claimed.run.id,
           status: "PAUSED_RECOVERY",
-          reason: err.message
+          reason: err instanceof Error ? err.message : String(err)
         };
       }
       const message = this.redactor.redactString(
