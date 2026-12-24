@@ -1341,5 +1341,87 @@ describe("ShellProdAdapter, StageAdapter, SQL migration analyzer, and rollback c
     });
     expect(res2.status).toBe("DEPLOY_UNKNOWN");
     expect(api2.state.currentStatus).toBe("DEPLOY_UNKNOWN");
+
+    // Per-project trusted_scripts.ship_timeout_sec overrides default 900s timeout
+    const cfgWithTimeout = fixture.makeRunnerConfig("demo-preflight", {
+      trusted_scripts: {
+        ship_cmd: preflightStop.scriptPath,
+        ship_cmd_sha256: preflightStop.sha256,
+        ship_timeout_sec: 3600
+      } as Record<string, unknown> as never
+    });
+    let capturedTimeoutMs: number | undefined;
+    await executeShipFlow({
+      apiClient: createInMemoryRunnerApi({
+        projectSlug: "demo-preflight",
+        planPath: fixture.planRelPath,
+        initialStatusOverride: "SHIPPING",
+        enforceStateMachine: true
+      }).client,
+      prodAdapter: {
+        async runShip(opts) {
+          capturedTimeoutMs = opts.timeoutMs;
+          return {
+            outcome: "preflight_blocked",
+            reason: "preflight_status_drift_rc_4",
+            deployStarted: false,
+            output: { DEPLOY_START: "0", STATUS: "preflight_blocked" },
+            stdout: "",
+            stderr: "",
+            exitCode: 3
+          };
+        },
+        async runMigrate() {
+          throw new Error("not used");
+        }
+      } as unknown as ShellProdAdapter,
+      project: {
+        id: projectId,
+        slug: "demo-preflight",
+        name: "Demo Preflight",
+        stage_url_template: null,
+        active_staging_run_id: null,
+        last_event_seq: 0,
+        created_at: new Date().toISOString()
+      },
+      pkg: {
+        id: packageId,
+        project_id: projectId,
+        key: "PF-03",
+        title: "Timeout Override",
+        plan_path: fixture.planRelPath,
+        audit_path: null,
+        status: "SHIPPING",
+        priority_score: 100,
+        destructive_gate: false,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      },
+      run: {
+        id: runId,
+        package_id: packageId,
+        project_id: projectId,
+        status: "SHIPPING",
+        attempt_no: 1,
+        revision_no: 0,
+        runner_id: "runner-1",
+        lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+        base_trunk_sha: headSha,
+        head_commit_sha: headSha,
+        stage_verified_sha: headSha,
+        plan_sha256: null,
+        stage_url: null,
+        rollback_target_sha: null,
+        min_compatible_rollback_sha: null,
+        has_contract_migration: false,
+        premerge_verdict_json: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      },
+      projectConfig: cfgWithTimeout.projects["demo-preflight"]!,
+      worktreePath: fixture.repoDir,
+      ownerApprovedExpandMigrations: false
+    });
+    expect(capturedTimeoutMs).toBe(3_600_000);
   });
 });

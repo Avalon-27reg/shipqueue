@@ -953,5 +953,46 @@ describe("HTTP JSON API routes: /api/runner/* and /api/cli/* on real PostgreSQL"
     expect(afterPreflightRetry?.status).toBe("AWAITING_ACCEPTANCE");
     expect(afterPreflightRetry?.premergeVerdictJson).not.toBeNull();
     expect(afterPreflightRetry?.stageVerifiedSha).toBe(verifiedSha);
+
+    // 2e. DEPLOY_UNKNOWN -> rollback(target_status: BLOCKED) -> retry returns directly to AWAITING_ACCEPTANCE
+    await db
+      .update(runs)
+      .set({
+        status: "DEPLOY_UNKNOWN",
+        headCommitSha: verifiedSha,
+        stageVerifiedSha: verifiedSha,
+        premergeVerdictJson: greenVerdict
+      })
+      .where(eq(runs.id, run.id));
+
+    const rollbackToBlocked = await decideRunPost(
+      makeJsonRequest(
+        "/api/cli/runs/decide",
+        {
+          run_id: run.id,
+          action: "rollback",
+          target_status: "BLOCKED",
+          idempotency_key: `rb-blocked-${Date.now()}`
+        },
+        CLI_TOKEN
+      )
+    );
+    expect(rollbackToBlocked.status).toBe(200);
+
+    const retryFromDeployUnknownBlocked = await decideRunPost(
+      makeJsonRequest(
+        "/api/cli/runs/decide",
+        {
+          run_id: run.id,
+          action: "retry",
+          idempotency_key: `retry-du-blocked-${Date.now()}`
+        },
+        CLI_TOKEN
+      )
+    );
+    expect(retryFromDeployUnknownBlocked.status).toBe(200);
+    const [afterDuRetry] = await db.select().from(runs).where(eq(runs.id, run.id));
+    expect(afterDuRetry?.status).toBe("AWAITING_ACCEPTANCE");
+    expect(afterDuRetry?.premergeVerdictJson).not.toBeNull();
   });
 });

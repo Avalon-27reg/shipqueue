@@ -870,6 +870,9 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
     };
   }
 
+  const configuredShipTimeoutMs = input.projectConfig.trusted_scripts?.ship_timeout_sec
+    ? input.projectConfig.trusted_scripts.ship_timeout_sec * 1000
+    : undefined;
   const headCommitSha = input.run.head_commit_sha ?? latestBaseSha;
   const shipRes = await adapter.runShip({
     scriptPath: shipCmd,
@@ -882,7 +885,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
     projectSlug: input.project.slug,
     migrationsApplied,
     extraEnv: input.apiBaseUrl ? { SHIPQUEUE_API_URL: input.apiBaseUrl } : undefined,
-    timeoutMs: input.timeoutMs,
+    timeoutMs: input.timeoutMs ?? configuredShipTimeoutMs,
     signal: input.signal,
     onSpawn: input.onSpawn
   });

@@ -137,6 +137,7 @@ export const trustedScriptsSchema = z
     migrate_cmd_sha256: z.string().trim().min(1).optional(),
     ship_cmd: z.string().trim().min(1).optional(),
     ship_cmd_sha256: z.string().trim().min(1).optional(),
+    ship_timeout_sec: z.number().int().min(10).max(14_400).optional(),
     post_ship_cmd: z.string().trim().min(1).optional(),
     post_ship_cmd_sha256: z.string().trim().min(1).optional()
   })

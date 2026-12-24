@@ -986,6 +986,7 @@ export async function decideRun(
 
             const isOriginProtectedShip =
               originStatus === "SHIPPING" ||
+              originStatus === "DEPLOY_UNKNOWN" ||
               originStatus === "AWAITING_OWNER_MIGRATION" ||
               originStatus === "SHIPPED";
 
