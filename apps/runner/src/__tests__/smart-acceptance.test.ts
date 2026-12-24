@@ -30,19 +30,42 @@ describe("Smart acceptance & human-friendly Telegram cards", () => {
       makeGreenVerdict({
         human_summary: "Добавлена пагинация списка звонков. Открой раздел Отчёты и проверь переключение страниц.",
         user_visible_changes: true,
-        check_path: "/cold-calls/reports"
+        check_path: "/cold-calls/reports",
+        check_steps: [
+          {
+            title: "Переданные лиды",
+            path: "/cold-calls/handed-over",
+            instruction: "Переключи размер 20/50/100 и перейди на 2-ю страницу.",
+            expected: "Отображается счётчик Показано X из Y, фильтр сбрасывает на 1-ю."
+          }
+        ]
       })
     );
     expect(isPremergeGreen(parsed)).toBe(true);
     expect(parsed.human_summary).toContain("пагинация");
     expect(parsed.user_visible_changes).toBe(true);
     expect(parsed.check_path).toBe("/cold-calls/reports");
+    expect(parsed.check_steps).toHaveLength(1);
+    expect(parsed.check_steps?.[0]?.path).toBe("/cold-calls/handed-over");
 
-    // Rejects invalid check_path (must start with / and have no whitespace)
+    // Rejects invalid check_path and unsafe check_steps.path
     const badPath = premergeVerdictSchema.safeParse(
       makeGreenVerdict({ check_path: "https://evil.example/phish" as string })
     );
     expect(badPath.success).toBe(false);
+    const badStepPath = premergeVerdictSchema.safeParse(
+      makeGreenVerdict({
+        check_steps: [
+          {
+            title: "Плохой путь",
+            path: "javascript:alert(1)",
+            instruction: "test",
+            expected: "test"
+          }
+        ]
+      })
+    );
+    expect(badStepPath.success).toBe(false);
   });
 
   it("merges user_visible_changes conservatively in mergePremergeVerdicts", () => {

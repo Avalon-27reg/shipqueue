@@ -127,6 +127,11 @@ export function mergePremergeVerdicts(
       .map((e) => e.verdict.check_path?.trim() ?? "")
       .find((p) => p.length > 0 && p.startsWith("/")) ?? undefined;
 
+  const checkSteps =
+    entries
+      .map((e) => e.verdict.check_steps)
+      .find((steps) => Array.isArray(steps) && steps.length > 0) ?? undefined;
+
   return {
     regression: mergeCheckField(entries.map((e) => ({ model: e.model, item: e.verdict.regression }))),
     side_effects: mergeCheckField(
@@ -141,7 +146,8 @@ export function mergePremergeVerdicts(
     floor_guard: realFloorGuard,
     ...(humanSummary !== undefined ? { human_summary: humanSummary } : {}),
     ...(userVisibleChanges !== undefined ? { user_visible_changes: userVisibleChanges } : {}),
-    ...(checkPath !== undefined ? { check_path: checkPath } : {})
+    ...(checkPath !== undefined ? { check_path: checkPath } : {}),
+    ...(checkSteps !== undefined ? { check_steps: checkSteps } : {})
   };
 }
 

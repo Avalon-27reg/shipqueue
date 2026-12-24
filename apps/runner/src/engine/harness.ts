@@ -2067,7 +2067,7 @@ export class HarnessRunner {
         const premergePrompt = [
           "Perform strict 4-point premerge check (regression, side_effects, think_ahead, compatibility) + floor_guard.",
           "Every item with status \"pass\" MUST include a non-empty evidence string.",
-          "Also include a concise Russian owner-facing `human_summary` (2-3 plain Russian sentences: what changed for the user and where to click on staging to verify, OR honestly state that it is an internal technical change with no visible UI impact), `user_visible_changes` (boolean: true if any user-facing UI/UX/endpoint behavior changes, false ONLY if strictly internal library/test/refactor), and `check_path` (relative URL path starting with `/` to open on staging, or null).",
+          "Also include a concise Russian owner-facing `human_summary` (2-3 plain Russian sentences: what changed for the user and where to click on staging to verify, OR honestly state that it is an internal technical change with no visible UI impact), `user_visible_changes` (boolean: true if any user-facing UI/UX/endpoint behavior changes, false ONLY if strictly internal library/test/refactor), `check_path` (relative URL path starting with `/` to open on staging, or null), and `check_steps` (array of 2-5 concrete Russian acceptance checklist steps when user_visible_changes is true, or [] when false; each step has `title`, relative `path` or null, `instruction` telling the owner what to click/enter, and `expected` telling what should happen).",
           "Do NOT modify any files (read-only clone).",
           "Respond with STRICT JSON ONLY matching this exact schema (no extra keys):",
           JSON.stringify(
@@ -2079,7 +2079,15 @@ export class HarnessRunner {
               floor_guard: { status: "pass | fail | unchecked", exit_code: 0, notes: [] },
               human_summary: "2-3 коротких предложения по-русски для владельца: что изменилось и как проверить",
               user_visible_changes: true,
-              check_path: "/optional/path/to/check"
+              check_path: "/optional/path/to/check",
+              check_steps: [
+                {
+                  title: "Короткое название проверки",
+                  path: "/optional/path",
+                  instruction: "Что открыть и нажать на стенде",
+                  expected: "Что должно получиться на экране"
+                }
+              ]
             },
             null,
             2

@@ -3,10 +3,12 @@ import {
   isPremergeGreen,
   isSelfImprovePackage,
   type PackageRunStatus,
+  type PremergeCheckStep,
   type PremergeVerdict,
   type ProviderHealthStatus,
   type SystemIncidentStatus
 } from "@shipqueue/contracts";
+import type { AdminPackageItemDto, AdminProjectOverviewDto } from "../../lib/admin-service";
 
 export const INCIDENT_STATUS_LABELS_RU: Record<SystemIncidentStatus, string> = {
   open: "Открыт",
@@ -367,4 +369,173 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} Б`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КБ`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} МБ`;
+}
+
+export type ChecklistItemState = "pending" | "ok" | "issue";
+
+export interface ChecklistReviewItem {
+  title: string;
+  path?: string | null;
+  state: ChecklistItemState;
+  note: string;
+}
+
+export interface OwnerActionItem {
+  project: AdminProjectOverviewDto;
+  pkg: AdminPackageItemDto;
+  status: PackageRunStatus;
+  priority: number;
+  hint: string;
+}
+
+const OWNER_ACTION_PRIORITY: Partial<Record<PackageRunStatus, { priority: number; hint: string }>> = {
+  AWAITING_ACCEPTANCE: {
+    priority: 1,
+    hint: "Проверь по чек-листу на стенде и выбери «В прод» или отметь правки"
+  },
+  AWAITING_OWNER_INPUT: {
+    priority: 2,
+    hint: "Аудит ждёт твоего ответа на вопрос, чтобы продолжить работу"
+  },
+  AWAITING_OWNER_MIGRATION: {
+    priority: 3,
+    hint: "Подтверди применение безопасных SQL-миграций перед выкатом"
+  },
+  DEPLOY_UNKNOWN: {
+    priority: 4,
+    hint: "Статус прод-выката неясен - проверь прод и зафиксируй итог или откат"
+  },
+  BLOCKED: {
+    priority: 5,
+    hint: "Автопроверка остановила пакет - посмотри причину или нажми «Повторить»"
+  },
+  CONFLICT_BLOCKED: {
+    priority: 6,
+    hint: "Конфликт с новыми правками в main - нужен разбор перед продолжением"
+  },
+  PAUSED_RECOVERY: {
+    priority: 7,
+    hint: "Прервано при перезапуске сервера - нажми «Возобновить» для продолжения"
+  },
+  PAUSED_BUDGET: {
+    priority: 8,
+    hint: "Остановлено по лимиту бюджета - нажми «Возобновить» для нового цикла"
+  }
+};
+
+export function resolveAdminStageUrl(
+  stageUrl: string | null | undefined,
+  relPath?: string | null
+): string | null {
+  const base = (stageUrl ?? "").trim();
+  if (!base) return null;
+  let parsedBase: URL;
+  try {
+    parsedBase = new URL(base);
+  } catch {
+    return null;
+  }
+  if (parsedBase.protocol !== "http:" && parsedBase.protocol !== "https:") {
+    return null;
+  }
+  const rel = (relPath ?? "").trim();
+  if (!rel || !rel.startsWith("/") || /\s/.test(rel)) {
+    return parsedBase.toString().replace(/\/$/, "") === parsedBase.origin
+      ? base
+      : parsedBase.toString();
+  }
+  try {
+    const joined = new URL(rel, parsedBase.origin);
+    if (joined.origin !== parsedBase.origin) return base;
+    return joined.toString();
+  } catch {
+    return base;
+  }
+}
+
+export function deriveChecklistSteps(
+  verdict: PremergeVerdict | null | undefined,
+  fallbackTitle: string
+): PremergeCheckStep[] {
+  if (!verdict) return [];
+  if (Array.isArray(verdict.check_steps) && verdict.check_steps.length > 0) {
+    return verdict.check_steps;
+  }
+  const summary = verdict.human_summary?.trim();
+  if (summary) {
+    return [
+      {
+        title: fallbackTitle,
+        path: verdict.check_path ?? null,
+        instruction: summary,
+        expected: "Изменения работают как описано без ошибок на экране"
+      }
+    ];
+  }
+  return [];
+}
+
+export function buildChecklistRevisionComment(
+  items: readonly ChecklistReviewItem[],
+  generalNote: string
+): string {
+  const issues = items.filter((item) => item.state === "issue");
+  const trimmedGeneral = generalNote.trim();
+  if (issues.length === 0 && !trimmedGeneral) {
+    return "";
+  }
+
+  const lines: string[] = [];
+  if (issues.length > 0) {
+    lines.push("Замечания приёмки по чек-листу:");
+    issues.forEach((item, idx) => {
+      const pathPart = item.path ? ` (${item.path})` : "";
+      const note =
+        item.note.trim() || "Требуется доработка (отмечено как проблема на приёмке)";
+      lines.push(`${idx + 1}. [${item.title}]${pathPart}: ${note}`);
+    });
+  }
+  if (trimmedGeneral) {
+    if (lines.length > 0) lines.push("");
+    lines.push(`Общий комментарий: ${trimmedGeneral}`);
+  }
+  return lines.join("\n");
+}
+
+export function collectOwnerActionItems(
+  projects: readonly AdminProjectOverviewDto[]
+): OwnerActionItem[] {
+  const items: OwnerActionItem[] = [];
+  for (const project of projects) {
+    for (const pkg of project.packages) {
+      const status = pkg.latest_run?.status ?? pkg.status;
+      const meta = OWNER_ACTION_PRIORITY[status];
+      if (!meta) continue;
+      items.push({
+        project,
+        pkg,
+        status,
+        priority: meta.priority,
+        hint: meta.hint
+      });
+    }
+  }
+  return items.sort((a, b) => a.priority - b.priority);
+}
+
+export function selectDefaultPackageForOwner(
+  projects: readonly AdminProjectOverviewDto[]
+): { projectId: string | null; packageId: string | null } {
+  const waiting = collectOwnerActionItems(projects);
+  if (waiting.length > 0) {
+    return {
+      projectId: waiting[0]!.project.id,
+      packageId: waiting[0]!.pkg.id
+    };
+  }
+  const firstProj = projects[0] ?? null;
+  return {
+    projectId: firstProj?.id ?? null,
+    packageId: firstProj?.packages[0]?.id ?? null
+  };
 }

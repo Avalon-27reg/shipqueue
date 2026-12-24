@@ -319,8 +319,16 @@ export function buildAcceptanceBrief(
       `Гейты: Регрессия ${shortGateMark(input.premergeVerdict.regression.status)} · Побочки ${shortGateMark(input.premergeVerdict.side_effects.status)} · Риски ${shortGateMark(input.premergeVerdict.think_ahead.status)} · Совместимость ${shortGateMark(input.premergeVerdict.compatibility.status)} · Планка ${fgMark}`,
       `Риски: ${risks.length > 0 ? risks.join("; ") : "нет особых рисков"}`
     ];
+    const checkSteps = input.premergeVerdict.check_steps ?? [];
+    if (checkSteps.length > 0) {
+      lines.push("", "Чек-лист проверки:");
+      checkSteps.slice(0, 5).forEach((step, idx) => {
+        const suffix = step.path ? ` (${step.path})` : "";
+        lines.push(`${idx + 1}. ${step.title}${suffix} - ${step.expected}`);
+      });
+    }
     if (adminUrl) {
-      lines.push(`Детали PREMERGE и скриншоты: ${adminUrl}`);
+      lines.push(`Интерактивный чек-лист и детали: ${adminUrl}`);
     }
   } else {
     lines = [

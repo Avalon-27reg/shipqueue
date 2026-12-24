@@ -35,6 +35,21 @@ export const floorGuardVerdictSchema = z
     }
   });
 
+export const premergeCheckStepSchema = z
+  .object({
+    title: z.string().trim().min(1).max(140),
+    path: z
+      .string()
+      .trim()
+      .regex(/^\/[^\s]*$/, "path must be a relative path starting with /")
+      .max(200)
+      .nullable()
+      .optional(),
+    instruction: z.string().trim().min(1).max(400),
+    expected: z.string().trim().min(1).max(400)
+  })
+  .strict();
+
 export const premergeVerdictSchema = z
   .object({
     regression: premergeCheckItemSchema,
@@ -50,12 +65,14 @@ export const premergeVerdictSchema = z
       .regex(/^\/[^\s]*$/, "check_path must be a relative path starting with /")
       .max(200)
       .nullable()
-      .optional()
+      .optional(),
+    check_steps: z.array(premergeCheckStepSchema).max(8).optional()
   })
   .strict();
 
 export type PremergeItemStatus = z.infer<typeof premergeItemStatusSchema>;
 export type PremergeCheckItem = z.infer<typeof premergeCheckItemSchema>;
+export type PremergeCheckStep = z.infer<typeof premergeCheckStepSchema>;
 export type FloorGuardVerdict = z.infer<typeof floorGuardVerdictSchema>;
 export type PremergeVerdict = z.infer<typeof premergeVerdictSchema>;
 

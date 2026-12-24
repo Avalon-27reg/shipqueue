@@ -1,9 +1,11 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { PremergeVerdict, PublicRunArtifactDto } from "@shipqueue/contracts";
 import type { AdminPackageItemDto } from "../../lib/admin-service";
 import {
+  buildChecklistRevisionComment,
+  deriveChecklistSteps,
   formatBytes,
   formatDurationMs,
   formatShortSha,
@@ -11,7 +13,10 @@ import {
   formatTokenCount,
   getAvailableRunActions,
   getStatusBadgeClasses,
-  STATUS_LABELS_RU
+  resolveAdminStageUrl,
+  STATUS_LABELS_RU,
+  type ChecklistItemState,
+  type ChecklistReviewItem
 } from "./admin-format";
 
 interface PendingDestructiveConfirm {
@@ -23,6 +28,7 @@ interface PendingDestructiveConfirm {
 
 interface AdminRunDetailProps {
   pkg: AdminPackageItemDto;
+  projectName?: string;
   projectSlug: string;
   csrfToken: string;
   onActionCompleted: () => Promise<void>;
@@ -41,16 +47,6 @@ function verdictLabel(status: string): string {
   return "Не проверено";
 }
 
-function isSafeHttpUrl(raw: string | null | undefined): boolean {
-  if (!raw) return false;
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
 function renderVerdictRows(verdict: PremergeVerdict) {
   return [
     { key: "regression", title: "Регрессия", item: verdict.regression },
@@ -62,16 +58,25 @@ function renderVerdictRows(verdict: PremergeVerdict) {
 
 export function AdminRunDetail({
   pkg,
+  projectName,
   projectSlug,
   csrfToken,
   onActionCompleted,
   onAuthExpired
 }: AdminRunDetailProps) {
   const run = pkg.latest_run;
+  const verdict = run?.premerge_verdict_json ?? null;
+  const checklistSteps = useMemo(
+    () => deriveChecklistSteps(verdict, pkg.title),
+    [verdict, pkg.title]
+  );
+
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
-  const [revisionComment, setRevisionComment] = useState("");
+  const [stepStates, setStepStates] = useState<Record<number, ChecklistItemState>>({});
+  const [stepNotes, setStepNotes] = useState<Record<number, string>>({});
+  const [generalRevisionNote, setGeneralRevisionNote] = useState("");
   const [ownerInputReply, setOwnerInputReply] = useState("");
   const [pendingConfirm, setPendingConfirm] = useState<PendingDestructiveConfirm | null>(null);
   const [lightboxArtifact, setLightboxArtifact] = useState<PublicRunArtifactDto | null>(null);
@@ -80,7 +85,34 @@ export function AdminRunDetail({
     setActionError(null);
     setActionSuccess(null);
     setPendingConfirm(null);
-  }, [pkg.id, run?.id]);
+    setStepStates({});
+    setStepNotes({});
+    setGeneralRevisionNote("");
+  }, [pkg.id, run?.id, run?.head_commit_sha]);
+
+  const checklistReviewItems: ChecklistReviewItem[] = useMemo(
+    () =>
+      checklistSteps.map((step, idx) => ({
+        title: step.title,
+        path: step.path ?? null,
+        state: stepStates[idx] ?? "pending",
+        note: stepNotes[idx] ?? ""
+      })),
+    [checklistSteps, stepStates, stepNotes]
+  );
+
+  const issueCount = useMemo(
+    () => checklistReviewItems.filter((item) => item.state === "issue").length,
+    [checklistReviewItems]
+  );
+  const okCount = useMemo(
+    () => checklistReviewItems.filter((item) => item.state === "ok").length,
+    [checklistReviewItems]
+  );
+  const compiledRevisionComment = useMemo(
+    () => buildChecklistRevisionComment(checklistReviewItems, generalRevisionNote),
+    [checklistReviewItems, generalRevisionNote]
+  );
 
   async function submitDecision(
     action: string,
@@ -119,7 +151,11 @@ export function AdminRunDetail({
         expires_at?: string;
       };
 
-      if (res.status === 409 && data.code === "DESTRUCTIVE_CONFIRMATION_REQUIRED" && data.confirm_nonce) {
+      if (
+        res.status === 409 &&
+        data.code === "DESTRUCTIVE_CONFIRMATION_REQUIRED" &&
+        data.confirm_nonce
+      ) {
         setPendingConfirm({
           runId: run.id,
           commitSha: String(extra.expected_commit_sha ?? run.head_commit_sha ?? ""),
@@ -127,7 +163,7 @@ export function AdminRunDetail({
           expiresAt: data.expires_at ?? ""
         });
         setActionError(
-          "Пакет помечен как необратимое изменение (destructive_gate). Подтвердите выкат вторым шагом."
+          "Пакет помечен как необратимое изменение. Подтвердите выкат вторым шагом ниже."
         );
         return;
       }
@@ -138,7 +174,11 @@ export function AdminRunDetail({
       }
 
       setPendingConfirm(null);
-      if (action === "request_revision") setRevisionComment("");
+      if (action === "request_revision") {
+        setStepStates({});
+        setStepNotes({});
+        setGeneralRevisionNote("");
+      }
       if (action === "submit_owner_input") setOwnerInputReply("");
       setActionSuccess(successText ?? "Решение применено");
       await onActionCompleted();
@@ -164,14 +204,24 @@ export function AdminRunDetail({
     canCancel
   } = getAvailableRunActions(run, { projectSlug, packageKey: pkg.key });
 
+  const primaryStageUrl = resolveAdminStageUrl(run?.stage_url, verdict?.check_path ?? null);
+  const passedVerdictCount = verdict
+    ? renderVerdictRows(verdict).filter((r) => r.item.status === "pass").length
+    : 0;
+
   return (
     <section
+      id="owner-package-desk"
       aria-label="Детали выбранного пакета"
       className="rounded-xl border border-[#E5E2DC] bg-[#FFFFFF] p-6"
     >
+      {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#E5E2DC] pb-4">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
+            {projectName ? (
+              <span className="text-xs font-medium text-[#6B6862]">{projectName}</span>
+            ) : null}
             <span className="font-mono-tabular rounded border border-[#E5E2DC] bg-[#FAF9F7] px-2 py-0.5 text-xs text-[#6B6862]">
               {pkg.key}
             </span>
@@ -193,37 +243,28 @@ export function AdminRunDetail({
               </span>
             ) : null}
           </div>
-          <h3 className="mt-2 text-lg font-medium text-[#1A1918]">{pkg.title}</h3>
-          <p className="mt-1 font-mono-tabular text-xs text-[#6B6862]">{pkg.plan_path}</p>
+          <h3 className="mt-2 text-lg font-medium tracking-[-0.01em] text-[#1A1918]">
+            {pkg.title}
+          </h3>
         </div>
 
-        {run ? (
-          <dl className="grid grid-cols-2 gap-x-6 gap-y-1.5 text-xs sm:grid-cols-4">
-            <div>
-              <dt className="text-[#8C8880]">Попытка / правки</dt>
-              <dd className="font-mono-tabular text-[#1A1918]">
-                #{run.attempt_no} / rev {run.revision_no}
-              </dd>
-            </div>
-            <div>
-              <dt className="text-[#8C8880]">Пул / модель</dt>
-              <dd className="font-mono-tabular text-[#1A1918]">
-                {run.active_pool_id ?? "—"}
-                {run.active_model ? ` · ${run.active_model}` : ""}
-              </dd>
-            </div>
-            <div>
-              <dt className="text-[#8C8880]">Уровень</dt>
-              <dd className="font-mono-tabular text-[#1A1918]">{run.tier ?? "standard"}</dd>
-            </div>
-            <div>
-              <dt className="text-[#8C8880]">Коммит HEAD</dt>
-              <dd className="font-mono-tabular text-[#1A1918]">
-                {formatShortSha(run.head_commit_sha)}
-              </dd>
-            </div>
-          </dl>
-        ) : null}
+        <div className="flex flex-wrap items-center gap-2">
+          {primaryStageUrl ? (
+            <a
+              href={primaryStageUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#1A1918] bg-[#FFFFFF] px-3.5 py-2 text-xs font-medium text-[#1A1918] transition-colors hover:bg-[#FAF9F7]"
+            >
+              Открыть стенд
+            </a>
+          ) : null}
+          {run?.head_commit_sha ? (
+            <span className="font-mono-tabular rounded-md border border-[#E5E2DC] bg-[#FAF9F7] px-2.5 py-2 text-xs text-[#6B6862]">
+              {formatShortSha(run.head_commit_sha)}
+            </span>
+          ) : null}
+        </div>
       </div>
 
       {!run ? (
@@ -232,189 +273,154 @@ export function AdminRunDetail({
         </p>
       ) : (
         <div className="mt-5 space-y-6">
-          {/* Phase timeline */}
-          <div>
-            <h4 className="text-sm font-medium text-[#1A1918]">Таймлайн фаз</h4>
-            {run.phases.length === 0 ? (
-              <p className="mt-2 text-sm text-[#6B6862]">Фазы ещё не зафиксированы.</p>
-            ) : (
-              <div className="mt-2 overflow-x-auto rounded-lg border border-[#E5E2DC]">
-                <table className="w-full border-collapse text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-[#E5E2DC] bg-[#FAF9F7] text-[#6B6862]">
-                      <th className="px-3 py-2 font-medium">№</th>
-                      <th className="px-3 py-2 font-medium">Фаза</th>
-                      <th className="px-3 py-2 font-medium">Статус</th>
-                      <th className="px-3 py-2 font-medium">Модель</th>
-                      <th className="px-3 py-2 text-right font-medium">Время</th>
-                      <th className="px-3 py-2 text-right font-medium">Вход. токены</th>
-                      <th className="px-3 py-2 text-right font-medium">Выход. токены</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#E5E2DC]">
-                    {run.phases.map((phase) => (
-                      <tr key={phase.id} className="bg-[#FFFFFF]">
-                        <td className="font-mono-tabular px-3 py-2 text-[#6B6862]">
-                          {phase.phase_index}
-                        </td>
-                        <td className="px-3 py-2 text-[#1A1918]">{phase.title}</td>
-                        <td className="px-3 py-2 text-[#6B6862]">{phase.status}</td>
-                        <td className="font-mono-tabular px-3 py-2 text-[#6B6862]">
-                          {phase.executor_model ?? "—"}
-                        </td>
-                        <td className="font-mono-tabular px-3 py-2 text-right text-[#1A1918]">
-                          {formatDurationMs(phase.duration_ms)}
-                        </td>
-                        <td className="font-mono-tabular px-3 py-2 text-right text-[#1A1918]">
-                          {formatTokenCount(phase.input_tokens)}
-                        </td>
-                        <td className="font-mono-tabular px-3 py-2 text-right text-[#1A1918]">
-                          {formatTokenCount(phase.output_tokens)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
+          {/* Action feedback banners */}
+          {actionError ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-[#F0C8CA] bg-[#FDEBEC] px-4 py-3 text-xs text-[#9F2F2D]"
+            >
+              {actionError}
+            </div>
+          ) : null}
+          {actionSuccess ? (
+            <div
+              role="status"
+              className="rounded-lg border border-[#CFE1CD] bg-[#EDF3EC] px-4 py-3 text-xs text-[#2E5A32]"
+            >
+              {actionSuccess}
+            </div>
+          ) : null}
 
-          {/* Acceptance Brief & Artifacts */}
-          {run.stage_url || run.premerge_verdict_json || run.artifacts.length > 0 ? (
-            <div className="rounded-lg border border-[#E5E2DC] bg-[#FAF9F7] p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h4 className="text-sm font-medium text-[#1A1918]">
-                  Бриф приёмки и проверки премержа
-                </h4>
-                {run.stage_url ? (
-                  isSafeHttpUrl(run.stage_url) ? (
-                    <a
-                      href={run.stage_url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1.5 rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#1A1918] transition-colors hover:border-[#1A1918]"
-                    >
-                      Открыть стенд
-                      <span className="font-mono-tabular text-[#6B6862]">{run.stage_url}</span>
-                    </a>
-                  ) : (
-                    <span className="inline-flex items-center gap-1.5 rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-1.5 font-mono-tabular text-xs text-[#6B6862]">
-                      {run.stage_url}
-                    </span>
-                  )
-                ) : null}
-              </div>
-
-              {run.stage_verified_sha ? (
-                <p className="mt-2 font-mono-tabular text-xs text-[#6B6862]">
-                  Проверенный коммит стенда: {formatShortSha(run.stage_verified_sha)}
-                </p>
-              ) : null}
-
-              {run.premerge_verdict_json ? (
-                <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                  {renderVerdictRows(run.premerge_verdict_json).map((row) => (
-                    <div
-                      key={row.key}
-                      className="rounded-md border border-[#E5E2DC] bg-[#FFFFFF] p-3"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-[#1A1918]">{row.title}</span>
-                        <span
-                          className={`rounded border px-1.5 py-0.5 text-[11px] font-medium ${verdictBadgeClasses(
-                            row.item.status
-                          )}`}
-                        >
-                          {verdictLabel(row.item.status)}
-                        </span>
-                      </div>
-                      <p className="mt-1.5 text-xs text-[#6B6862]">{row.item.evidence}</p>
-                    </div>
-                  ))}
-                  <div className="rounded-md border border-[#E5E2DC] bg-[#FFFFFF] p-3 sm:col-span-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-[#1A1918]">
-                        Планка качества (floor_guard)
-                      </span>
-                      <span
-                        className={`rounded border px-1.5 py-0.5 text-[11px] font-medium ${verdictBadgeClasses(
-                          run.premerge_verdict_json.floor_guard.status
-                        )}`}
-                      >
-                        {verdictLabel(run.premerge_verdict_json.floor_guard.status)} · exit{" "}
-                        {run.premerge_verdict_json.floor_guard.exit_code}
-                      </span>
-                    </div>
-                    {run.premerge_verdict_json.floor_guard.notes?.length ? (
-                      <p className="mt-1 text-xs text-[#6B6862]">
-                        {run.premerge_verdict_json.floor_guard.notes.join("; ")}
-                      </p>
-                    ) : null}
-                  </div>
+          {/* 1. Interactive Acceptance Checklist & Human Summary */}
+          {verdict?.human_summary || checklistSteps.length > 0 ? (
+            <div className="space-y-4">
+              {verdict?.human_summary ? (
+                <div className="rounded-lg border border-[#E5E2DC] bg-[#FAF9F7] p-4">
+                  <p className="text-xs font-medium text-[#6B6862]">Что изменилось</p>
+                  <p className="mt-1.5 text-sm leading-relaxed text-[#1A1918]">
+                    {verdict.human_summary}
+                  </p>
                 </div>
               ) : null}
 
-              {run.artifacts.length > 0 ? (
-                <div className="mt-4">
-                  <p className="text-xs font-medium text-[#1A1918]">Скриншоты стенда</p>
-                  <div className="mt-2 grid gap-3 sm:grid-cols-2">
-                    {run.artifacts.map((art) => (
-                      <div
-                        key={art.id}
-                        className="overflow-hidden rounded-lg border border-[#E5E2DC] bg-[#FFFFFF]"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => setLightboxArtifact(art)}
-                          className="block w-full text-left focus:outline-none focus:ring-2 focus:ring-[#1A1918]"
-                        >
-                          <div className="flex items-center justify-between border-b border-[#E5E2DC] px-3 py-2 text-xs text-[#6B6862]">
-                            <span>
-                              {art.kind === "screenshot_desktop" ? "Десктоп" : "Мобильная версия"}
-                            </span>
-                            <span className="font-mono-tabular">
-                              {formatBytes(art.size_bytes)} · {formatTimeShort(art.created_at)}
-                            </span>
+              {checklistSteps.length > 0 ? (
+                <div className="space-y-3" data-acceptance-checklist>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="text-sm font-medium text-[#1A1918]">Чек-лист приёмки</h4>
+                    <span className="font-mono-tabular text-xs text-[#6B6862]">
+                      Проверено: {okCount}/{checklistSteps.length}
+                      {issueCount > 0 ? ` · Замечаний: ${issueCount}` : ""}
+                    </span>
+                  </div>
+
+                  <div className="divide-y divide-[#E5E2DC] rounded-lg border border-[#E5E2DC] bg-[#FFFFFF]">
+                    {checklistSteps.map((step, idx) => {
+                      const state = stepStates[idx] ?? "pending";
+                      const note = stepNotes[idx] ?? "";
+                      const stepUrl = resolveAdminStageUrl(run.stage_url, step.path ?? null);
+
+                      return (
+                        <div key={`${step.title}-${idx}`} className="p-4">
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono-tabular text-xs text-[#8C8880]">
+                                  {String(idx + 1).padStart(2, "0")}
+                                </span>
+                                <span className="text-sm font-medium text-[#1A1918]">
+                                  {step.title}
+                                </span>
+                                {step.path ? (
+                                  <span className="font-mono-tabular text-xs text-[#8C8880]">
+                                    {step.path}
+                                  </span>
+                                ) : null}
+                              </div>
+                              <p className="mt-2 text-xs leading-relaxed text-[#1A1918]">
+                                <span className="font-medium text-[#6B6862]">Что сделать: </span>
+                                {step.instruction}
+                              </p>
+                              <p className="mt-1 text-xs leading-relaxed text-[#6B6862]">
+                                <span className="font-medium text-[#6B6862]">Ожидается: </span>
+                                {step.expected}
+                              </p>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2">
+                              {stepUrl ? (
+                                <a
+                                  href={stepUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="rounded-md border border-[#E5E2DC] bg-[#FAF9F7] px-2.5 py-1.5 text-xs font-medium text-[#1A1918] transition-colors hover:border-[#1A1918]"
+                                >
+                                  Открыть экран
+                                </a>
+                              ) : null}
+                              {canRequestRevision ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setStepStates((prev) => ({
+                                        ...prev,
+                                        [idx]: prev[idx] === "ok" ? "pending" : "ok"
+                                      }))
+                                    }
+                                    className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                                      state === "ok"
+                                        ? "border-[#CFE1CD] bg-[#EDF3EC] text-[#2E5A32]"
+                                        : "border-[#E5E2DC] bg-[#FFFFFF] text-[#1A1918] hover:border-[#1A1918]"
+                                    }`}
+                                  >
+                                    ОК
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setStepStates((prev) => ({
+                                        ...prev,
+                                        [idx]: prev[idx] === "issue" ? "pending" : "issue"
+                                      }))
+                                    }
+                                    className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                                      state === "issue"
+                                        ? "border-[#F0C8CA] bg-[#FDEBEC] text-[#9F2F2D]"
+                                        : "border-[#E5E2DC] bg-[#FFFFFF] text-[#1A1918] hover:border-[#9F2F2D]"
+                                    }`}
+                                  >
+                                    Есть проблема
+                                  </button>
+                                </>
+                              ) : null}
+                            </div>
                           </div>
-                          <img
-                            src={`/api/admin/artifacts/${art.id}`}
-                            alt={
-                              art.kind === "screenshot_desktop"
-                                ? "Скриншот стенда (десктоп)"
-                                : "Скриншот стенда (мобильный)"
-                            }
-                            data-artifact-id={art.id}
-                            className="max-h-56 w-full object-contain bg-[#FAF9F7] p-2"
-                          />
-                        </button>
-                      </div>
-                    ))}
+
+                          {state === "issue" && canRequestRevision ? (
+                            <div className="mt-3">
+                              <textarea
+                                rows={2}
+                                value={note}
+                                onChange={(e) =>
+                                  setStepNotes((prev) => ({ ...prev, [idx]: e.target.value }))
+                                }
+                                placeholder="Опишите, что работает не так - этот пункт автоматически уйдёт агенту в правки"
+                                className="w-full rounded-md border border-[#F0C8CA] bg-[#FAF9F7] px-3 py-2 text-xs text-[#1A1918] outline-none focus:border-[#9F2F2D]"
+                              />
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               ) : null}
             </div>
           ) : null}
 
-          {/* Owner Decisions */}
-          <div className="border-t border-[#E5E2DC] pt-4">
-            <h4 className="text-sm font-medium text-[#1A1918]">Решения владельца</h4>
-
-            {actionError ? (
-              <div
-                role="alert"
-                className="mt-3 rounded-lg border border-[#F0C8CA] bg-[#FDEBEC] px-3.5 py-2.5 text-xs text-[#9F2F2D]"
-              >
-                {actionError}
-              </div>
-            ) : null}
-            {actionSuccess ? (
-              <div
-                role="status"
-                className="mt-3 rounded-lg border border-[#CFE1CD] bg-[#EDF3EC] px-3.5 py-2.5 text-xs text-[#2E5A32]"
-              >
-                {actionSuccess}
-              </div>
-            ) : null}
+          {/* 2. Owner Decision Bar (right after checklist, zero buried scroll) */}
+          <div className="rounded-lg border border-[#E5E2DC] bg-[#FAF9F7]/70 p-4">
+            <h4 className="text-sm font-medium text-[#1A1918]">Решение владельца</h4>
 
             {/* 2-step confirmation panel for destructive_gate */}
             {pendingConfirm && pendingConfirm.runId === run.id ? (
@@ -423,7 +429,7 @@ export function AdminRunDetail({
                   Подтверждение необратимого выката в прод (шаг 2 из 2)
                 </p>
                 <p className="mt-1 font-mono-tabular text-xs text-[#6B6862]">
-                  Коммит: {formatShortSha(pendingConfirm.commitSha)} · Одноразовый код действует до{" "}
+                  Коммит: {formatShortSha(pendingConfirm.commitSha)} · Код действует до{" "}
                   {formatTimeShort(pendingConfirm.expiresAt)}
                 </p>
                 <div className="mt-3 flex flex-wrap gap-2">
@@ -490,43 +496,27 @@ export function AdminRunDetail({
               </div>
             ) : null}
 
-            {/* Revision request box */}
+            {/* General revision note (combines with checklist issues automatically) */}
             {canRequestRevision ? (
-              <div className="mt-3 rounded-lg border border-[#E5E2DC] bg-[#FAF9F7] p-3.5">
+              <div className="mt-3">
                 <label
                   htmlFor="revision-comment-textarea"
-                  className="block text-xs font-medium text-[#1A1918]"
+                  className="block text-xs text-[#6B6862]"
                 >
-                  Комментарий к правкам
+                  Общий комментарий к правкам (необязательно, объединяется с пунктами чек-листа)
                 </label>
-                <div className="mt-1.5 flex flex-col gap-2 sm:flex-row">
-                  <input
-                    id="revision-comment-textarea"
-                    type="text"
-                    value={revisionComment}
-                    onChange={(e) => setRevisionComment(e.target.value)}
-                    placeholder="Опишите, что нужно поправить на стенде"
-                    className="flex-1 rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-2 text-xs text-[#1A1918] outline-none focus:border-[#1A1918]"
-                  />
-                  <button
-                    type="button"
-                    disabled={busyAction !== null || !revisionComment.trim()}
-                    onClick={() =>
-                      submitDecision(
-                        "request_revision",
-                        { comment: revisionComment.trim() },
-                        "Пакет отправлен на доработку"
-                      )
-                    }
-                    className="rounded-md border border-[#1A1918] bg-[#FFFFFF] px-3.5 py-2 text-xs font-medium text-[#1A1918] transition-colors hover:bg-[#1A1918] hover:text-[#FFFFFF] disabled:opacity-50"
-                  >
-                    Есть правки
-                  </button>
-                </div>
+                <input
+                  id="revision-comment-textarea"
+                  type="text"
+                  value={generalRevisionNote}
+                  onChange={(e) => setGeneralRevisionNote(e.target.value)}
+                  placeholder="Если нашли что поправить помимо пунктов выше, напишите сюда"
+                  className="mt-1.5 w-full rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-2 text-xs text-[#1A1918] outline-none focus:border-[#1A1918]"
+                />
               </div>
             ) : null}
 
-            <div className="mt-3 flex flex-wrap gap-2">
+            <div className="mt-4 flex flex-wrap items-center gap-2">
               {canShip ? (
                 <button
                   type="button"
@@ -538,9 +528,28 @@ export function AdminRunDetail({
                       "Выкат в прод поставлен в работу"
                     )
                   }
-                  className="rounded-md bg-[#1A1918] px-3.5 py-2 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#33312E] disabled:opacity-50"
+                  className="rounded-md bg-[#1A1918] px-4 py-2 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#33312E] disabled:opacity-50"
                 >
                   В прод
+                </button>
+              ) : null}
+
+              {canRequestRevision ? (
+                <button
+                  type="button"
+                  disabled={busyAction !== null || !compiledRevisionComment}
+                  onClick={() =>
+                    submitDecision(
+                      "request_revision",
+                      { comment: compiledRevisionComment },
+                      "Правки по чек-листу отправлены агенту в работу"
+                    )
+                  }
+                  className="rounded-md border border-[#1A1918] bg-[#FFFFFF] px-3.5 py-2 text-xs font-medium text-[#1A1918] transition-colors hover:bg-[#1A1918] hover:text-[#FFFFFF] disabled:border-[#E5E2DC] disabled:text-[#8C8880] disabled:hover:bg-[#FFFFFF]"
+                >
+                  {issueCount > 0
+                    ? `Отправить правки в работу (${issueCount})`
+                    : "Отправить правки в работу"}
                 </button>
               ) : null}
 
@@ -549,11 +558,7 @@ export function AdminRunDetail({
                   type="button"
                   disabled={busyAction !== null}
                   onClick={() =>
-                    submitDecision(
-                      "apply_expand_migrations",
-                      {},
-                      "Expand-миграции разрешены"
-                    )
+                    submitDecision("apply_expand_migrations", {}, "Expand-миграции разрешены")
                   }
                   className="rounded-md bg-[#1A1918] px-3.5 py-2 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#33312E] disabled:opacity-50"
                 >
@@ -574,18 +579,7 @@ export function AdminRunDetail({
                   }
                   className="rounded-md bg-[#1A1918] px-3.5 py-2 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#33312E] disabled:opacity-50"
                 >
-                  Одобрить защищённые пути
-                </button>
-              ) : null}
-
-              {canPause ? (
-                <button
-                  type="button"
-                  disabled={busyAction !== null}
-                  onClick={() => submitDecision("pause", {}, "Запуск поставлен на паузу")}
-                  className="rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-2 text-xs font-medium text-[#1A1918] transition-colors hover:border-[#1A1918] disabled:opacity-50"
-                >
-                  Пауза
+                  Одобрить защищённые файлы
                 </button>
               ) : null}
 
@@ -594,7 +588,7 @@ export function AdminRunDetail({
                   type="button"
                   disabled={busyAction !== null}
                   onClick={() => submitDecision("resume", {}, "Запуск возобновлён")}
-                  className="rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-2 text-xs font-medium text-[#1A1918] transition-colors hover:border-[#1A1918] disabled:opacity-50"
+                  className="rounded-md bg-[#1A1918] px-3.5 py-2 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#33312E] disabled:opacity-50"
                 >
                   Возобновить
                 </button>
@@ -607,7 +601,7 @@ export function AdminRunDetail({
                   onClick={() => submitDecision("retry", {}, "Запуск возвращён в повтор")}
                   className="rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-2 text-xs font-medium text-[#1A1918] transition-colors hover:border-[#1A1918] disabled:opacity-50"
                 >
-                  Повторить
+                  Повторить шаг
                 </button>
               ) : null}
 
@@ -648,6 +642,17 @@ export function AdminRunDetail({
                 </button>
               ) : null}
 
+              {canPause ? (
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => submitDecision("pause", {}, "Запуск поставлен на паузу")}
+                  className="rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-2 text-xs font-medium text-[#1A1918] transition-colors hover:border-[#1A1918] disabled:opacity-50"
+                >
+                  Пауза
+                </button>
+              ) : null}
+
               {canCancel ? (
                 <button
                   type="button"
@@ -660,6 +665,173 @@ export function AdminRunDetail({
               ) : null}
             </div>
           </div>
+
+          {/* 3. Screenshots (only when attached) */}
+          {run.artifacts.length > 0 ? (
+            <div>
+              <h4 className="text-xs font-medium text-[#6B6862]">Скриншоты стенда</h4>
+              <div className="mt-2 grid gap-3 sm:grid-cols-2">
+                {run.artifacts.map((art) => (
+                  <div
+                    key={art.id}
+                    className="overflow-hidden rounded-lg border border-[#E5E2DC] bg-[#FFFFFF]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setLightboxArtifact(art)}
+                      className="block w-full text-left focus:outline-none focus:ring-2 focus:ring-[#1A1918]"
+                    >
+                      <div className="flex items-center justify-between border-b border-[#E5E2DC] px-3 py-2 text-xs text-[#6B6862]">
+                        <span>
+                          {art.kind === "screenshot_desktop" ? "Десктоп" : "Мобильная версия"}
+                        </span>
+                        <span className="font-mono-tabular">
+                          {formatBytes(art.size_bytes)} · {formatTimeShort(art.created_at)}
+                        </span>
+                      </div>
+                      <img
+                        src={`/api/admin/artifacts/${art.id}`}
+                        alt={
+                          art.kind === "screenshot_desktop"
+                            ? "Скриншот стенда (десктоп)"
+                            : "Скриншот стенда (мобильный)"
+                        }
+                        data-artifact-id={art.id}
+                        className="max-h-56 w-full bg-[#FAF9F7] object-contain p-2"
+                      />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          {/* 4. Collapsed Technical Details (PREMERGE evidence + Phase timeline + metadata) */}
+          <details className="rounded-lg border border-[#E5E2DC] bg-[#FAF9F7]/50">
+            <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs font-medium text-[#1A1918]">
+              <span>Технические детали: PREMERGE и таймлайн фаз</span>
+              <span className="font-mono-tabular text-[#6B6862]">
+                {verdict
+                  ? `PREMERGE ${passedVerdictCount}/4 · Планка ${verdict.floor_guard.status.toUpperCase()} · `
+                  : ""}
+                Фаз: {run.phases.length} · Попытка #{run.attempt_no}
+              </span>
+            </summary>
+
+            <div className="space-y-5 border-t border-[#E5E2DC] p-4">
+              <dl className="grid grid-cols-2 gap-x-6 gap-y-2 text-xs sm:grid-cols-4">
+                <div>
+                  <dt className="text-[#8C8880]">План</dt>
+                  <dd className="font-mono-tabular truncate text-[#1A1918]">{pkg.plan_path}</dd>
+                </div>
+                <div>
+                  <dt className="text-[#8C8880]">Попытка / правки</dt>
+                  <dd className="font-mono-tabular text-[#1A1918]">
+                    #{run.attempt_no} / rev {run.revision_no}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[#8C8880]">Пул / модель</dt>
+                  <dd className="font-mono-tabular text-[#1A1918]">
+                    {run.active_pool_id ?? "—"}
+                    {run.active_model ? ` · ${run.active_model}` : ""}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[#8C8880]">Коммит стенда</dt>
+                  <dd className="font-mono-tabular text-[#1A1918]">
+                    {formatShortSha(run.stage_verified_sha ?? run.head_commit_sha)}
+                  </dd>
+                </div>
+              </dl>
+
+              {verdict ? (
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {renderVerdictRows(verdict).map((row) => (
+                    <div
+                      key={row.key}
+                      className="rounded-md border border-[#E5E2DC] bg-[#FFFFFF] p-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-[#1A1918]">{row.title}</span>
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[11px] font-medium ${verdictBadgeClasses(
+                            row.item.status
+                          )}`}
+                        >
+                          {verdictLabel(row.item.status)}
+                        </span>
+                      </div>
+                      <p className="mt-1.5 text-xs leading-relaxed text-[#6B6862]">
+                        {row.item.evidence}
+                      </p>
+                    </div>
+                  ))}
+                  <div className="rounded-md border border-[#E5E2DC] bg-[#FFFFFF] p-3 sm:col-span-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-[#1A1918]">
+                        Планка качества (floor_guard)
+                      </span>
+                      <span
+                        className={`rounded border px-1.5 py-0.5 text-[11px] font-medium ${verdictBadgeClasses(
+                          verdict.floor_guard.status
+                        )}`}
+                      >
+                        {verdictLabel(verdict.floor_guard.status)} · exit{" "}
+                        {verdict.floor_guard.exit_code}
+                      </span>
+                    </div>
+                    {verdict.floor_guard.notes?.length ? (
+                      <p className="mt-1 text-xs text-[#6B6862]">
+                        {verdict.floor_guard.notes.join("; ")}
+                      </p>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+
+              {run.phases.length > 0 ? (
+                <div className="overflow-x-auto rounded-lg border border-[#E5E2DC] bg-[#FFFFFF]">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-[#E5E2DC] bg-[#FAF9F7] text-[#6B6862]">
+                        <th className="px-3 py-2 font-medium">№</th>
+                        <th className="px-3 py-2 font-medium">Фаза</th>
+                        <th className="px-3 py-2 font-medium">Статус</th>
+                        <th className="px-3 py-2 font-medium">Модель</th>
+                        <th className="px-3 py-2 text-right font-medium">Время</th>
+                        <th className="px-3 py-2 text-right font-medium">Вход. токены</th>
+                        <th className="px-3 py-2 text-right font-medium">Выход. токены</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E5E2DC]">
+                      {run.phases.map((phase) => (
+                        <tr key={phase.id} className="bg-[#FFFFFF]">
+                          <td className="font-mono-tabular px-3 py-2 text-[#6B6862]">
+                            {phase.phase_index}
+                          </td>
+                          <td className="px-3 py-2 text-[#1A1918]">{phase.title}</td>
+                          <td className="px-3 py-2 text-[#6B6862]">{phase.status}</td>
+                          <td className="font-mono-tabular px-3 py-2 text-[#6B6862]">
+                            {phase.executor_model ?? "—"}
+                          </td>
+                          <td className="font-mono-tabular px-3 py-2 text-right text-[#1A1918]">
+                            {formatDurationMs(phase.duration_ms)}
+                          </td>
+                          <td className="font-mono-tabular px-3 py-2 text-right text-[#1A1918]">
+                            {formatTokenCount(phase.input_tokens)}
+                          </td>
+                          <td className="font-mono-tabular px-3 py-2 text-right text-[#1A1918]">
+                            {formatTokenCount(phase.output_tokens)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : null}
+            </div>
+          </details>
         </div>
       )}
 
