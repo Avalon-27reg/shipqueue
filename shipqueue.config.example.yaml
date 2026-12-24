@@ -2,16 +2,19 @@
 # Place your real config outside any git repo at:
 #   ~/.config/shipqueue/config.yaml   (permissions: 0600)
 #
-# All executable commands, trusted script hashes, and local repository paths
-# live strictly here - never inside the target repo or Contour A database.
+# All executable commands, trusted script hashes, provider pool bindings, and
+# local repository paths live strictly here - never inside the target repo or
+# Contour A database.
 
 api:
   base_url: "http://127.0.0.1:3200"
   runner_name: "local-dev-runner"
   token_env: "SHIPQUEUE_RUNNER_TOKEN"
+  bridge_token_env: "SHIPQUEUE_BRIDGE_TOKEN"
 
 runner:
-  max_concurrent_runs: 1
+  max_concurrent_runs: 2
+  max_concurrent_builds: 1
   min_free_disk_gb: 20
   heartbeat_interval_sec: 20
   lease_ttl_sec: 90
@@ -19,21 +22,100 @@ runner:
   max_revision_rounds: 3
   worktree_root: "$HOME/.cache/shipqueue/worktrees"
   agent_home: "$HOME/.cache/shipqueue/agent-home"
+  # Optional OS-user isolation (see docs/security.md):
+  # sandbox_user: "shipqueue-agent"
 
 telegram:
   bot_token_env: "SHIPQUEUE_TELEGRAM_BOT_TOKEN"
   allowed_chat_ids: []
 
-models:
-  executor:
+# 1 pool = 1 independent quota bucket.
+# Zarubin separation is enforced strictly by underlying model family, requiring
+# >= 1 independent cloud (!local_fallback) review/premerge family for every
+# implement pool and failover chain.
+provider_pools:
+  - id: "codex-primary"
     adapter: "codex"
-    model: "gpt-example-executor"
-  reviewer:
+    family: "openai"
+    models_by_tier:
+      standard: "gpt-example-standard"
+      complex: "gpt-example-complex"
+      review: "gpt-example-review"
+    max_concurrency: 2
+    roles: ["implement", "audit", "review", "premerge"]
+    priority: 10
+    local_fallback: false
+    probe_kind: "none"
+
+  - id: "agy-gemini"
+    adapter: "agy"
+    family: "google"
+    usage_group: "Gemini Models"
+    models_by_tier:
+      standard: "gemini-example-standard"
+      complex: "gemini-example-complex"
+      review: "gemini-example-review"
+    max_concurrency: 1
+    roles: ["implement", "audit", "review", "premerge"]
+    priority: 20
+    local_fallback: false
+    probe_kind: "agy_usage"
+    min_quota_pct: 15
+
+  - id: "claude-reviewer"
     adapter: "claude"
-    model: "claude-example-reviewer"
-  auditor:
-    adapter: "opencode-deepseek"
-    model: "deepseek-example-auditor"
+    family: "anthropic"
+    models_by_tier:
+      standard: "claude-example-standard"
+      complex: "claude-example-complex"
+      review: "claude-example-review"
+    max_concurrency: 1
+    roles: ["audit", "review", "premerge"]
+    priority: 30
+    local_fallback: false
+    probe_kind: "none"
+
+  - id: "opencode-deepseek-audit"
+    adapter: "opencode"
+    family: "deepseek"
+    read_only_config_path: "$HOME/.config/shipqueue/opencode-readonly.json"
+    env_from_host:
+      - "DEEPSEEK_API_KEY"
+    models_by_tier:
+      standard: "deepseek/deepseek-reasoner"
+      review: "deepseek/deepseek-reasoner"
+    max_concurrency: 1
+    roles: ["audit", "review", "premerge"]
+    priority: 40
+    local_fallback: false
+    probe_kind: "none"
+
+  - id: "local-qwen-fallback"
+    adapter: "opencode"
+    family: "alibaba"
+    env_from_host:
+      - "LOCAL_LLM_API_KEY"
+    models_by_tier:
+      standard: "local/qwen-example"
+    max_concurrency: 1
+    roles: ["implement"]
+    priority: 90
+    local_fallback: true
+    probe_kind: "http_models"
+    probe_url: "http://127.0.0.1:8080/v1/models"
+
+routing:
+  preferred_review_families: 2
+  min_independent_review_families: 1
+  max_quota_wait_minutes: 480
+  escalation_after_failures: 2
+
+# Self-Improve contour is disabled and requires manual approval by default.
+self_improve:
+  enabled: false
+  auto_apply: false
+  incident_threshold: 2
+  draining_timeout_min: 15
 
 projects:
   acme-app:
@@ -49,6 +131,8 @@ projects:
       max_phase_minutes: 30
       max_run_minutes: 180
       max_tokens: 500000
+    worktree_setup_cmds:
+      - "pnpm install --frozen-lockfile"
     phase_verify_cmds:
       - "pnpm typecheck"
       - "pnpm test"
@@ -57,12 +141,17 @@ projects:
       - "pnpm lint"
       - "pnpm build"
       - "pnpm test"
+    shared_merge_files:
+      - "pnpm-lock.yaml"
+      - "docs/release-notes.md"
+    shared_merge_regenerate_cmds:
+      - "pnpm install --lockfile-only"
     trusted_scripts:
       stage_cmd: "$HOME/.config/shipqueue/adapters/acme-stage.sh"
-      stage_cmd_sha256: "replace-with-sha256-of-trusted-script"
+      stage_cmd_sha256: "replace-with-64-char-hex-sha256-of-trusted-script"
       migrate_cmd: "$HOME/.config/shipqueue/adapters/acme-migrate-expand.sh"
-      migrate_cmd_sha256: "replace-with-sha256-of-trusted-script"
+      migrate_cmd_sha256: "replace-with-64-char-hex-sha256-of-trusted-script"
       ship_cmd: "$HOME/.config/shipqueue/adapters/acme-ship.sh"
-      ship_cmd_sha256: "replace-with-sha256-of-trusted-script"
+      ship_cmd_sha256: "replace-with-64-char-hex-sha256-of-trusted-script"
       post_ship_cmd: "$HOME/.config/shipqueue/adapters/acme-post-ship.sh"
-      post_ship_cmd_sha256: "replace-with-sha256-of-trusted-script"
+      post_ship_cmd_sha256: "replace-with-64-char-hex-sha256-of-trusted-script"
