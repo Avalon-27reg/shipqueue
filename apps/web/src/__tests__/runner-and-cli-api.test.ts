@@ -909,5 +909,49 @@ describe("HTTP JSON API routes: /api/runner/* and /api/cli/* on real PostgreSQL"
     expect(headChanged.status).toBe(200);
     const [afterHeadChange] = await db.select().from(runs).where(eq(runs.id, run.id));
     expect(afterHeadChange?.premergeVerdictJson).toBeNull();
+
+    // 2d. SHIPPING -> BLOCKED (preflight stop before deploy) + retry returns directly to AWAITING_ACCEPTANCE preserving green premerge & verified stage SHA
+    const verifiedSha = "3".repeat(40);
+    await db
+      .update(runs)
+      .set({
+        status: "SHIPPING",
+        runnerId: activeRunnerId,
+        leaseExpiresAt: futureLease,
+        headCommitSha: verifiedSha,
+        stageVerifiedSha: verifiedSha,
+        premergeVerdictJson: greenVerdict
+      })
+      .where(eq(runs.id, run.id));
+
+    const toPreflightBlocked = await transitionPost(
+      makeJsonRequest(
+        "/api/runner/transition",
+        {
+          run_id: run.id,
+          to_status: "BLOCKED",
+          reason: "preflight_status_drift_rc_4"
+        },
+        activeRunnerToken
+      )
+    );
+    expect(toPreflightBlocked.status).toBe(200);
+
+    const retryAfterPreflight = await decideRunPost(
+      makeJsonRequest(
+        "/api/cli/runs/decide",
+        {
+          run_id: run.id,
+          action: "retry",
+          idempotency_key: `retry-preflight-${Date.now()}`
+        },
+        CLI_TOKEN
+      )
+    );
+    expect(retryAfterPreflight.status).toBe(200);
+    const [afterPreflightRetry] = await db.select().from(runs).where(eq(runs.id, run.id));
+    expect(afterPreflightRetry?.status).toBe("AWAITING_ACCEPTANCE");
+    expect(afterPreflightRetry?.premergeVerdictJson).not.toBeNull();
+    expect(afterPreflightRetry?.stageVerifiedSha).toBe(verifiedSha);
   });
 });

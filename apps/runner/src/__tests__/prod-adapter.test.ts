@@ -1177,4 +1177,169 @@ describe("ShellProdAdapter, StageAdapter, SQL migration analyzer, and rollback c
     }
     expect(alive).toBe(false);
   });
+
+  it("10. preflight stop (DEPLOY_START=0 + STATUS=preflight_blocked) transitions SHIPPING -> BLOCKED (not DEPLOY_UNKNOWN), while DEPLOY_START=1 still fails closed to DEPLOY_UNKNOWN", async () => {
+    const fixture = await createTempGitRepoWithPlan({
+      planMarkdown: "# Plan\n- [x] Done\n"
+    });
+    tempDirs.push(fixture.rootDir);
+
+    const scriptsDir = await fs.mkdtemp(path.join(os.tmpdir(), "sq-scripts-preflight-"));
+    tempDirs.push(scriptsDir);
+
+    const preflightStop = await writeExecutableScript(
+      scriptsDir,
+      "preflight-stop.sh",
+      [
+        "#!/bin/sh",
+        'printf "DEPLOY_START=0\\nSTATUS=preflight_blocked\\nREASON=preflight_status_drift_rc_4\\n" > "$SHIPQUEUE_OUTPUT"',
+        "exit 3"
+      ].join("\n")
+    );
+
+    const headSha = await getHeadSha(fixture.repoDir);
+    const { client, state, runId, projectId, packageId } = createInMemoryRunnerApi({
+      projectSlug: "demo-preflight",
+      planPath: fixture.planRelPath,
+      initialStatusOverride: "SHIPPING",
+      enforceStateMachine: true
+    });
+    const cfg = fixture.makeRunnerConfig("demo-preflight", {
+      base_ref: "main",
+      has_remote: false,
+      trusted_scripts: {
+        ship_cmd: preflightStop.scriptPath,
+        ship_cmd_sha256: preflightStop.sha256
+      }
+    });
+
+    const res = await executeShipFlow({
+      apiClient: client,
+      project: {
+        id: projectId,
+        slug: "demo-preflight",
+        name: "Demo Preflight",
+        stage_url_template: null,
+        active_staging_run_id: null,
+        last_event_seq: 0,
+        created_at: new Date().toISOString()
+      },
+      pkg: {
+        id: packageId,
+        project_id: projectId,
+        key: "PF-01",
+        title: "Preflight Stop",
+        plan_path: fixture.planRelPath,
+        audit_path: null,
+        status: "SHIPPING",
+        priority_score: 100,
+        destructive_gate: false,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      },
+      run: {
+        id: runId,
+        package_id: packageId,
+        project_id: projectId,
+        status: "SHIPPING",
+        attempt_no: 1,
+        revision_no: 0,
+        runner_id: "runner-1",
+        lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+        base_trunk_sha: headSha,
+        head_commit_sha: headSha,
+        stage_verified_sha: headSha,
+        plan_sha256: null,
+        stage_url: null,
+        rollback_target_sha: null,
+        min_compatible_rollback_sha: null,
+        has_contract_migration: false,
+        premerge_verdict_json: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      },
+      projectConfig: cfg.projects["demo-preflight"]!,
+      worktreePath: fixture.repoDir,
+      ownerApprovedExpandMigrations: false
+    });
+
+    expect(res.status).toBe("BLOCKED");
+    expect(state.currentStatus).toBe("BLOCKED");
+
+    // If DEPLOY_START=1 was already written, STATUS=preflight_blocked must NEVER downgrade DEPLOY_UNKNOWN
+    const startedStop = await writeExecutableScript(
+      scriptsDir,
+      "started-stop.sh",
+      [
+        "#!/bin/sh",
+        'printf "DEPLOY_START=1\\nSTATUS=preflight_blocked\\nREASON=mid_deploy_fail\\n" > "$SHIPQUEUE_OUTPUT"',
+        "exit 3"
+      ].join("\n")
+    );
+    const api2 = createInMemoryRunnerApi({
+      projectSlug: "demo-preflight",
+      planPath: fixture.planRelPath,
+      initialStatusOverride: "SHIPPING",
+      enforceStateMachine: true
+    });
+    const cfg2 = fixture.makeRunnerConfig("demo-preflight", {
+      base_ref: "main",
+      has_remote: false,
+      trusted_scripts: {
+        ship_cmd: startedStop.scriptPath,
+        ship_cmd_sha256: startedStop.sha256
+      }
+    });
+    const res2 = await executeShipFlow({
+      apiClient: api2.client,
+      project: {
+        id: api2.projectId,
+        slug: "demo-preflight",
+        name: "Demo Preflight",
+        stage_url_template: null,
+        active_staging_run_id: null,
+        last_event_seq: 0,
+        created_at: new Date().toISOString()
+      },
+      pkg: {
+        id: api2.packageId,
+        project_id: api2.projectId,
+        key: "PF-02",
+        title: "Started Stop",
+        plan_path: fixture.planRelPath,
+        audit_path: null,
+        status: "SHIPPING",
+        priority_score: 100,
+        destructive_gate: false,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      },
+      run: {
+        id: api2.runId,
+        package_id: api2.packageId,
+        project_id: api2.projectId,
+        status: "SHIPPING",
+        attempt_no: 1,
+        revision_no: 0,
+        runner_id: "runner-1",
+        lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+        base_trunk_sha: headSha,
+        head_commit_sha: headSha,
+        stage_verified_sha: headSha,
+        plan_sha256: null,
+        stage_url: null,
+        rollback_target_sha: null,
+        min_compatible_rollback_sha: null,
+        has_contract_migration: false,
+        premerge_verdict_json: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      },
+      projectConfig: cfg2.projects["demo-preflight"]!,
+      worktreePath: fixture.repoDir,
+      ownerApprovedExpandMigrations: false
+    });
+    expect(res2.status).toBe("DEPLOY_UNKNOWN");
+    expect(api2.state.currentStatus).toBe("DEPLOY_UNKNOWN");
+  });
 });

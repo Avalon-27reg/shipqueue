@@ -149,6 +149,7 @@ export const ALLOWED_TRANSITIONS: Record<PackageRunStatus, readonly PackageRunSt
     "PREMERGE",
     "READY_FOR_STAGING",
     "STAGING",
+    "AWAITING_ACCEPTANCE",
     "NEEDS_RESCOPE",
     "CANCELLED"
   ],

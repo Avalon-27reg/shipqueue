@@ -1008,6 +1008,13 @@ export async function decideRun(
               } else {
                 targetStatus = originStatus;
               }
+            } else if (
+              isOriginProtectedShip &&
+              hasGreenPremerge &&
+              hasVerifiedStage &&
+              canTransition(run.status, "AWAITING_ACCEPTANCE")
+            ) {
+              targetStatus = "AWAITING_ACCEPTANCE";
             } else if (input.action === "retry") {
               targetStatus = canTransition(run.status, "QUEUED") ? "QUEUED" : "EXECUTING";
             } else {

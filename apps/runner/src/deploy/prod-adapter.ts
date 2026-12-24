@@ -65,6 +65,15 @@ export type ShellProdShipOutcome =
       exitCode: number;
     }
   | {
+      outcome: "preflight_blocked";
+      reason: string;
+      deployStarted: false;
+      output: ShipQueueOutputData;
+      stdout: string;
+      stderr: string;
+      exitCode: number | null;
+    }
+  | {
       outcome: "unknown";
       reason: string;
       deployStarted: boolean;
@@ -323,6 +332,18 @@ export class ShellProdAdapter {
         };
       }
 
+      if (!deployStarted && output.STATUS === "preflight_blocked") {
+        return {
+          outcome: "preflight_blocked",
+          reason: reason || "ship_preflight_blocked",
+          deployStarted: false,
+          output,
+          stdout: cmdRes.stdout,
+          stderr: cmdRes.stderr,
+          exitCode: cmdRes.exitCode
+        };
+      }
+
       const unknownReason =
         cmdRes.exitCode === 0
           ? "SHIPQUEUE_OUTPUT missing explicit STATUS=ok (stdout is never trusted)"
@@ -545,6 +566,11 @@ export type ExecuteShipFlowResult =
   | {
       outcome: "ship_lock_busy";
       status: "SHIP_LOCK_BUSY";
+      reason: string;
+    }
+  | {
+      outcome: "preflight_blocked";
+      status: "BLOCKED";
       reason: string;
     }
   | {
@@ -901,6 +927,28 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
       outcome: "awaiting_owner_migration",
       status: "AWAITING_OWNER_MIGRATION",
       migrationFiles: migrationAnalysis.files
+    };
+  }
+
+  if (shipRes.outcome === "preflight_blocked") {
+    const safeReason = redactor.redactString(shipRes.reason);
+    await input.apiClient.appendEvent({
+      run_id: input.run.id,
+      project_id: input.project.id,
+      event_type: "ship.preflight_blocked",
+      level: "warn",
+      message: `Ship preflight stopped before touching prod: ${safeReason}`
+    });
+    await input.beforeLeaseRelease?.();
+    await input.apiClient.transition({
+      run_id: input.run.id,
+      to_status: "BLOCKED",
+      reason: safeReason
+    });
+    return {
+      outcome: "preflight_blocked",
+      status: "BLOCKED",
+      reason: safeReason
     };
   }
 

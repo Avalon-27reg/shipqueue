@@ -1113,6 +1113,20 @@ export class ShipQueueDaemon {
       return;
     }
 
+    if (shipRes.outcome === "preflight_blocked") {
+      const directKey = makeDirectAckKey(claimed.run.id, "BLOCKED", headSha);
+      const ctx: TelegramRunContext = {
+        run: { ...claimed.run, status: "BLOCKED" },
+        package: claimed.package,
+        project: claimed.project
+      };
+      for (const chatId of chatIds) {
+        await this.telegramBridge.sendAttentionCard(chatId, ctx, shipRes.reason);
+      }
+      this.pendingDirectAck.add(directKey);
+      return;
+    }
+
     if (shipRes.outcome === "deploy_unknown") {
       const directKey = makeDirectAckKey(claimed.run.id, "DEPLOY_UNKNOWN", headSha);
       const ctx: TelegramRunContext = {
