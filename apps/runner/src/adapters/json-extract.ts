@@ -2,6 +2,7 @@ export interface ParsedAgentStreamOutput {
   text: string;
   inputTokens?: number;
   outputTokens?: number;
+  errorMessage?: string;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -196,6 +197,7 @@ export function parseOpenCodeNdjson(rawStdout: string): ParsedAgentStreamOutput 
   if (!trimmed) return { text: "" };
 
   const textParts: string[] = [];
+  const errorParts: string[] = [];
   let inputTokens = 0;
   let outputTokens = 0;
   let hasInputTokens = false;
@@ -241,6 +243,36 @@ export function parseOpenCodeNdjson(rawStdout: string): ParsedAgentStreamOutput 
     } else if (type === "result" && typeof parsed.result === "string") {
       textParts.push(parsed.result);
       recognizedEvents += 1;
+    } else if (type === "error") {
+      recognizedEvents += 1;
+      const errField = parsed.error;
+      if (typeof errField === "string" && errField.trim()) {
+        errorParts.push(errField.trim());
+      } else if (isPlainObject(errField)) {
+        const chunks: string[] = [];
+        if (typeof errField.name === "string" && errField.name.trim()) {
+          chunks.push(errField.name.trim());
+        }
+        const data = isPlainObject(errField.data) ? errField.data : null;
+        if (data) {
+          if (typeof data.statusCode === "number" && Number.isFinite(data.statusCode)) {
+            chunks.push(`HTTP ${data.statusCode}`);
+          }
+          if (typeof data.message === "string" && data.message.trim()) {
+            chunks.push(data.message.trim());
+          }
+          if (typeof data.responseBody === "string" && data.responseBody.trim()) {
+            chunks.push(data.responseBody.trim());
+          }
+        } else if (typeof errField.message === "string" && errField.message.trim()) {
+          chunks.push(errField.message.trim());
+        }
+        errorParts.push(chunks.length > 0 ? chunks.join(": ") : JSON.stringify(errField));
+      } else if (typeof parsed.message === "string" && parsed.message.trim()) {
+        errorParts.push(parsed.message.trim());
+      } else {
+        errorParts.push("opencode NDJSON error event");
+      }
     } else if (type === "step_start" || type === "step_finish" || type === "usage") {
       recognizedEvents += 1;
     }
@@ -265,18 +297,22 @@ export function parseOpenCodeNdjson(rawStdout: string): ParsedAgentStreamOutput 
     }
   }
 
+  const errorMessage = errorParts.length > 0 ? errorParts.join("\n") : undefined;
+
   if (recognizedEvents === 0 || textParts.length === 0) {
     return {
-      text: rawStdout,
+      text: errorMessage ? "" : rawStdout,
       inputTokens: hasInputTokens ? inputTokens : undefined,
-      outputTokens: hasOutputTokens ? outputTokens : undefined
+      outputTokens: hasOutputTokens ? outputTokens : undefined,
+      errorMessage
     };
   }
 
   return {
     text: textParts.join(""),
     inputTokens: hasInputTokens ? inputTokens : undefined,
-    outputTokens: hasOutputTokens ? outputTokens : undefined
+    outputTokens: hasOutputTokens ? outputTokens : undefined,
+    errorMessage
   };
 }
 
@@ -428,10 +464,34 @@ export function parseAgyJsonOutput(rawStdout: string): ParsedAgentStreamOutput {
   const extractFromObj = (parsed: unknown): ParsedAgentStreamOutput | null => {
     if (!isPlainObject(parsed) || typeof parsed.response !== "string") return null;
     const usage = isPlainObject(parsed.usage) ? parsed.usage : null;
+    const errorReasons: string[] = [];
+    if (typeof parsed.status === "string" && parsed.status.toUpperCase() === "ERROR") {
+      const errDetail =
+        typeof parsed.error === "string" && parsed.error.trim()
+          ? parsed.error.trim()
+          : "agy returned status=ERROR";
+      errorReasons.push(errDetail);
+    }
+    if (
+      parsed.response.trim() === "" &&
+      Array.isArray(parsed.denied_actions) &&
+      parsed.denied_actions.length > 0
+    ) {
+      const actions = parsed.denied_actions
+        .map((item) => {
+          if (isPlainObject(item) && typeof item.action === "string") {
+            return item.action;
+          }
+          return String(item);
+        })
+        .join(", ");
+      errorReasons.push(`agy headless denied_actions: ${actions}`);
+    }
     return {
       text: parsed.response,
       inputTokens: usage ? toFiniteNumber(usage.input_tokens) : undefined,
-      outputTokens: usage ? toFiniteNumber(usage.output_tokens) : undefined
+      outputTokens: usage ? toFiniteNumber(usage.output_tokens) : undefined,
+      errorMessage: errorReasons.length > 0 ? errorReasons.join("; ") : undefined
     };
   };
 

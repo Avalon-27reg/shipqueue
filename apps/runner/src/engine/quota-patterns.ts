@@ -11,6 +11,7 @@ const EXHAUSTED_PATTERNS: ReadonlyArray<{ name: string; regex: RegExp }> = [
   { name: "http_402", regex: /(?:^|[\s:(])402(?:\s+payment\s+required|\b)/i },
   { name: "payment_past_due", regex: /payment\s+(?:is\s+)?past\s+due/i },
   { name: "insufficient_quota", regex: /insufficient[_ -]?quota/i },
+  { name: "insufficient_balance", regex: /insufficient[_ -]?balance/i },
   { name: "billing_hard_limit", regex: /billing\s+hard\s+limit/i },
   { name: "out_of_credits", regex: /out\s+of\s+credits|credit\s+balance\s+is\s+too\s+low/i },
   { name: "account_suspended", regex: /account\s+(?:is\s+)?suspended/i }

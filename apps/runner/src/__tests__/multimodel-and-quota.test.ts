@@ -6,6 +6,7 @@ import { auditReportSchema, type PremergeVerdict } from "@shipqueue/contracts";
 import {
   buildAgyArgs,
   buildOpenCodeArgs,
+  createAgyAdapter,
   createOpenCodeAdapter,
   parseAgyJsonOutput,
   parseAgyUsageJson,
@@ -1345,5 +1346,55 @@ describe("Phase 1A: provider_pools, adapters (agy + opencode), ModelRouter, Quot
     expect(readyTransition?.families).toContain("anthropic");
     // Only deepseek may have reviewed (NEVER gemini or claude)
     expect(reviewModelsSeen.every((m) => m.includes("deepseek"))).toBe(true);
+  });
+
+  it("15. agy readOnly denies command(*) via --settings to avoid headless abort, and agy/opencode surface JSON/NDJSON errors as non-zero exitCode", async () => {
+    const readOnlyArgs = buildAgyArgs({
+      model: "gemini-4-carbon-high",
+      prompt: "audit plan",
+      readOnly: true
+    });
+    const settingsIdx = readOnlyArgs.indexOf("--settings");
+    expect(settingsIdx).toBeGreaterThan(-1);
+    const settingsObj = JSON.parse(readOnlyArgs[settingsIdx + 1]!) as {
+      permissions?: { deny?: string[] };
+    };
+    expect(settingsObj.permissions?.deny).toContain("command(*)");
+
+    const tmp = await makeTempDir("shipqueue-adapter-err-");
+    const fakeAgy = path.join(tmp, "fake-agy.sh");
+    await fs.writeFile(
+      fakeAgy,
+      '#!/bin/sh\nprintf \'{"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}\\n\'\nexit 0\n',
+      { mode: 0o700 }
+    );
+    const agyAdapter = createAgyAdapter({ binary: fakeAgy });
+    const agyRes = await agyAdapter.run({
+      role: "audit",
+      model: "gemini-4-carbon-high",
+      cwd: tmp,
+      prompt: "audit",
+      readOnly: true
+    });
+    expect(agyRes.exitCode).toBe(1);
+    expect(agyRes.stderr).toContain("denied_actions");
+
+    const fakeOpenCode = path.join(tmp, "fake-opencode-402.sh");
+    await fs.writeFile(
+      fakeOpenCode,
+      '#!/bin/sh\nprintf \'{"type":"error","error":{"name":"APIError","data":{"statusCode":402,"message":"Insufficient Balance"}}}\\n\'\nexit 0\n',
+      { mode: 0o700 }
+    );
+    const ocAdapter = createOpenCodeAdapter({ binary: fakeOpenCode, policy: "read-write" });
+    const ocRes = await ocAdapter.run({
+      role: "audit",
+      model: "deepseek/deepseek-v4-pro",
+      cwd: tmp,
+      prompt: "audit",
+      readOnly: true
+    });
+    expect(ocRes.exitCode).toBe(1);
+    expect(ocRes.stderr).toContain("402");
+    expect(ocRes.stderr).toContain("Insufficient Balance");
   });
 });

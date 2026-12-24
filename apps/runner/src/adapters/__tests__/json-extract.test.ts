@@ -3,6 +3,7 @@ import { buildClaudeArgs } from "../claude.js";
 import { buildCodexArgs } from "../codex.js";
 import {
   extractJsonObject,
+  parseAgyJsonOutput,
   parseClaudeJsonOutput,
   parseCodexNdjson,
   parseOpenCodeNdjson
@@ -81,5 +82,48 @@ describe("json-extract and adapter CLI arg builders", () => {
       "--",
       "audit"
     ]);
+  });
+
+  it("extracts NDJSON type=error payload from opencode stream (e.g. HTTP 402 Insufficient Balance)", () => {
+    const ndjson = [
+      JSON.stringify({ type: "step_start" }),
+      JSON.stringify({
+        type: "error",
+        error: {
+          name: "APIError",
+          data: {
+            message: "Insufficient Balance (request_id: req_123)",
+            statusCode: 402,
+            responseBody: '{"error":{"code":"insufficient_balance_error"}}'
+          }
+        }
+      })
+    ].join("\n");
+
+    const parsed = parseOpenCodeNdjson(ndjson);
+    expect(parsed.errorMessage).toContain("402");
+    expect(parsed.errorMessage).toContain("Insufficient Balance");
+  });
+
+  it("extracts errorMessage from agy JSON when status=ERROR or denied_actions produced empty response", () => {
+    const denied = parseAgyJsonOutput(
+      JSON.stringify({
+        status: "SUCCESS",
+        response: "",
+        denied_actions: [{ action: "command", display_name: "Bash" }]
+      })
+    );
+    expect(denied.text).toBe("");
+    expect(denied.errorMessage).toContain("denied_actions");
+    expect(denied.errorMessage).toContain("command");
+
+    const errored = parseAgyJsonOutput(
+      JSON.stringify({
+        status: "ERROR",
+        response: "",
+        error: "rate_limit_exceeded"
+      })
+    );
+    expect(errored.errorMessage).toContain("rate_limit_exceeded");
   });
 });

@@ -32,6 +32,9 @@ describe("quota-patterns classifier", () => {
     expect(classifyQuotaError("Error: insufficient_quota on account", 1).kind).toBe("exhausted");
     expect(classifyQuotaError("billing hard limit has been reached", 1).kind).toBe("exhausted");
     expect(classifyQuotaError("You are out of credits", 1).kind).toBe("exhausted");
+    expect(
+      classifyQuotaError("APIError: Insufficient Balance (insufficient_balance_error)", 1).kind
+    ).toBe("exhausted");
   });
 
   it("returns none for normal build, lint, or test failures", () => {

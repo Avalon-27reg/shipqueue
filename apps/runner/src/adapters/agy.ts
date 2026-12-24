@@ -35,8 +35,15 @@ export function buildAgyArgs(params: {
   const args: string[] = ["--model", params.model.trim()];
 
   if (params.readOnly) {
-    // Strictly never combine --mode plan with --disable-slash-commands
-    args.push("--mode", "plan");
+    // Strictly never combine --mode plan with --disable-slash-commands.
+    // Explicitly deny command(*) so headless mode returns a normal tool error
+    // instead of aborting the turn with denied_actions and empty response.
+    args.push(
+      "--mode",
+      "plan",
+      "--settings",
+      JSON.stringify({ permissions: { deny: ["command(*)"] } })
+    );
   } else {
     args.push("--dangerously-skip-permissions", "--disable-slash-commands");
   }
@@ -212,10 +219,14 @@ export function createAgyAdapter(options: AgyAdapterOptions = {}): AgentAdapter 
       });
 
       const parsed = parseAgyJsonOutput(res.stdout);
+      const stderr = parsed.errorMessage
+        ? [res.stderr.trim(), parsed.errorMessage].filter(Boolean).join("\n")
+        : res.stderr;
+      const exitCode = parsed.errorMessage && res.exitCode === 0 ? 1 : res.exitCode;
       return {
         stdout: parsed.text,
-        stderr: res.stderr,
-        exitCode: res.exitCode,
+        stderr,
+        exitCode,
         durationMs: res.durationMs,
         inputTokens: parsed.inputTokens,
         outputTokens: parsed.outputTokens,
