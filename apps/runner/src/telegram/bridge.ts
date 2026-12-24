@@ -128,6 +128,7 @@ export interface TelegramAcceptanceBridgeOptions {
   nonceStore?: NonceStore;
   destructiveNonceTtlMs?: number;
   maxRevisionRounds?: number;
+  adminPublicUrl?: string | null;
   redactor?: SecretRedactor;
 }
 
@@ -143,6 +144,7 @@ export class TelegramAcceptanceBridge {
   private readonly nonceStore: NonceStore;
   private readonly destructiveNonceTtlMs: number;
   private readonly maxRevisionRounds: number;
+  private readonly adminPublicUrl: string | null;
   private readonly redactor: SecretRedactor;
 
   constructor(options: TelegramAcceptanceBridgeOptions) {
@@ -152,6 +154,7 @@ export class TelegramAcceptanceBridge {
     this.nonceStore = options.nonceStore ?? new NonceStore();
     this.destructiveNonceTtlMs = options.destructiveNonceTtlMs ?? 120_000;
     this.maxRevisionRounds = options.maxRevisionRounds ?? 3;
+    this.adminPublicUrl = options.adminPublicUrl ?? null;
     this.redactor = options.redactor ?? new SecretRedactor();
   }
 
@@ -230,7 +233,8 @@ export class TelegramAcceptanceBridge {
         package: ctx.package,
         project: ctx.project,
         reason,
-        protectedPaths: ctx.protectedPaths
+        protectedPaths: ctx.protectedPaths,
+        adminPublicUrl: this.adminPublicUrl
       },
       this.redactor
     );

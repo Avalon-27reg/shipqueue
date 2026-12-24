@@ -11,6 +11,7 @@ import {
   evaluateAutoShipEligibility,
   resolveStageCheckUrl
 } from "../deploy/stage-adapter.js";
+import { buildAttentionCard, decodeCallbackData } from "../telegram/cards.js";
 
 function makeGreenVerdict(overrides: Partial<PremergeVerdict> = {}): PremergeVerdict {
   return {
@@ -293,4 +294,98 @@ describe("Smart acceptance & human-friendly Telegram cards", () => {
     expect(parsed.projects.demo?.acceptance_policy).toBe("auto_ship_safe");
     expect(parsed.projects.demo?.ui_path_patterns.length).toBeGreaterThan(0);
   });
+
+  it("renders plain Russian 'Что случилось' + 'Что от тебя нужно' in buildAttentionCard for all statuses", () => {
+    const nowIso = new Date().toISOString();
+    const baseBundle = {
+      project: {
+        id: "11111111-1111-4111-8111-111111111111",
+        slug: "demo-crm",
+        name: "Demo CRM",
+        stage_url_template: "https://stage.example.com",
+        active_staging_run_id: null,
+        last_event_seq: 1,
+        created_at: nowIso
+      },
+      package: {
+        id: "22222222-2222-4222-8222-222222222222",
+        project_id: "11111111-1111-4111-8111-111111111111",
+        key: "pkg-04",
+        title: "Постраничные списки",
+        plan_path: "plans/04.md",
+        audit_path: null,
+        status: "PAUSED_RECOVERY" as const,
+        priority_score: 0,
+        destructive_gate: false,
+        created_at: nowIso,
+        updated_at: nowIso
+      },
+      run: {
+        id: "33333333-3333-4333-8333-333333333333",
+        package_id: "22222222-2222-4222-8222-222222222222",
+        project_id: "11111111-1111-4111-8111-111111111111",
+        status: "PAUSED_RECOVERY" as const,
+        attempt_no: 1,
+        revision_no: 0,
+        runner_id: null,
+        lease_expires_at: null,
+        base_trunk_sha: "aaaaaaa1111111",
+        head_commit_sha: "bbbbbbb2222222",
+        stage_verified_sha: null,
+        plan_sha256: null,
+        stage_url: null,
+        rollback_target_sha: null,
+        min_compatible_rollback_sha: null,
+        has_contract_migration: false,
+        premerge_verdict_json: null,
+        created_at: nowIso,
+        updated_at: nowIso
+      }
+    };
+
+    const recoveryCard = buildAttentionCard({
+      ...baseBundle,
+      reason: "Runner startup reconcile moved interrupted EXECUTING run to PAUSED_RECOVERY",
+      adminPublicUrl: "https://queue.example.com"
+    });
+    expect(recoveryCard.text).toContain("Что случилось:");
+    expect(recoveryCard.text).toContain("Что от тебя нужно:");
+    expect(recoveryCard.text).toContain("перезапуск");
+    expect(recoveryCard.text).toContain("Возобновить с места остановки");
+    expect(recoveryCard.text).toContain("https://queue.example.com/admin");
+    const recBtns = recoveryCard.replyMarkup.inline_keyboard.flat();
+    expect(recBtns.some((b) => b.text === "Возобновить с места остановки")).toBe(true);
+    expect(recBtns.map((b) => decodeCallbackData(b.callback_data)?.op)).toContain("rm");
+
+    const budgetCard = buildAttentionCard({
+      ...baseBundle,
+      run: { ...baseBundle.run, status: "PAUSED_BUDGET" },
+      reason: "BUDGET_EXCEEDED: max_tokens"
+    });
+    expect(budgetCard.text).toContain("лимит");
+    expect(budgetCard.text).toContain("Что от тебя нужно:");
+
+    const conflictCard = buildAttentionCard({
+      ...baseBundle,
+      run: { ...baseBundle.run, status: "CONFLICT_BLOCKED" },
+      reason: "REBASE_CONFLICT"
+    });
+    expect(conflictCard.text).toContain("конфликт");
+    expect(conflictCard.text).toContain("Что от тебя нужно:");
+
+    const protectedCard = buildAttentionCard({
+      ...baseBundle,
+      run: { ...baseBundle.run, status: "BLOCKED" },
+      reason: "PROTECTED_PATHS_MODIFIED: infra/deploy.sh",
+      protectedPaths: ["infra/deploy.sh"]
+    });
+    expect(protectedCard.text).toContain("защищённые файлы");
+    expect(protectedCard.text).toContain("infra/deploy.sh");
+    expect(
+      protectedCard.replyMarkup.inline_keyboard
+        .flat()
+        .map((b) => decodeCallbackData(b.callback_data)?.op)
+    ).toContain("ap");
+  });
 });
+

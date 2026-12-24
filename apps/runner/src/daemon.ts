@@ -298,6 +298,7 @@ export class ShipQueueDaemon {
         },
         api: this.createTelegramBridgeApi(),
         maxRevisionRounds: options.config.runner.max_revision_rounds,
+        adminPublicUrl: tgConfig.admin_public_url ?? null,
         redactor: this.redactor
       });
     } else {

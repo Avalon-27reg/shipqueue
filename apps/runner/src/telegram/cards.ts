@@ -328,54 +328,159 @@ export function buildOwnerMigrationCard(
   };
 }
 
+interface AttentionCopy {
+  headline: string;
+  whatHappened: string;
+  whatToDo: string;
+  resumeButtonLabel: string;
+  showReleaseStaging: boolean;
+}
+
+function describeAttentionStatus(
+  status: string,
+  hasProtectedPaths: boolean
+): AttentionCopy {
+  switch (status) {
+    case "PAUSED_RECOVERY":
+      return {
+        headline: "Работа прервана из-за перезапуска сервера",
+        whatHappened:
+          "Выполнение пакета остановилось при перезапуске ShipQueue (на безопасном этапе до выката в прод).",
+        whatToDo:
+          "Нажми «Возобновить с места остановки» - агент подхватит задачу с последней закрытой фазы.",
+        resumeButtonLabel: "Возобновить с места остановки",
+        showReleaseStaging: false
+      };
+    case "PAUSED_BUDGET":
+      return {
+        headline: "Пакет остановлен по лимиту бюджета",
+        whatHappened:
+          "Задача упёрлась в заданный лимит времени или токенов, чтобы не сжечь лишние квоты.",
+        whatToDo:
+          "Нажми «Дать ещё цикл», если нужно продолжить, или «Отменить», если задачу лучше разбить.",
+        resumeButtonLabel: "Дать ещё цикл",
+        showReleaseStaging: true
+      };
+    case "CONFLICT_BLOCKED":
+      return {
+        headline: "Конфликт с новыми правками в main",
+        whatHappened:
+          "Пока пакет был в работе, в основную ветку попали изменения тех же файлов - автомат не смог склеить их без риска.",
+        whatToDo:
+          "Нужно разобрать конфликт в ветке (вручную или через агента), затем нажать «Повторить шаг».",
+        resumeButtonLabel: "Повторить шаг",
+        showReleaseStaging: true
+      };
+    case "SHIP_LOCK_BUSY":
+      return {
+        headline: "Выкат ждёт - другой релиз ещё идёт",
+        whatHappened: "Прод-выкат занят другим активным процессом.",
+        whatToDo: "Подожди завершения другого выката и нажми «Повторить выкат».",
+        resumeButtonLabel: "Повторить выкат",
+        showReleaseStaging: false
+      };
+    case "PAUSED":
+      return {
+        headline: "Пакет стоит на паузе",
+        whatHappened: "Выполнение пакета временно приостановлено.",
+        whatToDo: "Нажми «Продолжить работу», когда будешь готов вернуть задачу в очередь.",
+        resumeButtonLabel: "Продолжить работу",
+        showReleaseStaging: true
+      };
+    case "BLOCKED":
+      if (hasProtectedPaths) {
+        return {
+          headline: "Задеты защищённые файлы",
+          whatHappened:
+            "Агент изменил файлы из защищённого списка (инфраструктура/деплой/конфиги), поэтому автомат остановился.",
+          whatToDo:
+            "Проверь список файлов ниже: если правки ожидаемые - нажми «Одобрить защищённые файлы», иначе «Отменить».",
+          resumeButtonLabel: "Повторить шаг",
+          showReleaseStaging: true
+        };
+      }
+      return {
+        headline: "Автоматическая проверка остановила пакет",
+        whatHappened: "Один из шагов проверки или сборки завершился с ошибкой.",
+        whatToDo:
+          "Посмотри причину в техдеталях или в панели /admin. Если проблема внешняя - нажми «Повторить шаг».",
+        resumeButtonLabel: "Повторить шаг",
+        showReleaseStaging: true
+      };
+    default:
+      return {
+        headline: `Требуется решение владельца (${status})`,
+        whatHappened: "Выполнение пакета приостановлено и ждёт команды.",
+        whatToDo: "Открой детали в панели или нажми «Продолжить работу».",
+        resumeButtonLabel: "Продолжить работу",
+        showReleaseStaging: true
+      };
+  }
+}
+
 /**
  * 4. Attention card for PAUSED_RECOVERY, PAUSED, PAUSED_BUDGET, BLOCKED, CONFLICT_BLOCKED, SHIP_LOCK_BUSY
  */
 export function buildAttentionCard(
-  input: CardRunBundle & { reason: string; protectedPaths?: readonly string[] },
+  input: CardRunBundle & {
+    reason: string;
+    protectedPaths?: readonly string[];
+    adminPublicUrl?: string | null;
+  },
   redactor: SecretRedactor = new SecretRedactor()
 ): RenderedTelegramCard {
+  const canApproveProtected =
+    !isSelfImprovePackage(input.project.slug, input.package.key) &&
+    input.run.status === "BLOCKED" &&
+    Boolean(input.protectedPaths && input.protectedPaths.length > 0) &&
+    Boolean(input.run.head_commit_sha);
+
+  const copy = describeAttentionStatus(input.run.status, canApproveProtected);
+  const compactReason = input.reason.replace(/\s+/g, " ").trim().slice(0, 240);
+  const adminUrl = input.adminPublicUrl
+    ? `${input.adminPublicUrl.trim().replace(/\/+$/, "")}/admin`
+    : null;
+
   const lines = [
-    `[${input.project.name}] Требуется решение владельца (${input.run.status})`,
+    `[${input.project.name}] ${copy.headline}`,
     `Пакет: ${input.package.key} - ${input.package.title}`,
-    `Причина: ${input.reason}`
+    "",
+    `Что случилось: ${copy.whatHappened}`,
+    `Что от тебя нужно: ${copy.whatToDo}`
   ];
+
+  const secondaryRow: InlineKeyboardButton[] = [];
+  if (copy.showReleaseStaging) {
+    secondaryRow.push({
+      text: "Освободить стенд",
+      callback_data: encodeCallbackData({ op: "rl", id: input.run.id })
+    });
+  }
+  secondaryRow.push({
+    text: "Отменить",
+    callback_data: encodeCallbackData({ op: "cn", id: input.run.id })
+  });
 
   const rows: InlineKeyboardButton[][] = [
     [
       {
-        text: "Возобновить / Повторить шаг",
+        text: copy.resumeButtonLabel,
         callback_data: encodeCallbackData({ op: "rm", id: input.run.id })
       }
     ],
-    [
-      {
-        text: "Освободить стенд",
-        callback_data: encodeCallbackData({ op: "rl", id: input.run.id })
-      },
-      {
-        text: "Отменить",
-        callback_data: encodeCallbackData({ op: "cn", id: input.run.id })
-      }
-    ]
+    secondaryRow
   ];
 
-  if (
-    !isSelfImprovePackage(input.project.slug, input.package.key) &&
-    input.run.status === "BLOCKED" &&
-    input.protectedPaths &&
-    input.protectedPaths.length > 0 &&
-    input.run.head_commit_sha
-  ) {
+  if (canApproveProtected && input.protectedPaths && input.run.head_commit_sha) {
     lines.push("");
-    lines.push("Задетые защищённые пути (protected_paths):");
+    lines.push("Задетые защищённые файлы:");
     for (const p of input.protectedPaths) {
       lines.push(`- ${p}`);
     }
     lines.push(`Коммит: ${input.run.head_commit_sha.slice(0, 12)}`);
     rows.unshift([
       {
-        text: "Одобрить protected_paths (approve_protected_paths)",
+        text: "Одобрить защищённые файлы",
         callback_data: encodeCallbackData({
           op: "ap",
           id: input.run.id,
@@ -383,6 +488,13 @@ export function buildAttentionCard(
         })
       }
     ]);
+  }
+
+  if (compactReason) {
+    lines.push("", `Техдетали: ${compactReason}`);
+  }
+  if (adminUrl) {
+    lines.push(`Панель: ${adminUrl}`);
   }
 
   return {
