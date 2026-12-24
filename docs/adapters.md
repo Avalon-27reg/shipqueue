@@ -74,7 +74,7 @@ Every script configured under `projects.<slug>.trusted_scripts` is executed via 
 3. **Environment allowlist (`TRUSTED_COMMAND_ENV_ALLOWLIST`):** Only the following host environment variables are inherited (plus any `XDG_*` and `LC_*` prefixed variables):
    - `HOME`, `USER`, `LOGNAME`, `SSH_AUTH_SOCK`, `TMPDIR`, `DOCKER_HOST`, `PATH`, `LANG`, `TZ`, `TERM`, `NO_COLOR`, `NODE_ENV`, `PNPM_HOME`, `COREPACK_HOME`.
    - `SHIPQUEUE_*_TOKEN`, `TELEGRAM_BOT_TOKEN`, `DATABASE_URL`, and arbitrary process environment variables are strictly stripped.
-4. **Async process-group execution:** Scripts are launched with `spawn(..., { detached: true })` (if not `+x`, invoked via `/bin/sh <script>`). Timeouts or lease-loss `AbortSignal`s terminate the entire process group via `killProcessGroup(-pgid)`.
+4. **Async process-group execution:** Scripts are launched with `spawn(..., { detached: true })` (if not `+x`, invoked via `/bin/sh <script>`). Timeouts (`ship_timeout_sec` for `ship_cmd`, `30..14400` seconds, default `900`) or lease-loss `AbortSignal`s terminate the entire process group via `killProcessGroup(-pgid)`.
 
 ### 2.2 Positional Arguments & Input Environment Variables
 
@@ -109,7 +109,7 @@ Scripts report structured results strictly by appending `KEY=VALUE` lines to `"$
 
 | Key | Emitted by | Requirement & semantics |
 |---|---|---|
-| `STATUS` | `migrate_cmd`, `ship_cmd` | Must equal `ok` on exit `0`. Missing or non-`ok` value fails closed to `DEPLOY_UNKNOWN`. |
+| `STATUS` | `migrate_cmd`, `ship_cmd` | Must equal `ok` on exit `0`. For `ship_cmd`, emitting `STATUS=preflight_blocked` while `DEPLOY_START=0` (or unset) indicates a clean pre-deploy stop before touching production and transitions the run to `BLOCKED` (retryable directly back to `AWAITING_ACCEPTANCE`) instead of `DEPLOY_UNKNOWN`. Any other missing or non-`ok` value fails closed to `DEPLOY_UNKNOWN`. |
 | `STAGE_VERIFIED_SHA` | `stage_cmd` | **Mandatory.** Must strictly equal `SHIPQUEUE_HEAD_COMMIT_SHA`; mismatch or absence transitions the run to `BLOCKED`. |
 | `STAGE_URL` | `stage_cmd` | Optional staging URL (`http://` or `https://`). Falls back to project `stage_url_template`. |
 | `SCREENSHOT_DESKTOP_PATH` | `stage_cmd` | Optional path to a desktop PNG screenshot (`<= 5 MiB`). If omitted, ShipQueue falls back to optional Playwright capture (`1440x900`). |
@@ -127,7 +127,7 @@ Scripts report structured results strictly by appending `KEY=VALUE` lines to `"$
 | Exit Code | `stage_cmd` | `migrate_cmd` | `ship_cmd` | `post_ship_cmd` |
 |---|---|---|---|---|
 | `0` | Success **if** `STAGE_VERIFIED_SHA == headCommitSha`; otherwise `BLOCKED`. | Success **if** `STATUS=ok`; otherwise `DEPLOY_UNKNOWN`. | Success **if** `STATUS=ok` -> atomic `SHIPPED` + release staging lock; otherwise `DEPLOY_UNKNOWN`. | Success (no warning). |
-| `3` | Pre-flight / verification failure -> `BLOCKED`. | Explicit failure -> `DEPLOY_UNKNOWN` (never auto-retried). | Explicit pre-flight / verification failure -> `DEPLOY_UNKNOWN` (never auto-retried; check `DEPLOY_START` and `REASON`). | Logged as `ship.post_ship.warning` (`SHIPPED` is never rolled back). |
+| `3` | Pre-flight / verification failure -> `BLOCKED`. | Explicit failure -> `DEPLOY_UNKNOWN` (never auto-retried). | If `STATUS=preflight_blocked` and `DEPLOY_START=0`/unset -> `BLOCKED` (safe to retry back to `AWAITING_ACCEPTANCE`). Otherwise `DEPLOY_UNKNOWN` (never auto-retried; check `DEPLOY_START` and `REASON`). | Logged as `ship.post_ship.warning` (`SHIPPED` is never rolled back). |
 | `4` | Treated as error -> `BLOCKED`. | Treated as error -> `DEPLOY_UNKNOWN`. | **If `REASON=ship_lock_busy`**: transitions to `SHIP_LOCK_BUSY` (safe to retry later). Otherwise `DEPLOY_UNKNOWN`. | Logged as `ship.post_ship.warning`. |
 | `5` | Treated as error -> `BLOCKED`. | Treated as error -> `DEPLOY_UNKNOWN`. | Signals `migration_required` -> transitions to `AWAITING_OWNER_MIGRATION`. | Logged as `ship.post_ship.warning`. |
 | Other non-zero / timeout / signal | `BLOCKED`. | `DEPLOY_UNKNOWN` (never auto-retried). | `DEPLOY_UNKNOWN` (never auto-retried). | Logged as `ship.post_ship.warning` (`SHIPPED` stays committed and staging lock stays released). |

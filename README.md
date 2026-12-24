@@ -111,10 +111,15 @@ Key guarantees:
 
 The built-in `/admin` interface gives the project owner full operational visibility and control without exposing runner credentials:
 
-- **Kanban board**: 7 live columns (Queue, Audit, In Progress, Verify / Premerge, Stage / Acceptance, Shipped, Attention / Paused) refreshed every 3 seconds with incremental event streaming.
+![ShipQueue /admin owner acceptance checklist](./docs/assets/admin-acceptance.png)
+
+![ShipQueue /admin project queue and infrastructure panels](./docs/assets/admin-board.png)
+
+- **Owner-first action queue & interactive acceptance checklist**: Packages requiring owner review surface at the top with a plain-language summary (`human_summary`) and step-by-step verification items (`check_steps`) linking directly to staging screens; marking an issue turns the decision action into a structured revision request (`REVISION_QUEUED`).
+- **Smart `auto_ship_safe` policy**: When `acceptance_policy: "auto_ship_safe"` is configured on a project, strictly internal packages (`user_visible_changes: false`, zero SQL migrations, zero `protected_paths`, zero pending `external_gates`, all 4 PREMERGE checks + `floor_guard` green) ship automatically while UI/SQL/protected changes pause at `AWAITING_ACCEPTANCE`.
+- **Project queue & 7-column Kanban board**: Compact per-project package list with a toggleable 7-column Kanban view (Queue, Audit, In Progress, Verify / Premerge, Stage / Acceptance, Shipped, Attention / Paused) refreshed every 3 seconds with incremental event streaming.
 - **Provider pools & quotas**: Real-time pool status (`healthy`, `cooldown`, `exhausted`, `disabled`), 5-hour and weekly remaining quota percentages, cooldown countdowns, manual probe trigger, and per-pool enable/disable toggles.
-- **Run detail & acceptance**: Phase timeline (model, input/output tokens, duration, commit SHA), desktop & mobile staging PNG screenshots, 4-point PREMERGE verdict + `floor_guard` exit code, `external_gates` satisfaction buttons, and owner decisions (`ship`, `request_revision`, `approve_expand_migrations`, `pause`, `resume`, `retry`, `cancel`).
-- **2-step `destructive_gate` confirmation**: Packages flagged as destructive (or containing contract migrations) require a server-issued cryptographic `confirm_nonce` tied to the exact `head_commit_sha` and actor before shipping.
+- **Run detail & 2-step `destructive_gate` confirmation**: Collapsible technical timeline (phase model, input/output tokens, duration, commit SHA, desktop & mobile staging PNG screenshots, 4-point PREMERGE evidence + `floor_guard` exit code) and server-issued cryptographic `confirm_nonce` tied to `head_commit_sha` for destructive or contract-migration releases.
 - **Incidents tab**: Live view of the Self-Improve incident queue (`open`, `fix_in_progress`, `ready_for_approval`, `applied`, `rolled_back`, `ignored`) with linked auto-fix packages and one-click ignore controls.
 
 ## Self-Improve Contour

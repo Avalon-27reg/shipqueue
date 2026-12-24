@@ -159,5 +159,7 @@ projects:
       migrate_cmd_sha256: "replace-with-64-char-hex-sha256-of-trusted-script"
       ship_cmd: "$HOME/.config/shipqueue/adapters/acme-ship.sh"
       ship_cmd_sha256: "replace-with-64-char-hex-sha256-of-trusted-script"
+      # Optional ship_cmd timeout in seconds (30..14400, default 900) for long CI/image transfers:
+      ship_timeout_sec: 1800
       post_ship_cmd: "$HOME/.config/shipqueue/adapters/acme-post-ship.sh"
       post_ship_cmd_sha256: "replace-with-64-char-hex-sha256-of-trusted-script"
