@@ -1,4 +1,5 @@
 import { parseAgyUsageJson } from "../adapters/agy.js";
+import { filterAllowedAdapterEnv } from "../adapters/types.js";
 import { resolvePoolFamily, resolvePoolHostEnv, type ProviderPoolConfig } from "../config.js";
 import { SecretRedactor } from "../security/redactor.js";
 import { runInSandbox } from "../security/sandbox.js";
@@ -11,6 +12,7 @@ export interface QuotaManagerOptions {
   apiClient?: RunnerApiClient;
   agentHomeBaseDir?: string;
   sandboxUser?: string;
+  adapterEnv?: Record<string, Record<string, string>>;
   redactor?: SecretRedactor;
   hostEnv?: NodeJS.ProcessEnv;
   runAgyUsage?: (pool: ProviderPoolConfig) => Promise<string>;
@@ -27,9 +29,11 @@ export class QuotaManager {
   private readonly poolsById: Map<string, ProviderPoolConfig>;
   private readonly pools: readonly ProviderPoolConfig[];
   private readonly healthMap = new Map<string, ProviderHealthState>();
+  private readonly seededPoolIds = new Set<string>();
   private readonly apiClient?: RunnerApiClient;
   private readonly agentHomeBaseDir?: string;
   private readonly sandboxUser?: string;
+  private readonly adapterEnv?: Record<string, Record<string, string>>;
   private readonly redactor: SecretRedactor;
   private readonly hostEnv: NodeJS.ProcessEnv;
   private readonly runAgyUsageImpl?: (pool: ProviderPoolConfig) => Promise<string>;
@@ -41,6 +45,7 @@ export class QuotaManager {
     this.apiClient = options.apiClient;
     this.agentHomeBaseDir = options.agentHomeBaseDir;
     this.sandboxUser = options.sandboxUser;
+    this.adapterEnv = options.adapterEnv;
     this.redactor = options.redactor ?? new SecretRedactor();
     this.hostEnv = options.hostEnv ?? process.env;
     this.runAgyUsageImpl = options.runAgyUsage;
@@ -94,8 +99,10 @@ export class QuotaManager {
   async syncFromServer(): Promise<void> {
     if (!this.apiClient?.listProviders) return;
     const { providers } = await this.apiClient.listProviders();
+    this.seededPoolIds.clear();
     for (const p of providers) {
       if (!this.poolsById.has(p.pool_id)) continue;
+      this.seededPoolIds.add(p.pool_id);
       this.healthMap.set(p.pool_id, {
         pool_id: p.pool_id,
         adapter: p.adapter,
@@ -132,6 +139,9 @@ export class QuotaManager {
         last_probe_at: state.last_probe_at,
         clear_probe_request: clearProbeRequest
       })
+      .then(() => {
+        this.seededPoolIds.add(state.pool_id);
+      })
       .catch(() => undefined);
   }
 
@@ -139,7 +149,12 @@ export class QuotaManager {
     if (this.runAgyUsageImpl) {
       return this.runAgyUsageImpl(pool);
     }
-    const { env } = resolvePoolHostEnv(pool, this.hostEnv);
+    const mergedEnv: Record<string, string> = {
+      ...(this.adapterEnv?.agy ?? {}),
+      ...(this.adapterEnv?.[pool.adapter] ?? {}),
+      ...resolvePoolHostEnv(pool, this.hostEnv).env
+    };
+    const filteredEnv = filterAllowedAdapterEnv(mergedEnv, { includeHostSecrets: true });
     const res = await runInSandbox({
       command: pool.binary ?? "agy",
       args: ["usage", "--json"],
@@ -147,7 +162,7 @@ export class QuotaManager {
       timeoutMs: 30_000,
       agentHomeBaseDir: this.agentHomeBaseDir,
       sandboxUser: this.sandboxUser,
-      extraEnv: env
+      extraEnv: filteredEnv
     });
     if (res.exitCode !== 0) {
       throw new Error(`agy usage --json exited ${res.exitCode}: ${res.stderr.trim()}`);
@@ -430,12 +445,21 @@ export class QuotaManager {
         !health ||
         health.status === "cooldown" ||
         health.probe_requested_at !== null ||
-        (pool.probe_kind === "agy_usage" && health.last_probe_at === null);
+        ((pool.probe_kind === "agy_usage" || pool.probe_kind === "http_models") &&
+          health.last_probe_at === null);
 
-      if (!shouldProbe) continue;
-      const outcome = await this.probePool(pool, now);
-      if (outcome.recovered) {
-        recoveredPoolIds.push(pool.id);
+      if (shouldProbe) {
+        const outcome = await this.probePool(pool, now);
+        if (outcome.recovered) {
+          recoveredPoolIds.push(pool.id);
+        }
+      }
+
+      if (!this.seededPoolIds.has(pool.id)) {
+        const current = this.healthMap.get(pool.id);
+        if (current) {
+          await this.persistHealth(current, false);
+        }
       }
     }
 

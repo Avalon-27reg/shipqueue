@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import {
   canTransition,
   importPackagesPayloadSchema,
@@ -7,6 +7,7 @@ import {
   isSelfImprovePackage,
   isStagingLockReleasedOnTransition,
   packageRunStatusSchema,
+  SELF_IMPROVE_PROJECT_SLUG,
   toPublicPackageDto,
   toPublicProjectDto,
   toPublicRunDto,
@@ -24,11 +25,18 @@ import {
   revisionDrafts,
   runs,
   stepCheckpoints,
+  systemIncidents,
+  systemState,
   type ShipQueueDb
 } from "@shipqueue/db";
 import { z } from "zod";
 import { getWebSecretRedactor } from "./auth";
-import { syncIncidentStatusOnRunTransitionTx } from "./self-improve-service";
+import {
+  getPendingSelfUpdateState,
+  syncIncidentStatusOnRunTransitionTx,
+  SYSTEM_STATE_DRAINING_KEY,
+  SYSTEM_STATE_PENDING_SELF_UPDATE_KEY
+} from "./self-improve-service";
 
 const DESTRUCTIVE_MARKER_RE = /\b(?:DROP|IRREVERSIBLE)\b|НЕОБРАТИМ/iu;
 const DESTRUCTIVE_SHIP_NONCE_STEP_KEY = "destructive_ship_nonce";
@@ -967,6 +975,12 @@ export async function decideRun(
             targetStatus = input.target_status;
           } else if (run.status === "SHIP_LOCK_BUSY") {
             targetStatus = "SHIPPING";
+          } else if (
+            run.status === "CONFLICT_BLOCKED" &&
+            run.headCommitSha === null &&
+            run.revisionNo === 0
+          ) {
+            targetStatus = "AUDITING";
           } else if (PAUSE_ORIGIN_STATES.has(run.status)) {
             // Only consult pause_origin when exiting a PAUSED/PAUSED_BUDGET/PAUSED_RECOVERY/BLOCKED state
             const [pauseOriginCp] = await tx
@@ -1067,6 +1081,22 @@ export async function decideRun(
           body: {
             code: "INVALID_TRANSITION",
             error: `Decision ${input.action} cannot transition ${run.status} -> ${targetStatus}`
+          }
+        };
+      }
+
+      if (
+        run.status === "CONFLICT_BLOCKED" &&
+        targetStatus === "AUDITING" &&
+        (run.headCommitSha !== null || run.revisionNo > 0)
+      ) {
+        return {
+          ok: false as const,
+          status: 400,
+          body: {
+            code: "INVALID_TRANSITION",
+            error:
+              "Transition CONFLICT_BLOCKED -> AUDITING is only allowed before any commits or revisions (head_commit_sha === null && revision_no === 0)"
           }
         };
       }
@@ -1211,6 +1241,11 @@ export async function decideRun(
 
     const nextStatus = targetStatus as PackageRunStatus;
     const isFailedRetryToQueued = run.status === "FAILED" && nextStatus === "QUEUED";
+    const isConflictResetToAuditing =
+      run.status === "CONFLICT_BLOCKED" &&
+      nextStatus === "AUDITING" &&
+      run.headCommitSha === null &&
+      run.revisionNo === 0;
     const shouldClearPremerge =
       isFailedRetryToQueued ||
       nextStatus === "REVISION_QUEUED" ||
@@ -1227,6 +1262,11 @@ export async function decideRun(
     };
     if (shouldClearPremerge) {
       runUpdate.premergeVerdictJson = null;
+    }
+    if (isConflictResetToAuditing) {
+      runUpdate.baseTrunkSha = null;
+      runUpdate.planSha256 = null;
+      runUpdate.scopeFilesJson = null;
     }
     if (run.status === "WAITING_QUOTA" && nextStatus !== "WAITING_QUOTA") {
       runUpdate.quotaOriginStatus = null;
@@ -1314,6 +1354,79 @@ export async function decideRun(
     if (isFailedRetryToQueued) {
       await tx.delete(stepCheckpoints).where(eq(stepCheckpoints.runId, run.id));
       await tx.delete(revisionDrafts).where(eq(revisionDrafts.runId, run.id));
+    }
+
+    if (isConflictResetToAuditing) {
+      await tx
+        .delete(stepCheckpoints)
+        .where(
+          and(
+            eq(stepCheckpoints.runId, run.id),
+            eq(stepCheckpoints.stepKey, "audit")
+          )
+        );
+    }
+
+    if (input.action === "mark_shipped") {
+      const updatedIncidents = await tx
+        .update(systemIncidents)
+        .set({
+          status: "applied",
+          fixRunId: run.id,
+          cooldownUntil: null,
+          resolutionNote: safeComment ?? "Marked shipped by owner"
+        })
+        .where(
+          or(
+            eq(systemIncidents.fixRunId, run.id),
+            eq(systemIncidents.fixPackageId, run.packageId)
+          )
+        )
+        .returning({ id: systemIncidents.id });
+
+      const [projRow] = await tx
+        .select({ slug: projects.slug })
+        .from(projects)
+        .where(eq(projects.id, run.projectId))
+        .limit(1);
+      const pendingSelfUpdate = await getPendingSelfUpdateState(tx);
+      const matchesPendingSelfUpdate = pendingSelfUpdate?.run_id === run.id;
+      const isSelfImproveRun =
+        matchesPendingSelfUpdate ||
+        updatedIncidents.length > 0 ||
+        projRow?.slug === SELF_IMPROVE_PROJECT_SLUG;
+
+      if (matchesPendingSelfUpdate || (isSelfImproveRun && !pendingSelfUpdate)) {
+        await tx
+          .delete(systemState)
+          .where(eq(systemState.key, SYSTEM_STATE_PENDING_SELF_UPDATE_KEY));
+      }
+      if (isSelfImproveRun) {
+        await tx
+          .insert(systemState)
+          .values({
+            key: SYSTEM_STATE_DRAINING_KEY,
+            valueJson: {
+              draining: false,
+              expires_at: null,
+              reason: "mark_shipped",
+              updated_by_runner_id: null
+            },
+            updatedAt: now
+          })
+          .onConflictDoUpdate({
+            target: systemState.key,
+            set: {
+              valueJson: {
+                draining: false,
+                expires_at: null,
+                reason: "mark_shipped",
+                updated_by_runner_id: null
+              },
+              updatedAt: now
+            }
+          });
+      }
     }
 
     if (

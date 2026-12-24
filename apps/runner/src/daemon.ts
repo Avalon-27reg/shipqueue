@@ -1,7 +1,11 @@
 import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  isPremergeGreen,
+  isSelfImprovePackage,
   SELF_IMPROVE_PROJECT_SLUG,
   type PackageRunStatus,
   type PremergeVerdict,
@@ -46,7 +50,8 @@ import {
   getDiffFiles,
   getHeadSha,
   getRefSha,
-  makeRunBranchAndWorktree
+  makeRunBranchAndWorktree,
+  runGit
 } from "./engine/git.js";
 import { HarnessRunner, type HarnessRunOutcome } from "./engine/harness.js";
 import { HeartbeatController } from "./engine/heartbeat.js";
@@ -88,6 +93,7 @@ export interface ShipQueueDaemonOptions {
   stageAdapter?: StageAdapter;
   prodAdapter?: ShellProdAdapter;
   screenshotCapturer?: ScreenshotCapturer;
+  screenshotOutputDir?: string;
   telegramToken?: string;
   telegramClient?: TelegramBotClient;
   forbiddenTelegramTokens?: readonly string[];
@@ -204,6 +210,7 @@ export class ShipQueueDaemon {
   private readonly stageAdapter: StageAdapter;
   private readonly prodAdapter: ShellProdAdapter;
   private readonly screenshotCapturer?: ScreenshotCapturer;
+  private readonly screenshotOutputDir?: string;
   private readonly redactor: SecretRedactor;
   private readonly pollIntervalMs: number;
   private readonly quotaProbeIntervalMs: number;
@@ -239,6 +246,7 @@ export class ShipQueueDaemon {
         : resolveRuntimeGitSha({ startDirs: [process.cwd(), moduleDir] });
     this.logger = options.logger ?? defaultLogger;
     this.screenshotCapturer = options.screenshotCapturer;
+    this.screenshotOutputDir = options.screenshotOutputDir;
     this.stageAdapter = options.stageAdapter ?? new StageAdapter();
     this.prodAdapter = options.prodAdapter ?? new ShellProdAdapter();
 
@@ -260,6 +268,7 @@ export class ShipQueueDaemon {
         apiClient: options.apiClient,
         agentHomeBaseDir: options.config.runner.agent_home,
         sandboxUser: options.config.runner.sandbox_user,
+        adapterEnv: options.config.runner.adapter_env,
         redactor: this.redactor,
         fetchImpl: options.fetchImpl
       });
@@ -337,36 +346,97 @@ export class ShipQueueDaemon {
     }
   }
 
-  async checkQuotaAttentionAndNotify(): Promise<boolean> {
+  private async notifyWaitingQuotaCards(
+    cards: readonly PendingCardItem[],
+    now: Date = new Date()
+  ): Promise<boolean> {
+    if (!this.telegramClient || this.getAllowedChatIds().length === 0) {
+      return false;
+    }
+    const maxWaitMinutes = this.config.routing?.max_quota_wait_minutes ?? 480;
+    const maxWaitMs = maxWaitMinutes * 60_000;
+    let notified = false;
+
+    for (const item of cards) {
+      if (item.run.status !== "WAITING_QUOTA") continue;
+      const noResumeAt = item.run.resume_at == null;
+      const sinceIso =
+        item.latest_event?.event_type === "quota.wait"
+          ? item.latest_event.created_at
+          : item.run.updated_at;
+      const sinceMs = Date.parse(sinceIso);
+      const waitedMs = Number.isFinite(sinceMs) ? Math.max(0, now.getTime() - sinceMs) : 0;
+      const exceededMaxWait = waitedMs > maxWaitMs;
+      if (!noResumeAt && !exceededMaxWait) continue;
+
+      const reasonKind = noResumeAt ? "no_resume_at" : "max_wait_exceeded";
+      const waitDedupKey = `quota:waiting_attention:${item.run.id}:${reasonKind}`;
+      if (this.sentCardKeys.has(waitDedupKey)) continue;
+
+      const detail = noResumeAt
+        ? "время автовозобновления не задано (исчерпана квота провайдера)"
+        : `ожидание квоты превысило ${Math.round(waitedMs / 60_000)} мин (лимит ${maxWaitMinutes} мин)`;
+      const text = [
+        `[${item.project.name}] Требуется внимание по квоте: ${item.package.key} - ${item.package.title}`,
+        "",
+        `Запуск ${item.run.id.slice(0, 8)} находится в WAITING_QUOTA: ${detail}.`,
+        "Проверьте состояние пулов моделей в панели /admin."
+      ].join("\n");
+      await this.notifyChatsText(text);
+      this.rememberSentCardKey(waitDedupKey);
+      notified = true;
+    }
+
+    return notified;
+  }
+
+  async checkQuotaAttentionAndNotify(
+    now: Date = new Date(),
+    options?: { skipPendingCardsFetch?: boolean }
+  ): Promise<boolean> {
     if (!this.telegramClient) return false;
     const chatIds = this.getAllowedChatIds();
     if (chatIds.length === 0) return false;
 
+    let notified = false;
     const exhaustedDedupKey = "quota:all_cloud_exhausted";
     if (this.quotaManager.areAllCloudPoolsExhausted()) {
-      if (this.sentCardKeys.has(exhaustedDedupKey)) {
-        return false;
+      if (!this.sentCardKeys.has(exhaustedDedupKey)) {
+        const exhaustedPools = Array.from(this.quotaManager.getHealthMap().values())
+          .filter((h) => h.status === "exhausted")
+          .map((h) => `- ${h.pool_id} (${h.family}): ${h.last_error ?? "exhausted (402)"}`);
+        const text = [
+          "[ShipQueue] Требуется внимание: все облачные пулы исчерпаны (exhausted / 402)",
+          "",
+          ...exhaustedPools,
+          "",
+          "Пополните баланс/квоты и включите пулы заново."
+        ].join("\n");
+        await this.notifyChatsText(text);
+        this.rememberSentCardKey(exhaustedDedupKey);
+        notified = true;
       }
-      const exhaustedPools = Array.from(this.quotaManager.getHealthMap().values())
-        .filter((h) => h.status === "exhausted")
-        .map((h) => `- ${h.pool_id} (${h.family}): ${h.last_error ?? "exhausted (402)"}`);
-      const text = [
-        "[ShipQueue] Требуется внимание: все облачные пулы исчерпаны (exhausted / 402)",
-        "",
-        ...exhaustedPools,
-        "",
-        "Пополните баланс/квоты и включите пулы заново."
-      ].join("\n");
-      await this.notifyChatsText(text);
-      this.rememberSentCardKey(exhaustedDedupKey);
-      return true;
+    } else {
+      this.sentCardKeys.delete(exhaustedDedupKey);
     }
 
-    this.sentCardKeys.delete(exhaustedDedupKey);
-    return false;
+    if (!options?.skipPendingCardsFetch && this.apiClient.getPendingCards) {
+      const { cards } = await this.apiClient.getPendingCards({
+        project_slugs: Object.keys(this.config.projects)
+      });
+      const cardNotified = await this.notifyWaitingQuotaCards(cards, now);
+      if (cardNotified) {
+        notified = true;
+      }
+    }
+
+    return notified;
   }
 
-  async probeQuotasAndWake(now: Date = new Date()): Promise<{
+  async probeQuotasAndWake(
+    now: Date = new Date(),
+    options?: { skipPendingCardsFetch?: boolean }
+  ): Promise<{
     recoveredPoolIds: string[];
     wokenRunIds: string[];
   }> {
@@ -393,7 +463,7 @@ export class ShipQueueDaemon {
       wokenRunIds = wakeRes.woken_run_ids;
     }
 
-    await this.checkQuotaAttentionAndNotify().catch(() => undefined);
+    await this.checkQuotaAttentionAndNotify(now, options).catch(() => undefined);
     return { recoveredPoolIds: probe.recoveredPoolIds, wokenRunIds };
   }
 
@@ -426,6 +496,66 @@ export class ShipQueueDaemon {
     }
   }
 
+  private async sanitizeAllowedScreenshotPath(rawPath: unknown): Promise<string | undefined> {
+    if (typeof rawPath !== "string") return undefined;
+    const candidate = rawPath.trim();
+    if (!candidate || candidate.includes("\0") || !path.isAbsolute(candidate)) {
+      return undefined;
+    }
+    const resolvedCandidate = path.resolve(candidate);
+    const allowedDirs = [
+      path.join(os.tmpdir(), "shipqueue-screenshots"),
+      ...(this.screenshotOutputDir ? [this.screenshotOutputDir] : [])
+    ];
+    for (const dir of allowedDirs) {
+      try {
+        const dirLstat = await fs.lstat(dir).catch(() => null);
+        if (!dirLstat || dirLstat.isSymbolicLink() || !dirLstat.isDirectory()) {
+          continue;
+        }
+        const realDir = await fs.realpath(dir);
+        let rel: string | null = null;
+        for (const base of [realDir, path.resolve(dir)]) {
+          const r = path.relative(base, resolvedCandidate);
+          if (r && !r.startsWith("..") && !path.isAbsolute(r)) {
+            rel = r;
+            break;
+          }
+        }
+        if (!rel) continue;
+
+        const segments = rel.split(path.sep).filter(Boolean);
+        if (segments.length === 0) continue;
+
+        let cur = realDir;
+        let segmentsOk = true;
+        for (let i = 0; i < segments.length; i += 1) {
+          cur = path.join(cur, segments[i]!);
+          const segStat = await fs.lstat(cur).catch(() => null);
+          if (!segStat || segStat.isSymbolicLink()) {
+            segmentsOk = false;
+            break;
+          }
+          const isLast = i === segments.length - 1;
+          if (isLast ? !segStat.isFile() : !segStat.isDirectory()) {
+            segmentsOk = false;
+            break;
+          }
+        }
+        if (!segmentsOk) continue;
+
+        const realCandidate = await fs.realpath(cur);
+        const prefix = realDir.endsWith(path.sep) ? realDir : `${realDir}${path.sep}`;
+        if (realCandidate === cur && realCandidate.startsWith(prefix)) {
+          return realCandidate;
+        }
+      } catch {
+        continue;
+      }
+    }
+    return undefined;
+  }
+
   private async runWorktreeSetupCmds(
     projectCfg: ProjectConfig,
     worktreePath: string,
@@ -436,7 +566,8 @@ export class ShipQueueDaemon {
     if (cmds.length === 0) return { ok: true };
     const combinedSignal = linkSignals(signal, heartbeat.signal);
     return this.buildSemaphore.withPermit(async () => {
-      for (const setupCmd of cmds) {
+      for (let idx = 0; idx < cmds.length; idx += 1) {
+        const setupCmd = cmds[idx]!;
         const setupRes = await runInSandbox({
           command: "/bin/sh",
           args: ["-c", setupCmd],
@@ -454,7 +585,7 @@ export class ShipQueueDaemon {
             .slice(0, 800);
           return {
             ok: false as const,
-            reason: `WORKTREE_SETUP_FAILED: "${setupCmd}" exited ${String(setupRes.exitCode)}: ${output}`
+            reason: `WORKTREE_SETUP_FAILED: worktree_setup_cmds[${idx}] exited ${String(setupRes.exitCode)}: ${output}`
           };
         }
       }
@@ -682,7 +813,14 @@ export class ShipQueueDaemon {
             PENDING_SELF_UPDATE_SHA: pending.new_sha,
             PENDING_SELF_UPDATE_PREV_SHA: pending.prev_sha,
             PENDING_SELF_UPDATE_DIR: pending.release_dir,
-            SHIPQUEUE_PREV_BOOT_ID: pending.prev_boot_id ?? this.bootId
+            SHIPQUEUE_PREV_BOOT_ID: pending.prev_boot_id ?? this.bootId,
+            ...(this.config.self_improve?.draining_timeout_min !== undefined
+              ? {
+                  SHIPQUEUE_DRAIN_TIMEOUT_MIN: String(
+                    this.config.self_improve.draining_timeout_min
+                  )
+                }
+              : {})
           }
         });
         if (!postRes.ok) {
@@ -762,6 +900,11 @@ export class ShipQueueDaemon {
     });
 
     try {
+      const existingBranchCheck = await runGit(
+        projectCfg.repo_path,
+        ["show-ref", "--verify", "--quiet", `refs/heads/${branchName}`],
+        { allowFailure: true }
+      );
       await createCleanWorktree({
         repoPath: projectCfg.repo_path,
         worktreePath,
@@ -770,7 +913,11 @@ export class ShipQueueDaemon {
         hasRemote: projectCfg.has_remote
       });
 
-      const headCommitSha = params.run.head_commit_sha ?? (await getHeadSha(worktreePath));
+      const actualHeadSha = await getHeadSha(worktreePath);
+      const headCommitSha =
+        existingBranchCheck.exitCode === 0
+          ? actualHeadSha
+          : params.run.head_commit_sha ?? actualHeadSha;
 
       const stageRes = await this.stageAdapter.deploy({
         apiClient: this.apiClient,
@@ -783,6 +930,7 @@ export class ShipQueueDaemon {
         premergeVerdict: params.premergeVerdict,
         adminPublicUrl: this.config.telegram?.admin_public_url ?? null,
         screenshotCapturer: this.screenshotCapturer,
+        screenshotOutputDir: this.screenshotOutputDir,
         buildSemaphore: this.buildSemaphore,
         redactor: this.redactor,
         signal: linkSignals(signal, heartbeat.signal),
@@ -802,7 +950,67 @@ export class ShipQueueDaemon {
         );
 
         let autoShipTriggered = false;
-        if (projectCfg.acceptance_policy === "auto_ship_safe") {
+        const decideFn = this.bridgeApiClient
+          ? (payload: Record<string, unknown>) => this.bridgeApiClient!.decideRun(payload)
+          : this.apiClient.decideRun
+            ? (payload: Record<string, unknown>) => this.apiClient.decideRun!(payload)
+            : null;
+
+        const isSelfImprove = isSelfImprovePackage(params.project.slug, params.pkg.key);
+        if (isSelfImprove && this.config.self_improve?.auto_apply === true && decideFn) {
+          const canAutoApplySelfImprove =
+            Boolean(headCommitSha) &&
+            stageRes.stageVerifiedSha === headCommitSha &&
+            isPremergeGreen(params.premergeVerdict) &&
+            params.premergeVerdict.floor_guard.exit_code === 0 &&
+            !params.pkg.destructive_gate &&
+            !stageRes.brief.hasContractMigration &&
+            stageRes.brief.migrationFiles.length === 0;
+
+          if (canAutoApplySelfImprove) {
+            try {
+              await decideFn({
+                run_id: params.run.id,
+                action: "ship",
+                expected_commit_sha: headCommitSha,
+                idempotency_key: `self-improve-auto-apply:${params.run.id}:${headCommitSha}`,
+                actor: "policy:self_improve.auto_apply",
+                source: "runner",
+                comment: "self_improve.auto_apply passed (PREMERGE green & stage_verified_sha matched)"
+              });
+              this.pendingDirectAck.add(directKey);
+              this.pendingDirectAck.add(
+                makeDirectAckKey(params.run.id, "AWAITING_ACCEPTANCE", headCommitSha)
+              );
+              autoShipTriggered = true;
+              try {
+                await this.apiClient.appendEvent({
+                  run_id: params.run.id,
+                  project_id: params.project.id,
+                  event_type: "stage.auto_ship.triggered",
+                  level: "info",
+                  message: `Автовыкат (self_improve.auto_apply): коммит ${headCommitSha.slice(0, 12)} прошёл PREMERGE и стенд`,
+                  payload_json: {
+                    head_commit_sha: headCommitSha,
+                    policy: "self_improve.auto_apply"
+                  }
+                });
+              } catch (evErr) {
+                this.logger.warn(
+                  `Best-effort stage.auto_ship.triggered event failed for ${params.run.id}: ${
+                    evErr instanceof Error ? evErr.message : String(evErr)
+                  }`
+                );
+              }
+            } catch (err) {
+              this.logger.warn(
+                `self_improve.auto_apply decideRun failed for ${params.run.id}; falling back to manual acceptance: ${
+                  err instanceof Error ? err.message : String(err)
+                }`
+              );
+            }
+          }
+        } else if (!isSelfImprove && projectCfg.acceptance_policy === "auto_ship_safe" && decideFn) {
           const changedFiles = await getDiffFiles(worktreePath, projectCfg.base_ref).catch(() => []);
           const eligibility = evaluateAutoShipEligibility({
             projectSlug: params.project.slug,
@@ -817,13 +1025,7 @@ export class ShipQueueDaemon {
             changedFiles
           });
 
-          const decideFn = this.bridgeApiClient
-            ? (payload: Record<string, unknown>) => this.bridgeApiClient!.decideRun(payload)
-            : this.apiClient.decideRun
-              ? (payload: Record<string, unknown>) => this.apiClient.decideRun!(payload)
-              : null;
-
-          if (eligibility.eligible && decideFn) {
+          if (eligibility.eligible) {
             try {
               await decideFn({
                 run_id: params.run.id,
@@ -834,22 +1036,30 @@ export class ShipQueueDaemon {
                 source: "runner",
                 comment: eligibility.reason
               });
-              await this.apiClient.appendEvent({
-                run_id: params.run.id,
-                project_id: params.project.id,
-                event_type: "stage.auto_ship.triggered",
-                level: "info",
-                message: `Автовыкат (auto_ship_safe): ${eligibility.reason}`,
-                payload_json: {
-                  head_commit_sha: headCommitSha,
-                  changed_files_count: changedFiles.length
-                }
-              });
               this.pendingDirectAck.add(directKey);
               this.pendingDirectAck.add(
                 makeDirectAckKey(params.run.id, "AWAITING_ACCEPTANCE", headCommitSha)
               );
               autoShipTriggered = true;
+              try {
+                await this.apiClient.appendEvent({
+                  run_id: params.run.id,
+                  project_id: params.project.id,
+                  event_type: "stage.auto_ship.triggered",
+                  level: "info",
+                  message: `Автовыкат (auto_ship_safe): ${eligibility.reason}`,
+                  payload_json: {
+                    head_commit_sha: headCommitSha,
+                    changed_files_count: changedFiles.length
+                  }
+                });
+              } catch (evErr) {
+                this.logger.warn(
+                  `Best-effort stage.auto_ship.triggered event failed for ${params.run.id}: ${
+                    evErr instanceof Error ? evErr.message : String(evErr)
+                  }`
+                );
+              }
             } catch (err) {
               this.logger.warn(
                 `auto_ship_safe decideRun failed for ${params.run.id}; falling back to manual acceptance: ${
@@ -861,6 +1071,18 @@ export class ShipQueueDaemon {
         }
 
         if (!autoShipTriggered && this.telegramBridge && !this.pendingDirectAck.has(directKey)) {
+          const [safeDesktopPath, safeMobilePath] = await Promise.all([
+            this.sanitizeAllowedScreenshotPath(stageRes.brief.screenshots.desktopPath),
+            this.sanitizeAllowedScreenshotPath(stageRes.brief.screenshots.mobilePath)
+          ]);
+          const sanitizedBrief = {
+            ...stageRes.brief,
+            screenshots: {
+              ...stageRes.brief.screenshots,
+              desktopPath: safeDesktopPath,
+              mobilePath: safeMobilePath
+            }
+          };
           const updatedRun: PublicRunDto = {
             ...params.run,
             status: "AWAITING_ACCEPTANCE",
@@ -872,7 +1094,7 @@ export class ShipQueueDaemon {
             await this.telegramBridge.sendAcceptanceCard(
               chatId,
               { run: updatedRun, package: params.pkg, project: params.project },
-              stageRes.brief
+              sanitizedBrief
             );
           }
           this.pendingDirectAck.add(directKey);
@@ -975,11 +1197,13 @@ export class ShipQueueDaemon {
         run: claimed.run,
         projectConfig: projectCfg,
         worktreePath,
+        checkpoints: claimed.checkpoints,
         ownerApprovedExpandMigrations: Boolean(claimed.owner_approved_expand_migrations),
         buildSemaphore: this.buildSemaphore,
         agentHomeBaseDir: this.config.runner.agent_home,
         sandboxUser: this.config.runner.sandbox_user,
         redactor: this.redactor,
+        drainingTimeoutMin: this.config.self_improve?.draining_timeout_min,
         signal: linkSignals(signal, heartbeat.signal),
         postShipSignal: signal,
         onSpawn: (pgid) => heartbeat.setActivePgid(pgid),
@@ -1152,6 +1376,10 @@ export class ShipQueueDaemon {
     const chatIds = this.getAllowedChatIds();
     if (chatIds.length === 0) return false;
 
+    if (item.run.status === "WAITING_QUOTA") {
+      return false;
+    }
+
     const eventVersion =
       item.latest_event?.id != null
         ? `ev:${item.latest_event.id}`
@@ -1198,14 +1426,10 @@ export class ShipQueueDaemon {
         case "AWAITING_ACCEPTANCE": {
           if (item.run.premerge_verdict_json && (item.run.stage_verified_sha || item.run.head_commit_sha)) {
             const stageCp = item.checkpoints.find((c) => c.step_key === "staging");
-            const desktopPath =
-              typeof stageCp?.payload_json?.screenshots_desktop === "string"
-                ? stageCp.payload_json.screenshots_desktop
-                : undefined;
-            const mobilePath =
-              typeof stageCp?.payload_json?.screenshots_mobile === "string"
-                ? stageCp.payload_json.screenshots_mobile
-                : undefined;
+            const [desktopPath, mobilePath] = await Promise.all([
+              this.sanitizeAllowedScreenshotPath(stageCp?.payload_json?.screenshots_desktop),
+              this.sanitizeAllowedScreenshotPath(stageCp?.payload_json?.screenshots_mobile)
+            ]);
             const brief = buildAcceptanceBrief(
               {
                 projectName: item.project.name,
@@ -1274,6 +1498,7 @@ export class ShipQueueDaemon {
     const { cards, pending_gates: pendingGates = [] } = await this.apiClient.getPendingCards({
       project_slugs: Object.keys(this.config.projects)
     });
+    await this.notifyWaitingQuotaCards(cards).catch(() => undefined);
     let dispatched = 0;
     for (const item of cards) {
       const sent = await this.dispatchCardItem(item);
@@ -1370,6 +1595,10 @@ export class ShipQueueDaemon {
     } else {
       harnessOutcome = await this.harness.executeClaimedRun(claimRes);
       finalStatus = harnessOutcome.status;
+
+      if (harnessOutcome.status === "WAITING_QUOTA") {
+        await this.checkQuotaAttentionAndNotify().catch(() => undefined);
+      }
 
       if (harnessOutcome.status === "READY_FOR_STAGING") {
         const readyRun: PublicRunDto = {
@@ -1517,13 +1746,15 @@ export class ShipQueueDaemon {
         try {
           if (Date.now() - this.lastQuotaProbeAtMs >= this.quotaProbeIntervalMs) {
             this.lastQuotaProbeAtMs = Date.now();
-            await this.probeQuotasAndWake().catch((err) => {
-              this.logger.warn(
-                `Quota probe error: ${this.redactor.redactString(
-                  err instanceof Error ? err.message : String(err)
-                )}`
-              );
-            });
+            await this.probeQuotasAndWake(new Date(), { skipPendingCardsFetch: true }).catch(
+              (err) => {
+                this.logger.warn(
+                  `Quota probe error: ${this.redactor.redactString(
+                    err instanceof Error ? err.message : String(err)
+                  )}`
+                );
+              }
+            );
           } else {
             await this.checkRequestedProbesNow().catch((err) => {
               this.logger.warn(

@@ -37,7 +37,12 @@ import {
   type ProviderPoolConfig,
   type RunnerConfig
 } from "../config.js";
-import { matchProtectedPaths, normalizeRelPath } from "../security/protected-paths.js";
+import {
+  matchProtectedPaths,
+  normalizeRelPath,
+  resolveSafeRepoFile,
+  writeSafeRepoFile
+} from "../security/protected-paths.js";
 import { SecretRedactor } from "../security/redactor.js";
 import { runInSandbox, SandboxAbortedError } from "../security/sandbox.js";
 import {
@@ -60,6 +65,7 @@ import {
   getHeadSha,
   getRefSha,
   getWorkingTreeChangedFiles,
+  isAncestor,
   keepFailedWorktree as preserveFailedWorktree,
   makeRunBranchAndWorktree,
   pruneExpiredFailedWorktrees,
@@ -268,6 +274,7 @@ export class HarnessRunner {
         apiClient: options.apiClient,
         agentHomeBaseDir: options.config.runner.agent_home,
         sandboxUser: options.config.runner.sandbox_user,
+        adapterEnv: options.config.runner.adapter_env,
         redactor: this.redactor,
         hostEnv: this.hostEnv
       });
@@ -462,7 +469,10 @@ export class HarnessRunner {
     let localEligible = Boolean(claimed.run.local_eligible);
     const escalationThreshold = this.config.routing?.escalation_after_failures ?? 2;
 
-    const workflowContext = await readDeclarativeWorkflowContext(projectCfg.repo_path);
+    const rawWorkflowContext = await readDeclarativeWorkflowContext(projectCfg.repo_path);
+    const workflowContext = rawWorkflowContext
+      ? this.redactor.redactString(rawWorkflowContext)
+      : null;
     const isSelfImprove = isSelfImprovePackage(claimed.project.slug, claimed.package.key);
     const inlinePlanMd =
       typeof claimed.package.inline_plan_md === "string" &&
@@ -912,13 +922,29 @@ export class HarnessRunner {
           let planTextForAudit: string;
           let planSha256: string;
           if (inlinePlanMd !== null) {
-            planTextForAudit = inlinePlanMd;
+            planTextForAudit = this.redactor.redactString(inlinePlanMd);
             planSha256 = crypto.createHash("sha256").update(inlinePlanMd, "utf8").digest("hex");
           } else {
-            const planFileInClone = path.join(auditCloneDir, claimed.package.plan_path);
-            const planBytes = await fs.readFile(planFileInClone);
-            planTextForAudit = planBytes.toString("utf8");
+            const safePlanFileInClone = await resolveSafeRepoFile(
+              auditCloneDir,
+              claimed.package.plan_path
+            );
+            const planBytes = await fs.readFile(safePlanFileInClone);
+            planTextForAudit = this.redactor.redactString(planBytes.toString("utf8"));
             planSha256 = crypto.createHash("sha256").update(planBytes).digest("hex");
+          }
+
+          let auditNotesForPrompt = "";
+          if (
+            typeof claimed.package.audit_path === "string" &&
+            claimed.package.audit_path.trim().length > 0
+          ) {
+            const safeAuditFileInClone = await resolveSafeRepoFile(
+              auditCloneDir,
+              claimed.package.audit_path
+            );
+            const rawAuditBytes = await fs.readFile(safeAuditFileInClone, "utf8");
+            auditNotesForPrompt = this.redactor.redactString(rawAuditBytes);
           }
 
           const auditPromptTemplate = await loadBuiltinAuditPrompt();
@@ -927,11 +953,16 @@ export class HarnessRunner {
           );
           const ownerInputResponse =
             typeof ownerInputCheckpoint?.payload_json?.response === "string"
-              ? ownerInputCheckpoint.payload_json.response.trim()
+              ? this.redactor.redactString(ownerInputCheckpoint.payload_json.response.trim())
               : "";
           const prompt = [
             auditPromptTemplate,
-            workflowContext ? `\n## Repository Context (.shipqueue/WORKFLOW.md)\n${workflowContext}` : "",
+            workflowContext
+              ? `\n## Repository Context (.shipqueue/WORKFLOW.md)\n${this.redactor.redactString(workflowContext)}`
+              : "",
+            auditNotesForPrompt
+              ? `\n## Package Audit Notes (${claimed.package.audit_path})\n${auditNotesForPrompt}`
+              : "",
             ownerInputResponse ? `\n## Owner Clarification (owner_input)\n${ownerInputResponse}` : "",
             `\n## Target Plan (${claimed.package.plan_path})\n${planTextForAudit}`
           ]
@@ -1189,11 +1220,15 @@ export class HarnessRunner {
       if (!baseTrunkSha) {
         baseTrunkSha = wt.baseSha;
       }
+      if (claimed.run.head_commit_sha !== null) {
+        headCommitSha = await getHeadSha(worktreePath);
+      }
 
       const setupCmds = projectCfg.worktree_setup_cmds ?? [];
       if (setupCmds.length > 0) {
         const setupError = await this.buildSemaphore.withPermit(async () => {
-          for (const setupCmd of setupCmds) {
+          for (let idx = 0; idx < setupCmds.length; idx += 1) {
+            const setupCmd = setupCmds[idx]!;
             const setupRes = await runInSandbox({
               command: "/bin/sh",
               args: ["-c", setupCmd],
@@ -1205,7 +1240,7 @@ export class HarnessRunner {
             });
             heartbeat.setActivePgid(null);
             if (setupRes.exitCode !== 0) {
-              return `WORKTREE_SETUP_FAILED: "${setupCmd}" exited ${setupRes.exitCode}: ${this.redactor.redactString(`${setupRes.stdout}\n${setupRes.stderr}`).trim().slice(0, 800)}`;
+              return `WORKTREE_SETUP_FAILED: worktree_setup_cmds[${idx}] exited ${setupRes.exitCode}: ${this.redactor.redactString(`${setupRes.stdout}\n${setupRes.stderr}`).trim().slice(0, 800)}`;
             }
           }
           return null;
@@ -1222,10 +1257,14 @@ export class HarnessRunner {
         const runPhaseVerifyCmds = async (
           cwd: string,
           cmds: readonly string[]
-        ): Promise<{ ok: true } | { ok: false; cmd: string; exitCode: number | null; output: string }> => {
+        ): Promise<
+          | { ok: true }
+          | { ok: false; cmd: string; cmdIndex: number; exitCode: number | null; output: string }
+        > => {
           if (cmds.length === 0) return { ok: true };
           return this.buildSemaphore.withPermit(async () => {
-            for (const cmd of cmds) {
+            for (let idx = 0; idx < cmds.length; idx += 1) {
+              const cmd = cmds[idx]!;
               const res = await runInSandbox({
                 command: "/bin/sh",
                 args: ["-c", cmd],
@@ -1240,6 +1279,7 @@ export class HarnessRunner {
                 return {
                   ok: false as const,
                   cmd,
+                  cmdIndex: idx,
                   exitCode: res.exitCode,
                   output: `${res.stdout}\n${res.stderr}`.trim()
                 };
@@ -1402,7 +1442,8 @@ export class HarnessRunner {
           { ok: true; rebased: boolean } | { ok: false; outcome: HarnessRunOutcome }
         > => {
           const latestBaseSha = await getRefSha(projectCfg.repo_path, projectCfg.base_ref);
-          if (latestBaseSha !== baseTrunkSha) {
+          const baseNotAncestor = !(await isAncestor(worktreePath!, latestBaseSha, "HEAD"));
+          if (latestBaseSha !== baseTrunkSha || baseNotAncestor) {
             // Only auto-resolve shared_merge_files via --ours when regenerate cmds are configured;
             // otherwise fail-closed to CONFLICT_BLOCKED so branch edits are never silently dropped.
             const autoResolveSharedFiles =
@@ -1424,7 +1465,7 @@ export class HarnessRunner {
                 run_id: claimed.run.id,
                 to_status: "CONFLICT_BLOCKED",
                 head_commit_sha: headCommitSha,
-                base_trunk_sha: latestBaseSha,
+                base_trunk_sha: baseTrunkSha,
                 executor_families_json: Array.from(executorFamilies),
                 reason: "REBASE_CONFLICT"
               });
@@ -1484,10 +1525,19 @@ export class HarnessRunner {
         // Check scope_files drift against base_ref since AUDITING before starting work
         if (auditTrunkShaForDrift && auditScopeFiles.length > 0) {
           const latestBaseSha = await getRefSha(projectCfg.repo_path, projectCfg.base_ref);
-          if (latestBaseSha !== auditTrunkShaForDrift) {
+          let driftBaseSha: string | null = auditTrunkShaForDrift;
+          if (headCommitSha !== null) {
+            const mbRes = await runGit(worktreePath!, ["merge-base", latestBaseSha, "HEAD"], {
+              allowFailure: true
+            });
+            if (mbRes.exitCode === 0 && mbRes.stdout.trim().length > 0) {
+              driftBaseSha = mbRes.stdout.trim();
+            }
+          }
+          if (driftBaseSha && latestBaseSha !== driftBaseSha) {
             const baseChangedFiles = await getDiffFilesBetween(
               projectCfg.repo_path,
-              auditTrunkShaForDrift,
+              driftBaseSha,
               latestBaseSha
             );
             const sharedMergeSet = new Set(
@@ -1507,14 +1557,14 @@ export class HarnessRunner {
               const reason = `SCOPE_FILES_DRIFT: ${drifted.join(", ")} changed on ${projectCfg.base_ref} after audit`;
               await this.emitEvent(claimed, "git.scope_drift.conflict", reason, "error", {
                 drifted_files: drifted,
-                audit_trunk_sha: auditTrunkShaForDrift,
+                audit_trunk_sha: driftBaseSha,
                 latest_base_sha: latestBaseSha
               });
               await this.apiClient.transition({
                 run_id: claimed.run.id,
                 to_status: "CONFLICT_BLOCKED",
                 head_commit_sha: headCommitSha,
-                base_trunk_sha: latestBaseSha,
+                base_trunk_sha: baseTrunkSha,
                 executor_families_json: Array.from(executorFamilies),
                 reason
               });
@@ -1564,8 +1614,10 @@ export class HarnessRunner {
 
             const revPrompt = [
               `Execute revision round #${revisionNo} (attempt ${attempt}).`,
-              workflowContext ? `Repository context:\n${workflowContext}` : "",
-              `Owner feedback items:\n${JSON.stringify(claimed.revision_draft, null, 2)}`,
+              workflowContext
+                ? `Repository context:\n${this.redactor.redactString(workflowContext)}`
+                : "",
+              `Owner feedback items:\n${this.redactor.redactString(JSON.stringify(claimed.revision_draft, null, 2))}`,
               lastFeedback ? `Previous attempt feedback to fix:\n${lastFeedback}` : ""
             ]
               .filter(Boolean)
@@ -1601,10 +1653,12 @@ export class HarnessRunner {
             if (!verifyRes.ok) {
               const sig = computeErrorSignature(verifyRes.cmd, verifyRes.exitCode, verifyRes.output);
               if (sig === lastErrorSig) {
-                return await blockRun(`CIRCUIT_BREAKER: repeated phase_verify failure (${sig})`);
+                return await blockRun(
+                  `CIRCUIT_BREAKER: repeated phase_verify failure (phase_verify_cmds[${verifyRes.cmdIndex}] exited ${String(verifyRes.exitCode)}, sig=${sig})`
+                );
               }
               lastErrorSig = sig;
-              lastFeedback = `Command "${verifyRes.cmd}" exited ${verifyRes.exitCode}:\n${this.redactor.redactString(formatCommandFailureOutput(verifyRes.output, 3000))}`;
+              lastFeedback = `Step phase_verify_cmds[${verifyRes.cmdIndex}] exited ${verifyRes.exitCode}:\n${this.redactor.redactString(formatCommandFailureOutput(verifyRes.output, 3000))}`;
               continue;
             }
 
@@ -1629,7 +1683,7 @@ export class HarnessRunner {
             const boundedRevDiff = formatBoundedDiffForPrompt(diffText, revDiffFiles);
             const reviewRes = await runReadOnlyReview(
               worktreePath,
-              `Review revision #${revisionNo}. Output strict JSON ONLY with no extra keys: {"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...","findings":[]}.\n\nDiff:\n${boundedRevDiff}`
+              `Review revision #${revisionNo}. Output strict JSON ONLY with no extra keys: {"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...","findings":[]}.\n\nDiff:\n${this.redactor.redactString(boundedRevDiff)}`
             );
             if (reviewRes.kind === "outcome") return reviewRes.outcome;
 
@@ -1665,10 +1719,13 @@ export class HarnessRunner {
           currentStatus = "VERIFYING";
         } else {
           // ---- PLAN MODE: requires >= 1 open [ ] phase (0 open phases = fail-closed BLOCKED) ----
-          const planFilePath =
-            inlinePlanMd === null ? path.join(worktreePath, claimed.package.plan_path) : null;
-          let planContent =
-            inlinePlanMd !== null ? inlinePlanMd : await fs.readFile(planFilePath!, "utf8");
+          const hasFileBasedPlan = inlinePlanMd === null;
+          let planContent = hasFileBasedPlan
+            ? await fs.readFile(
+                await resolveSafeRepoFile(worktreePath, claimed.package.plan_path),
+                "utf8"
+              )
+            : inlinePlanMd;
           const completedPhaseIndices = new Set<number>();
           for (const cp of claimed.checkpoints) {
             const m = /^phase:(\d+)$/.exec(cp.step_key);
@@ -1728,8 +1785,10 @@ export class HarnessRunner {
                 const phasePrompt = [
                   `Implement phase "${phase.title}" (attempt ${attempt}).`,
                   "Follow TDD (red tests first where applicable), keep changes scoped to this phase, and do NOT mark [x] in the plan file (the harness marks [x] after independent verification).",
-                  workflowContext ? `Repository context:\n${workflowContext}` : "",
-                  `Plan content:\n${planContent}`,
+                  workflowContext
+                    ? `Repository context:\n${this.redactor.redactString(workflowContext)}`
+                    : "",
+                  `Plan content:\n${this.redactor.redactString(planContent)}`,
                   lastFeedback ? `Previous attempt feedback to fix:\n${lastFeedback}` : ""
                 ]
                   .filter(Boolean)
@@ -1789,7 +1848,9 @@ export class HarnessRunner {
                 if (!verifyRes.ok) {
                   const sig = computeErrorSignature(verifyRes.cmd, verifyRes.exitCode, verifyRes.output);
                   if (sig === lastErrorSig) {
-                    return await blockRun(`CIRCUIT_BREAKER: repeated phase_verify failure (${verifyRes.cmd})`);
+                    return await blockRun(
+                      `CIRCUIT_BREAKER: repeated phase_verify failure (phase_verify_cmds[${verifyRes.cmdIndex}] exited ${String(verifyRes.exitCode)})`
+                    );
                   }
                   lastErrorSig = sig;
                   if (currentTier === "standard") {
@@ -1805,7 +1866,7 @@ export class HarnessRunner {
                       localEligible = false;
                     }
                   }
-                  lastFeedback = `Command "${verifyRes.cmd}" exited ${verifyRes.exitCode}:\n${this.redactor.redactString(formatCommandFailureOutput(verifyRes.output, 3000))}`;
+                  lastFeedback = `Step phase_verify_cmds[${verifyRes.cmdIndex}] exited ${verifyRes.exitCode}:\n${this.redactor.redactString(formatCommandFailureOutput(verifyRes.output, 3000))}`;
                   continue;
                 }
 
@@ -1825,8 +1886,11 @@ export class HarnessRunner {
                 headCommitSha = await commitAll(worktreePath, `feat(shipqueue): ${phase.title}`);
                 const postRebase = await syncRebaseIfBaseMoved();
                 if (!postRebase.ok) return postRebase.outcome;
-                if (postRebase.rebased && planFilePath !== null) {
-                  planContent = await fs.readFile(planFilePath, "utf8");
+                if (postRebase.rebased && hasFileBasedPlan) {
+                  planContent = await fs.readFile(
+                    await resolveSafeRepoFile(worktreePath, claimed.package.plan_path),
+                    "utf8"
+                  );
                 }
 
                 const diffText = await getDiffText(worktreePath, projectCfg.base_ref);
@@ -1847,7 +1911,7 @@ export class HarnessRunner {
                 const boundedPhaseDiff = formatBoundedDiffForPrompt(diffText, phaseDiffFiles);
                 const reviewRes = await runReadOnlyReview(
                   worktreePath,
-                  `Independently review phase "${phase.title}". Output strict JSON ONLY with no extra keys: {"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...","findings":[]}.\n\nDiff:\n${boundedPhaseDiff}`
+                  `Independently review phase "${phase.title}". Output strict JSON ONLY with no extra keys: {"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...","findings":[]}.\n\nDiff:\n${this.redactor.redactString(boundedPhaseDiff)}`
                 );
                 if (reviewRes.kind === "outcome") return reviewRes.outcome;
                 lastReviewerModels = reviewRes.reviewerModels;
@@ -1877,12 +1941,15 @@ export class HarnessRunner {
               }
 
               // ONLY after green phase_verify_cmds AND reviewer APPROVED: mark [x] on disk for file-based plans
-              if (planFilePath !== null) {
-                planContent = await fs.readFile(planFilePath, "utf8");
+              if (hasFileBasedPlan) {
+                planContent = await fs.readFile(
+                  await resolveSafeRepoFile(worktreePath, claimed.package.plan_path),
+                  "utf8"
+                );
                 const freshPhase =
                   parseOpenPhases(planContent).find((p) => p.title === phase.title) ?? phase;
                 planContent = markPhaseCompleted(planContent, freshPhase);
-                await fs.writeFile(planFilePath, planContent, "utf8");
+                await writeSafeRepoFile(worktreePath, claimed.package.plan_path, planContent);
                 headCommitSha = await commitAll(worktreePath, `docs(plan): mark ${phase.title} [x]`);
               } else {
                 headCommitSha = await getHeadSha(worktreePath);
@@ -1960,6 +2027,7 @@ export class HarnessRunner {
 
         const verifyStart = Date.now();
         let lastErrorSig: string | null = null;
+        let lastFailedStepLabel: string | null = null;
         let verifyAllPassed = false;
 
         for (let attempt = 1; attempt <= this.config.runner.max_fix_attempts; attempt += 1) {
@@ -1979,10 +2047,16 @@ export class HarnessRunner {
             );
           }
 
-          let failedCmd: { cmd: string; exitCode: number | null; output: string } | null = null;
+          let failedCmd: {
+            cmd: string;
+            cmdIndex: number;
+            exitCode: number | null;
+            output: string;
+          } | null = null;
           if (projectCfg.verify_cmds.length > 0) {
             failedCmd = await this.buildSemaphore.withPermit(async () => {
-              for (const cmd of projectCfg.verify_cmds) {
+              for (let idx = 0; idx < projectCfg.verify_cmds.length; idx += 1) {
+                const cmd = projectCfg.verify_cmds[idx]!;
                 this.onVerifyCommandStart?.(cmd);
                 const res = await runInSandbox({
                   command: "/bin/sh",
@@ -1999,6 +2073,7 @@ export class HarnessRunner {
                 if (res.exitCode !== 0) {
                   return {
                     cmd,
+                    cmdIndex: idx,
                     exitCode: res.exitCode,
                     output: `${res.stdout}\n${res.stderr}`.trim()
                   };
@@ -2013,10 +2088,11 @@ export class HarnessRunner {
             break;
           }
 
+          lastFailedStepLabel = `verify_cmds[${failedCmd.cmdIndex}] exited ${String(failedCmd.exitCode)}`;
           const sig = computeErrorSignature(failedCmd.cmd, failedCmd.exitCode, failedCmd.output);
           if (sig === lastErrorSig) {
             return await blockRun(
-              `CIRCUIT_BREAKER: repeated verify_cmd failure on "${failedCmd.cmd}" (exit=${failedCmd.exitCode}, sig=${sig})`
+              `CIRCUIT_BREAKER: repeated verify_cmd failure on ${lastFailedStepLabel} (sig=${sig})`
             );
           }
           lastErrorSig = sig;
@@ -2025,7 +2101,7 @@ export class HarnessRunner {
             const fixRun = await runImplementWithFailover(
               worktreePath,
               [
-                `Fix verification failure on command "${failedCmd.cmd}" (exit ${failedCmd.exitCode}).`,
+                `Fix verification failure on step verify_cmds[${failedCmd.cmdIndex}] (exit ${failedCmd.exitCode}).`,
                 `Output:\n${this.redactor.redactString(formatCommandFailureOutput(failedCmd.output, 4000))}`
               ].join("\n\n")
             );
@@ -2039,7 +2115,11 @@ export class HarnessRunner {
         }
 
         if (!verifyAllPassed) {
-          return await blockRun("VERIFY_CMDS_FAILED: verification did not pass within max_fix_attempts");
+          return await blockRun(
+            lastFailedStepLabel
+              ? `VERIFY_CMDS_FAILED: verification did not pass within max_fix_attempts (${lastFailedStepLabel})`
+              : "VERIFY_CMDS_FAILED: verification did not pass within max_fix_attempts"
+          );
         }
 
         await this.apiClient.transition({
@@ -2092,7 +2172,7 @@ export class HarnessRunner {
             null,
             2
           ),
-          `Diff (${projectCfg.base_ref}...HEAD):\n${boundedPremergeDiff}`
+          `Diff (${projectCfg.base_ref}...HEAD):\n${this.redactor.redactString(boundedPremergeDiff)}`
         ].join("\n\n");
 
         const premergeRun = await runReviewersWithFailover({

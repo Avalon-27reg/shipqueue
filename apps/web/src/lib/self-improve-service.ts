@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import {
   SELF_IMPROVE_MODIFIABLE_FILES,
   SELF_IMPROVE_NEW_TEST_DIRS,
@@ -567,7 +567,19 @@ export async function getRunnerSystemStatus(
       status: runs.status
     })
     .from(runs)
-    .where(inArray(runs.status, [...ACTIVE_CONCURRENCY_STATUSES]));
+    .where(
+      and(
+        isNotNull(runs.runnerId),
+        or(
+          inArray(runs.status, [...ACTIVE_CONCURRENCY_STATUSES]),
+          and(
+            eq(runs.status, "READY_FOR_STAGING"),
+            isNotNull(runs.leaseExpiresAt),
+            sql`${runs.leaseExpiresAt} >= ${now}`
+          )
+        )
+      )
+    );
 
   const activeOtherRunsCount = activeRunsRows.filter(
     (r) => !(sqProjectId && r.projectId === sqProjectId && r.status === "SHIPPING")

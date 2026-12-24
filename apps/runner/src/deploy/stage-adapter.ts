@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -11,7 +13,7 @@ import {
   type PublicRunDto,
   type RunArtifactKind
 } from "@shipqueue/contracts";
-import type { ProjectConfig } from "../config.js";
+import { DEFAULT_UI_PATH_PATTERNS, type ProjectConfig } from "../config.js";
 import type { RunnerApiClient } from "../engine/api-client.js";
 import type { BuildSemaphore } from "../engine/build-semaphore.js";
 import { matchProtectedPaths } from "../security/protected-paths.js";
@@ -21,6 +23,170 @@ import {
   readShipQueueOutputFile,
   runTrustedCommand
 } from "./shipqueue-output.js";
+
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+async function ensureSecureScreenshotDir(dirPath: string): Promise<string> {
+  await fs.mkdir(dirPath, { recursive: true, mode: 0o700 });
+  const st = await fs.lstat(dirPath);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`Screenshot output directory is not a real directory: ${dirPath}`);
+  }
+  await fs.chmod(dirPath, 0o700);
+  return fs.realpath(dirPath);
+}
+
+async function readValidatedRegularPng(filePath: string): Promise<Buffer> {
+  const lstat = await fs.lstat(filePath);
+  if (lstat.isSymbolicLink() || !lstat.isFile()) {
+    throw new Error("Screenshot path is not a regular file");
+  }
+  if (typeof process.getuid === "function" && lstat.uid !== process.getuid()) {
+    throw new Error("Screenshot file UID does not match runner UID");
+  }
+  if (lstat.size <= 0 || lstat.size > MAX_RUN_ARTIFACT_BYTES) {
+    throw new Error(`Screenshot size ${lstat.size} outside 1..${MAX_RUN_ARTIFACT_BYTES} bytes`);
+  }
+
+  const fh = await fs.open(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+  let bytes: Buffer;
+  try {
+    const openedStat = await fh.stat();
+    if (!openedStat.isFile()) {
+      throw new Error("Opened screenshot handle is not a regular file");
+    }
+    if (typeof process.getuid === "function" && openedStat.uid !== process.getuid()) {
+      throw new Error("Opened screenshot UID does not match runner UID");
+    }
+    if (openedStat.size <= 0 || openedStat.size > MAX_RUN_ARTIFACT_BYTES) {
+      throw new Error(`Opened screenshot size ${openedStat.size} outside allowed bounds`);
+    }
+    bytes = await fh.readFile();
+  } finally {
+    await fh.close();
+  }
+
+  if (
+    bytes.length < PNG_MAGIC.length ||
+    bytes.length > MAX_RUN_ARTIFACT_BYTES ||
+    !bytes.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC)
+  ) {
+    throw new Error("Screenshot does not have a valid 8-byte PNG signature");
+  }
+  return bytes;
+}
+
+async function ingestStageCmdScreenshot(params: {
+  rawPath: string | undefined;
+  rawTargetDir: string;
+  realTargetDir: string;
+  runId: string;
+  label: "desktop" | "mobile";
+}): Promise<
+  | { ok: true; safePath?: string; bytes?: Buffer }
+  | { ok: false; warning: string }
+> {
+  if (!params.rawPath) return { ok: true };
+  const candidate = params.rawPath.trim();
+  if (!candidate) return { ok: true };
+  if (candidate.includes("\0") || !path.isAbsolute(candidate)) {
+    return { ok: false, warning: `Rejected ${params.label} screenshot: non-absolute path` };
+  }
+
+  const resolvedCandidate = path.resolve(candidate);
+  const resolvedTargetDir = path.resolve(params.rawTargetDir);
+  const resolvedTmpDir = path.resolve(os.tmpdir());
+  const realTmpDir = await fs.realpath(resolvedTmpDir).catch(() => resolvedTmpDir);
+
+  // Case A: candidate already resides inside targetScreenshotDir (verify zero symlinks on every relative segment)
+  let relInsideTarget: string | null = null;
+  for (const baseCandidate of [params.realTargetDir, resolvedTargetDir]) {
+    const rel = path.relative(baseCandidate, resolvedCandidate);
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      relInsideTarget = rel;
+      break;
+    }
+  }
+
+  if (relInsideTarget !== null) {
+    const segments = relInsideTarget.split(path.sep).filter(Boolean);
+    if (segments.length === 0) {
+      return { ok: false, warning: `Rejected ${params.label} screenshot: directory path` };
+    }
+    let cur = params.realTargetDir;
+    for (let i = 0; i < segments.length; i += 1) {
+      cur = path.join(cur, segments[i]!);
+      const segStat = await fs.lstat(cur).catch(() => null);
+      if (!segStat || segStat.isSymbolicLink()) {
+        return {
+          ok: false,
+          warning: `Rejected ${params.label} screenshot: symlink or missing segment inside screenshot dir`
+        };
+      }
+      const isLast = i === segments.length - 1;
+      if (isLast ? !segStat.isFile() : !segStat.isDirectory()) {
+        return {
+          ok: false,
+          warning: `Rejected ${params.label} screenshot: invalid segment type inside screenshot dir`
+        };
+      }
+    }
+    try {
+      const bytes = await readValidatedRegularPng(cur);
+      return { ok: true, safePath: cur, bytes };
+    } catch (err) {
+      return {
+        ok: false,
+        warning: `Rejected ${params.label} screenshot: ${err instanceof Error ? err.message : String(err)}`
+      };
+    }
+  }
+
+  // Case B: candidate resides directly at the top level of os.tmpdir() (e.g. mktemp /tmp/stage-XXXXXX.png)
+  const parentDir = path.dirname(resolvedCandidate);
+  const isTopLevelTmp = parentDir === resolvedTmpDir || parentDir === realTmpDir;
+  if (!isTopLevelTmp) {
+    return {
+      ok: false,
+      warning: `Rejected ${params.label} screenshot outside targetScreenshotDir and top-level tmpdir`
+    };
+  }
+
+  const realParent = await fs.realpath(parentDir).catch(() => null);
+  if (!realParent || realParent !== realTmpDir) {
+    return {
+      ok: false,
+      warning: `Rejected ${params.label} screenshot: non-canonical tmpdir parent`
+    };
+  }
+
+  const canonicalTmpFile = path.join(realTmpDir, path.basename(resolvedCandidate));
+  try {
+    const bytes = await readValidatedRegularPng(canonicalTmpFile);
+    const destName = `${params.runId}-${params.label}-${crypto.randomBytes(6).toString("hex")}.png`;
+    const destPath = path.join(params.realTargetDir, destName);
+    const outFh = await fs.open(
+      destPath,
+      fsConstants.O_CREAT |
+        fsConstants.O_EXCL |
+        fsConstants.O_WRONLY |
+        (fsConstants.O_NOFOLLOW ?? 0),
+      0o600
+    );
+    try {
+      await outFh.writeFile(bytes);
+    } finally {
+      await outFh.close();
+    }
+    await fs.chmod(destPath, 0o600);
+    return { ok: true, safePath: destPath, bytes };
+  } catch (err) {
+    return {
+      ok: false,
+      warning: `Rejected ${params.label} screenshot: ${err instanceof Error ? err.message : String(err)}`
+    };
+  }
+}
 
 export interface CapturedScreenshots {
   desktopPath?: string;
@@ -170,12 +336,34 @@ export function resolveStageCheckUrl(
 ): string | null {
   const base = (stageUrl ?? "").trim();
   if (!base) return null;
-  const rel = (checkPath ?? "").trim();
-  if (!rel || !rel.startsWith("/")) return base;
+  let parsed: URL;
   try {
-    const parsed = new URL(base);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return base;
-    return new URL(rel, parsed.origin).toString();
+    parsed = new URL(base);
+  } catch {
+    return base;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return base;
+  }
+  const rel = (checkPath ?? "").trim();
+  if (
+    !rel ||
+    !rel.startsWith("/") ||
+    rel.startsWith("//") ||
+    rel.includes("\\") ||
+    /\s/.test(rel)
+  ) {
+    return base;
+  }
+  try {
+    const joined = new URL(rel, parsed.origin);
+    if (
+      joined.origin !== parsed.origin ||
+      (joined.protocol !== "http:" && joined.protocol !== "https:")
+    ) {
+      return base;
+    }
+    return joined.toString();
   } catch {
     return base;
   }
@@ -255,7 +443,7 @@ export function evaluateAutoShipEligibility(
   }
   const touchedUi = matchProtectedPaths(
     input.changedFiles,
-    input.projectConfig.ui_path_patterns
+    input.projectConfig.ui_path_patterns ?? DEFAULT_UI_PATH_PATTERNS
   );
   if (touchedUi.length > 0) {
     return {
@@ -449,7 +637,19 @@ export class StageAdapter {
     // 1. Atomic staging lock acquisition (re-entrant for owner A, returns acquired:false for B)
     const lock = await input.apiClient.acquireStagingLock(input.project.id, input.run.id);
     if (!lock.acquired) {
-      // B stays in READY_FOR_STAGING without transitioning
+      // B stays in READY_FOR_STAGING while releasing active worker lease so slots & staging queue remain unblocked
+      await input.beforeLeaseRelease?.();
+      if (input.run.status === "READY_FOR_STAGING") {
+        await input.apiClient
+          .transition({
+            run_id: input.run.id,
+            to_status: "READY_FOR_STAGING",
+            head_commit_sha: input.headCommitSha,
+            premerge_verdict_json: input.premergeVerdict,
+            release_lease: true
+          })
+          .catch(() => undefined);
+      }
       return { outcome: "lock_busy", status: "READY_FOR_STAGING" };
     }
 
@@ -472,8 +672,13 @@ export class StageAdapter {
       return { outcome: "blocked", status: "BLOCKED", reason: safeReason };
     };
 
-    // 2. Enter STAGING state if currently READY_FOR_STAGING
-    if (input.run.status === "READY_FOR_STAGING") {
+    // 2. Enter STAGING state if currently READY_FOR_STAGING, or sync updated branch HEAD when resuming directly in STAGING
+    if (
+      input.run.status === "READY_FOR_STAGING" ||
+      (input.run.status === "STAGING" &&
+        input.run.head_commit_sha !== null &&
+        input.headCommitSha !== input.run.head_commit_sha)
+    ) {
       await input.apiClient.transition({
         run_id: input.run.id,
         to_status: "STAGING",
@@ -564,25 +769,77 @@ export class StageAdapter {
     );
 
     // 5. Resolve screenshots: skip irrelevant homepage screenshots when reviewer confirmed
-    //    there are no user-visible UI changes; otherwise prefer stage_cmd outputs or Playwright
+    //    there are no user-visible UI changes; otherwise validate/confine stage_cmd outputs into 0700 targetScreenshotDir or capture via Playwright
     const skipScreenshots = input.premergeVerdict.user_visible_changes === false;
-    const outputDesktopPath = skipScreenshots
+    const targetScreenshotDir =
+      input.screenshotOutputDir ?? path.join(os.tmpdir(), "shipqueue-screenshots");
+    let realTargetScreenshotDir: string | null = null;
+
+    const rawDesktopFromCmd = skipScreenshots
       ? undefined
       : (stageOutput.SCREENSHOT_DESKTOP_PATH ?? "").trim() || undefined;
-    const outputMobilePath = skipScreenshots
+    const rawMobileFromCmd = skipScreenshots
       ? undefined
       : (stageOutput.SCREENSHOT_MOBILE_PATH ?? "").trim() || undefined;
 
+    const preloadedBytesByKind = new Map<RunArtifactKind, Buffer>();
     let screenshots: CapturedScreenshots = {
-      desktopPath: outputDesktopPath,
-      mobilePath: outputMobilePath,
+      desktopPath: undefined,
+      mobilePath: undefined,
       warnings: []
     };
 
-    if (!skipScreenshots && (!screenshots.desktopPath || !screenshots.mobilePath) && effectiveCheckUrl) {
+    if (!skipScreenshots) {
+      try {
+        realTargetScreenshotDir = await ensureSecureScreenshotDir(targetScreenshotDir);
+      } catch (err) {
+        screenshots.warnings.push(
+          `Failed to initialize 0700 screenshot dir: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+
+      if (realTargetScreenshotDir) {
+        const desktopIngest = await ingestStageCmdScreenshot({
+          rawPath: rawDesktopFromCmd,
+          rawTargetDir: targetScreenshotDir,
+          realTargetDir: realTargetScreenshotDir,
+          runId: input.run.id,
+          label: "desktop"
+        });
+        if (!desktopIngest.ok) {
+          screenshots.warnings.push(desktopIngest.warning);
+        } else if (desktopIngest.safePath) {
+          screenshots.desktopPath = desktopIngest.safePath;
+          if (desktopIngest.bytes) {
+            preloadedBytesByKind.set("screenshot_desktop", desktopIngest.bytes);
+          }
+        }
+
+        const mobileIngest = await ingestStageCmdScreenshot({
+          rawPath: rawMobileFromCmd,
+          rawTargetDir: targetScreenshotDir,
+          realTargetDir: realTargetScreenshotDir,
+          runId: input.run.id,
+          label: "mobile"
+        });
+        if (!mobileIngest.ok) {
+          screenshots.warnings.push(mobileIngest.warning);
+        } else if (mobileIngest.safePath) {
+          screenshots.mobilePath = mobileIngest.safePath;
+          if (mobileIngest.bytes) {
+            preloadedBytesByKind.set("screenshot_mobile", mobileIngest.bytes);
+          }
+        }
+      }
+    }
+
+    if (
+      !skipScreenshots &&
+      (!screenshots.desktopPath || !screenshots.mobilePath) &&
+      effectiveCheckUrl
+    ) {
       const capturer = input.screenshotCapturer ?? new PlaywrightScreenshotCapturer();
-      const screenshotDir =
-        input.screenshotOutputDir ?? path.join(os.tmpdir(), "shipqueue-screenshots");
+      const screenshotDir = realTargetScreenshotDir ?? targetScreenshotDir;
       try {
         const captured = await capturer.capture({
           stageUrl: effectiveCheckUrl,
@@ -611,18 +868,9 @@ export class StageAdapter {
       for (const candidate of candidates) {
         if (!candidate.filePath) continue;
         try {
-          const stat = await fs.stat(candidate.filePath);
-          if (!stat.isFile() || stat.size <= 0) {
-            screenshots.warnings.push(`Skipped empty artifact ${candidate.kind}`);
-            continue;
-          }
-          if (stat.size > MAX_RUN_ARTIFACT_BYTES) {
-            screenshots.warnings.push(
-              `Skipped ${candidate.kind}: size ${stat.size} exceeds ${MAX_RUN_ARTIFACT_BYTES} bytes`
-            );
-            continue;
-          }
-          const bytes = await fs.readFile(candidate.filePath);
+          const bytes =
+            preloadedBytesByKind.get(candidate.kind) ??
+            (await readValidatedRegularPng(candidate.filePath));
           await input.apiClient.uploadRunArtifact({
             run_id: input.run.id,
             kind: candidate.kind,

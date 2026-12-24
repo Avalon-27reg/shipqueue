@@ -38,7 +38,8 @@ export async function regenerateSharedMergeFiles(
 
   const redactor = options.redactor ?? new SecretRedactor();
   const runBody = async (): Promise<RegenerateSharedMergeResult> => {
-    for (const cmd of options.cmds) {
+    for (let idx = 0; idx < options.cmds.length; idx += 1) {
+      const cmd = options.cmds[idx]!;
       const res = await runInSandbox({
         command: "/bin/sh",
         args: ["-c", cmd],
@@ -57,7 +58,7 @@ export async function regenerateSharedMergeFiles(
           .slice(0, 800);
         return {
           ok: false,
-          reason: `SHARED_MERGE_REGENERATE_FAILED: "${cmd}" exited ${String(res.exitCode)}: ${safeOut}`
+          reason: `SHARED_MERGE_REGENERATE_FAILED: shared_merge_regenerate_cmds[${idx}] exited ${String(res.exitCode)}: ${safeOut}`
         };
       }
     }

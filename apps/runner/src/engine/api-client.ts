@@ -159,6 +159,7 @@ export interface TransitionRequest {
   shared_merge_files?: string[];
   tier?: "standard" | "complex";
   local_eligible?: boolean;
+  release_lease?: boolean;
   phase?: {
     phase_index: number;
     title: string;

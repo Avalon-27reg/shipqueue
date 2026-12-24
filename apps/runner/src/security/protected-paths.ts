@@ -1,4 +1,77 @@
+import { constants as fsConstants } from "node:fs";
+import fs from "node:fs/promises";
 import path from "node:path";
+
+export async function resolveSafeRepoFile(repoRoot: string, relPath: string): Promise<string> {
+  const trimmed = relPath.trim();
+  if (
+    !trimmed ||
+    relPath.includes("\0") ||
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/") ||
+    trimmed.includes("\\")
+  ) {
+    throw new Error(`UNSAFE_REPO_PATH: invalid relative path "${relPath}"`);
+  }
+
+  const rawSegments = trimmed.split("/");
+  if (rawSegments.some((seg) => seg.length === 0 || seg === "..")) {
+    throw new Error(`UNSAFE_REPO_PATH: path traversal forbidden in "${relPath}"`);
+  }
+  const segments = rawSegments.filter((seg) => seg !== ".");
+  if (segments.length === 0) {
+    throw new Error(`UNSAFE_REPO_PATH: empty target file path "${relPath}"`);
+  }
+
+  const resolvedRoot = path.resolve(repoRoot);
+  const rootLstat = await fs.lstat(resolvedRoot);
+  if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+    throw new Error("UNSAFE_REPO_PATH: repository root is not a real directory");
+  }
+
+  let current = resolvedRoot;
+  for (let i = 0; i < segments.length; i += 1) {
+    current = path.join(current, segments[i]!);
+    const st = await fs.lstat(current);
+    if (st.isSymbolicLink()) {
+      throw new Error(`UNSAFE_REPO_PATH: symlink forbidden in repository path "${relPath}"`);
+    }
+    if (i < segments.length - 1 && !st.isDirectory()) {
+      throw new Error(`UNSAFE_REPO_PATH: non-directory intermediate segment in "${relPath}"`);
+    }
+    if (i === segments.length - 1 && !st.isFile()) {
+      throw new Error(`UNSAFE_REPO_PATH: target is not a regular file "${relPath}"`);
+    }
+  }
+
+  const realRoot = await fs.realpath(resolvedRoot);
+  const realFile = await fs.realpath(current);
+  const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+  if (!realFile.startsWith(rootPrefix)) {
+    throw new Error(`UNSAFE_REPO_PATH: resolved path escapes repository root "${relPath}"`);
+  }
+
+  return realFile;
+}
+
+export async function writeSafeRepoFile(
+  repoRoot: string,
+  relPath: string,
+  content: string
+): Promise<void> {
+  const safeFilePath = await resolveSafeRepoFile(repoRoot, relPath);
+  const flags = fsConstants.O_WRONLY | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0);
+  const fh = await fs.open(safeFilePath, flags);
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) {
+      throw new Error(`UNSAFE_REPO_PATH: target is not a regular file "${relPath}"`);
+    }
+    await fh.writeFile(content, "utf8");
+  } finally {
+    await fh.close();
+  }
+}
 
 export function normalizeRelPath(filePath: string): { normalized: string; escapesRoot: boolean } {
   const slashes = filePath.replace(/\\/g, "/").trim();

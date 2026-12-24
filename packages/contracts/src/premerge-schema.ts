@@ -41,7 +41,10 @@ export const premergeCheckStepSchema = z
     path: z
       .string()
       .trim()
-      .regex(/^\/[^\s]*$/, "path must be a relative path starting with /")
+      .regex(
+        /^\/(?!\/)[^\s\\]*$/,
+        "path must be a relative path starting with a single / and without backslashes"
+      )
       .max(200)
       .nullable()
       .optional(),
@@ -62,7 +65,10 @@ export const premergeVerdictSchema = z
     check_path: z
       .string()
       .trim()
-      .regex(/^\/[^\s]*$/, "check_path must be a relative path starting with /")
+      .regex(
+        /^\/(?!\/)[^\s\\]*$/,
+        "check_path must be a relative path starting with a single / and without backslashes"
+      )
       .max(200)
       .nullable()
       .optional(),

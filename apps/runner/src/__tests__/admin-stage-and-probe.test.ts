@@ -173,6 +173,7 @@ describe("Phase 2 runner integration: StageAdapter artifact upload, probe_reques
         }
       },
       worktreePath: worktreeDir,
+      screenshotOutputDir: tmpDir,
       headCommitSha: headSha,
       premergeVerdict: {
         regression: { status: "pass", evidence: "ok" },

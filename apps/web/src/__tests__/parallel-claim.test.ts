@@ -1169,6 +1169,38 @@ describe("Phase 1B: parallel claim, WAITING_SCOPE, (d2) priority & trunk reset, 
       ).status
     ).toBe(200);
 
+    // PREMERGE -> READY_FOR_STAGING preserves active lease during stage handoff (blocks duplicate claim)
+    const dupWhileLeased = (await (
+      await claimPost(
+        makeRequest(
+          "POST",
+          "/api/runner/claim",
+          { project_slugs: [p2.project.slug], max_concurrent_runs: 2, lease_ttl_sec: 120 },
+          runnerToken
+        )
+      )
+    ).json()) as { claimed: boolean };
+    expect(dupWhileLeased.claimed).toBe(false);
+
+    // After StageAdapter lock_busy releases lease, re-claiming p2 in mode="stage" acquires a fresh lease
+    expect(
+      (
+        await transitionPost(
+          makeRequest(
+            "POST",
+            "/api/runner/transition",
+            {
+              run_id: c2.run.id,
+              to_status: "READY_FOR_STAGING",
+              premerge_verdict_json: greenVerdict,
+              release_lease: true
+            },
+            runnerToken
+          )
+        )
+      ).status
+    ).toBe(200);
+
     // Re-claim p2 in mode="stage" -> READY_FOR_STAGING now holds an active lease!
     const stageClaim = (await (
       await claimPost(

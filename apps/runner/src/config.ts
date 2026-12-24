@@ -9,6 +9,7 @@ import {
   HOST_SECRET_ENV_ALLOWLIST,
   resolveModelFamily
 } from "./adapters/types.js";
+import { resolveSafeRepoFile } from "./security/protected-paths.js";
 import { SANDBOX_USER_RE } from "./security/sandbox.js";
 
 const ALLOWED_ADAPTER_ENV_KEY_SET = new Set<string>(ADAPTER_ENV_ALLOWLIST);
@@ -572,11 +573,9 @@ export async function verifyPinnedScriptSha256(
  * Never parses or executes any shell commands from target repository files.
  */
 export async function readDeclarativeWorkflowContext(repoRoot: string): Promise<string | null> {
-  const workflowPath = path.join(repoRoot, ".shipqueue", "WORKFLOW.md");
   try {
-    const stat = await fs.lstat(workflowPath);
-    if (!stat.isFile()) return null;
-    return await fs.readFile(workflowPath, "utf8");
+    const safeWorkflowPath = await resolveSafeRepoFile(repoRoot, ".shipqueue/WORKFLOW.md");
+    return await fs.readFile(safeWorkflowPath, "utf8");
   } catch {
     return null;
   }

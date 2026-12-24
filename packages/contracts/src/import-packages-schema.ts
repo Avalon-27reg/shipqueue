@@ -1,6 +1,33 @@
 import { z } from "zod";
 import { validatePackageDag } from "./dag.js";
 
+export function isSafeRelativeRepoPath(raw: string): boolean {
+  if (
+    !raw ||
+    raw.includes("\0") ||
+    raw.startsWith("/") ||
+    raw.endsWith("/") ||
+    raw.includes("\\")
+  ) {
+    return false;
+  }
+  const segments = raw.split("/");
+  if (segments.some((seg) => seg.length === 0 || seg === "..")) {
+    return false;
+  }
+  const effectiveSegments = segments.filter((seg) => seg !== ".");
+  return effectiveSegments.length > 0;
+}
+
+export const safeRelativeRepoPathSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .refine(
+    isSafeRelativeRepoPath,
+    "Path must be a safe relative repository path without leading '/', '\\', null bytes, or '..' segments"
+  );
+
 export const importPackageItemSchema = z
   .object({
     key: z
@@ -9,8 +36,8 @@ export const importPackageItemSchema = z
       .min(1)
       .regex(/^[A-Za-z0-9._-]+$/, "Package key must contain only letters, digits, ., _, -"),
     title: z.string().trim().min(1),
-    plan_path: z.string().trim().min(1),
-    audit_path: z.string().trim().min(1).optional(),
+    plan_path: safeRelativeRepoPathSchema,
+    audit_path: safeRelativeRepoPathSchema.optional(),
     priority_score: z.number().int().default(0),
     depends_on: z.array(z.string().trim().min(1)).default([]),
     external_gates: z.array(z.string().trim().min(1)).default([]),

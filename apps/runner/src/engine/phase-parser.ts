@@ -73,7 +73,12 @@ export function markPhaseCompleted(markdown: string, phase: ParsedPhase): string
     throw new Error(`Phase line index ${phase.lineIndex} out of range`);
   }
 
-  const updated = target.replace(/(`?)\[\s\]\1(\s*)$/, "$1[x]$1$2");
+  let updated = target;
+  if (OPEN_PHASE_SUFFIX_RE.test(target)) {
+    updated = target.replace(/(`?)\[\s\]\1(\s*)$/, "$1[x]$1$2");
+  } else if (OPEN_PHASE_PREFIX_RE.test(target)) {
+    updated = target.replace(/^(#{2,4}\s+)(`?)\[\s\]\2(\s+)/, "$1$2[x]$2$3");
+  }
   if (updated === target) {
     throw new Error(`Phase line did not contain an open [ ] marker: ${target}`);
   }

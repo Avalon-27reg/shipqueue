@@ -1,8 +1,13 @@
 import crypto from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import { MAX_RUN_ARTIFACT_BYTES } from "@shipqueue/contracts";
 import { SecretRedactor } from "../security/redactor.js";
 import type { TelegramUpdate } from "./auth.js";
+
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 export interface InlineKeyboardButton {
   text: string;
@@ -177,8 +182,17 @@ export class TelegramBotClient {
     signal?: AbortSignal;
   }): Promise<{ message_id: number }> {
     const safeCaption = options.caption ? this.redactor.redactString(options.caption) : undefined;
+    if (/^file:\/\//i.test(options.photo.trim())) {
+      throw new Error("Refusing file:// URL in TelegramBotClient.sendPhoto");
+    }
+    const isRemoteHttp = /^https?:\/\//i.test(options.photo.trim());
     const looksLikeLocalPath =
-      options.photo.startsWith("/") || options.photo.startsWith("./") || options.photo.startsWith("../");
+      !isRemoteHttp &&
+      (options.photo.startsWith("/") ||
+        options.photo.startsWith("./") ||
+        options.photo.startsWith("../") ||
+        options.photo.includes("/") ||
+        options.photo.includes("\\"));
 
     if (!looksLikeLocalPath) {
       const payload: Record<string, unknown> = {
@@ -189,7 +203,63 @@ export class TelegramBotClient {
       return this.callJson<{ message_id: number }>("sendPhoto", payload, options.signal);
     }
 
-    const bytes = await fs.readFile(options.photo);
+    const resolvedPhoto = path.resolve(options.photo);
+    const parentDir = path.dirname(resolvedPhoto);
+    const resolvedTmpRoot = path.resolve(os.tmpdir());
+    let expectedCanonicalParent = parentDir;
+    if (
+      parentDir === resolvedTmpRoot ||
+      parentDir.startsWith(`${resolvedTmpRoot}${path.sep}`)
+    ) {
+      const realTmpRoot = await fs.realpath(resolvedTmpRoot);
+      expectedCanonicalParent =
+        parentDir === resolvedTmpRoot
+          ? realTmpRoot
+          : path.join(realTmpRoot, path.relative(resolvedTmpRoot, parentDir));
+    }
+    const parentLstat = await fs.lstat(parentDir);
+    if (parentLstat.isSymbolicLink() || !parentLstat.isDirectory()) {
+      throw new Error("Refusing symbolic link parent directory in TelegramBotClient.sendPhoto");
+    }
+    const realParentDir = await fs.realpath(parentDir);
+    if (realParentDir !== expectedCanonicalParent) {
+      throw new Error("Refusing path traversing symbolic link directory in TelegramBotClient.sendPhoto");
+    }
+
+    const lstat = await fs.lstat(resolvedPhoto);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) {
+      throw new Error("Refusing non-regular or symbolic link file in TelegramBotClient.sendPhoto");
+    }
+    const realPhotoPath = await fs.realpath(resolvedPhoto);
+    if (realPhotoPath !== path.join(realParentDir, path.basename(resolvedPhoto))) {
+      throw new Error("Refusing non-canonical local photo path in TelegramBotClient.sendPhoto");
+    }
+    if (lstat.size <= 0 || lstat.size > MAX_RUN_ARTIFACT_BYTES) {
+      throw new Error(
+        `Invalid local photo size ${lstat.size} bytes in TelegramBotClient.sendPhoto (must be 1..${MAX_RUN_ARTIFACT_BYTES})`
+      );
+    }
+
+    const fh = await fs.open(realPhotoPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    let bytes: Buffer;
+    try {
+      const openedStat = await fh.stat();
+      if (!openedStat.isFile() || openedStat.size <= 0 || openedStat.size > MAX_RUN_ARTIFACT_BYTES) {
+        throw new Error("Invalid opened file state in TelegramBotClient.sendPhoto");
+      }
+      bytes = await fh.readFile();
+    } finally {
+      await fh.close();
+    }
+
+    if (
+      bytes.length < PNG_MAGIC.length ||
+      bytes.length > MAX_RUN_ARTIFACT_BYTES ||
+      !bytes.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC)
+    ) {
+      throw new Error("Refusing local file without valid 8-byte PNG signature in TelegramBotClient.sendPhoto");
+    }
+
     const form = new FormData();
     form.set("chat_id", String(options.chatId));
     if (safeCaption) form.set("caption", safeCaption);

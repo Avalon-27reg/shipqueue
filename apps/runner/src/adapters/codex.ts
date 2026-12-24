@@ -49,7 +49,7 @@ export function createCodexAdapter(binary = "codex"): AgentAdapter {
         signal: input.signal,
         agentHomeBaseDir: input.agentHomeBaseDir,
         sandboxUser: input.sandboxUser,
-        extraEnv: filterAllowedAdapterEnv(input.extraEnv),
+        extraEnv: filterAllowedAdapterEnv(input.extraEnv, { includeHostSecrets: true }),
         onSpawn: input.onSpawn
       });
 

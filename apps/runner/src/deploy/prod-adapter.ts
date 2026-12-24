@@ -1,4 +1,3 @@
-import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -11,8 +10,15 @@ import {
 import type { ProjectConfig } from "../config.js";
 import type { RunnerApiClient } from "../engine/api-client.js";
 import type { BuildSemaphore } from "../engine/build-semaphore.js";
-import { getRefSha, rebaseOntoBase, runGit } from "../engine/git.js";
+import {
+  getRefSha,
+  isAncestor,
+  parseGitDiffRawZ,
+  rebaseOntoBase,
+  runGit
+} from "../engine/git.js";
 import { regenerateSharedMergeFiles } from "../engine/shared-merge.js";
+import { resolveSafeRepoFile } from "../security/protected-paths.js";
 import { SecretRedactor } from "../security/redactor.js";
 import {
   createStepOutputFile,
@@ -118,24 +124,63 @@ export async function analyzePendingMigrations(options: {
 }): Promise<MigrationAnalysisResult> {
   const patterns = options.migrationPathRegexes ?? DEFAULT_MIGRATION_PATH_REGEXES;
   const diffRes = await runGit(options.worktreePath, [
-    "-c",
-    "core.quotepath=false",
     "diff",
-    "--name-status",
+    "-z",
+    "--raw",
+    "--no-abbrev",
     "--no-renames",
-    `${options.baseRef}...HEAD`
+    `${options.baseRef}...HEAD`,
+    "--"
   ]);
 
-  const matchedFiles: Array<{ status: string; path: string }> = [];
-  for (const rawLine of diffRes.stdout.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const parts = line.split(/\t+/);
-    const status = (parts[0] ?? "").trim();
-    const filePath = (parts[1] ?? "").trim();
-    if (!status || !filePath) continue;
-    if (isMigrationFilePath(filePath, patterns)) {
-      matchedFiles.push({ status, path: filePath });
+  const makeFailClosedContractResult = (
+    files: string[],
+    reasons: string[]
+  ): MigrationAnalysisResult => ({
+    files,
+    txFiles: [],
+    noTxFiles: [],
+    hasMigrations: true,
+    classification: {
+      safe: false,
+      has_contract_migration: true,
+      destructive_gate: true,
+      requires_no_tx: false,
+      tx_files: [],
+      no_tx_files: [],
+      statements: [],
+      reasons
+    },
+    hasContractMigration: true,
+    destructiveGate: true,
+    requiresExpandApproval: false,
+    reasons
+  });
+
+  const nonRegularDiffPaths: Array<{ path: string; mode: string }> = [];
+  const matchedFiles: Array<{ status: string; path: string; mode: string; newSha: string }> = [];
+
+  for (const rec of parseGitDiffRawZ(diffRes.stdout)) {
+    const effectiveMode = rec.status === "D" ? rec.oldMode : rec.newMode;
+
+    if (effectiveMode !== "100644" && effectiveMode !== "100755") {
+      nonRegularDiffPaths.push({ path: rec.path, mode: effectiveMode });
+    }
+    if (isMigrationFilePath(rec.path, patterns)) {
+      matchedFiles.push({
+        status: rec.status,
+        path: rec.path,
+        mode: effectiveMode,
+        newSha: rec.newSha
+      });
+    }
+    if (rec.oldPath && isMigrationFilePath(rec.oldPath, patterns)) {
+      matchedFiles.push({
+        status: rec.status,
+        path: rec.oldPath,
+        mode: rec.oldMode,
+        newSha: rec.oldSha
+      });
     }
   }
 
@@ -154,6 +199,30 @@ export async function analyzePendingMigrations(options: {
     };
   }
 
+  const allMatchedPaths = matchedFiles.map((f) => f.path);
+
+  // Fail-closed on any non-regular git mode (120000 symlink, 160000 submodule, etc.) on the file or any parent segment
+  const disallowedModeReasons: string[] = [];
+  for (const entry of matchedFiles) {
+    if (entry.mode !== "100644" && entry.mode !== "100755") {
+      disallowedModeReasons.push(
+        `${entry.path}: disallowed git file mode "${entry.mode}" (only regular files 100644/100755 are allowed; fail-closed)`
+      );
+    }
+    const normEntry = entry.path.replace(/\\/g, "/");
+    for (const nonReg of nonRegularDiffPaths) {
+      const normNonReg = nonReg.path.replace(/\\/g, "/").replace(/\/+$/, "");
+      if (normNonReg && normEntry.startsWith(`${normNonReg}/`)) {
+        disallowedModeReasons.push(
+          `${entry.path}: parent path "${nonReg.path}" has disallowed git mode "${nonReg.mode}" (fail-closed)`
+        );
+      }
+    }
+  }
+  if (disallowedModeReasons.length > 0) {
+    return makeFailClosedContractResult(allMatchedPaths, disallowedModeReasons);
+  }
+
   // Strictly fail-closed: only newly added ("A") SQL migration files may enter expand allowlist.
   // Any modification ("M"), deletion ("D"), rename ("R"), or type change ("T") of an existing migration is contract/destructive.
   const nonAddedFiles = matchedFiles.filter((f) => f.status !== "A");
@@ -162,33 +231,44 @@ export async function analyzePendingMigrations(options: {
       (f) =>
         `${f.path}: existing SQL migration has diff status "${f.status}" (only newly added "A" migrations are allowed in expand flow; fail-closed)`
     );
-    return {
-      files: matchedFiles.map((f) => f.path),
-      txFiles: [],
-      noTxFiles: [],
-      hasMigrations: true,
-      classification: {
-        safe: false,
-        has_contract_migration: true,
-        destructive_gate: true,
-        requires_no_tx: false,
-        tx_files: [],
-        no_tx_files: [],
-        statements: [],
-        reasons
-      },
-      hasContractMigration: true,
-      destructiveGate: true,
-      requiresExpandApproval: false,
-      reasons
-    };
+    return makeFailClosedContractResult(allMatchedPaths, reasons);
   }
 
   const loadedFiles: Array<{ path: string; sql: string }> = [];
   for (const entry of matchedFiles) {
-    const fullPath = path.join(options.worktreePath, entry.path);
-    const sqlText = await fs.readFile(fullPath, "utf8");
-    loadedFiles.push({ path: entry.path, sql: sqlText });
+    try {
+      await resolveSafeRepoFile(options.worktreePath, entry.path);
+    } catch (err) {
+      return makeFailClosedContractResult(allMatchedPaths, [
+        `${entry.path}: unsafe migration file in worktree (${err instanceof Error ? err.message : String(err)}; fail-closed)`
+      ]);
+    }
+
+    const wtDirtyCheck = await runGit(
+      options.worktreePath,
+      ["diff", "--quiet", "HEAD", "--", entry.path],
+      { allowFailure: true }
+    );
+    if (wtDirtyCheck.exitCode !== 0) {
+      return makeFailClosedContractResult(allMatchedPaths, [
+        `${entry.path}: working tree migration file differs from committed HEAD blob (TOCTOU guard; fail-closed)`
+      ]);
+    }
+
+    const showRes =
+      entry.newSha && /^[0-9a-f]{40,64}$/i.test(entry.newSha)
+        ? await runGit(options.worktreePath, ["cat-file", "blob", entry.newSha], {
+            allowFailure: true
+          })
+        : await runGit(options.worktreePath, ["show", `HEAD:${entry.path}`], {
+            allowFailure: true
+          });
+    if (showRes.exitCode !== 0) {
+      return makeFailClosedContractResult(allMatchedPaths, [
+        `${entry.path}: unable to read committed migration blob from HEAD (fail-closed)`
+      ]);
+    }
+    loadedFiles.push({ path: entry.path, sql: showRes.stdout });
   }
 
   const classification = classifySqlMigrations(loadedFiles);
@@ -515,6 +595,11 @@ export interface ExecuteShipFlowInput {
   run: PublicRunDto;
   projectConfig: ProjectConfig;
   worktreePath: string;
+  checkpoints?: ReadonlyArray<{
+    step_key: string;
+    commit_sha: string | null;
+    payload_json: Record<string, unknown> | null;
+  }>;
   ownerApprovedExpandMigrations?: boolean;
   migrationPathRegexes?: readonly RegExp[];
   buildSemaphore?: BuildSemaphore;
@@ -522,6 +607,7 @@ export interface ExecuteShipFlowInput {
   sandboxUser?: string;
   redactor?: SecretRedactor;
   timeoutMs?: number;
+  drainingTimeoutMin?: number;
   signal?: AbortSignal;
   postShipSignal?: AbortSignal;
   onSpawn?: (pgid: number) => void;
@@ -606,7 +692,11 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
     input.projectConfig.base_ref
   );
 
-  if (input.run.base_trunk_sha && latestBaseSha !== input.run.base_trunk_sha) {
+  const baseMoved =
+    Boolean(input.run.base_trunk_sha) && latestBaseSha !== input.run.base_trunk_sha;
+  const baseNotAncestor = !(await isAncestor(input.worktreePath, latestBaseSha, "HEAD"));
+
+  if (baseMoved || baseNotAncestor) {
     // Only auto-resolve shared_merge_files via --ours when regenerate cmds are configured;
     // otherwise fail-closed to CONFLICT_BLOCKED so branch edits are never silently dropped.
     const autoResolveSharedFiles =
@@ -631,7 +721,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
         run_id: input.run.id,
         to_status: "CONFLICT_BLOCKED",
         head_commit_sha: input.run.head_commit_sha,
-        base_trunk_sha: latestBaseSha,
+        base_trunk_sha: input.run.base_trunk_sha,
         reason: "REBASE_CONFLICT_ON_SHIP"
       });
       return {
@@ -767,90 +857,113 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
     };
   }
 
+  const headCommitSha = input.run.head_commit_sha ?? latestBaseSha;
   let migrationsApplied = false;
   if (migrationAnalysis.requiresExpandApproval) {
-    if (!input.ownerApprovedExpandMigrations) {
-      await input.apiClient.appendEvent({
-        run_id: input.run.id,
-        project_id: input.project.id,
-        event_type: "ship.expand_migration.awaiting_owner",
-        level: "info",
-        message: `Safe expand SQL migrations detected: ${migrationAnalysis.files.join(", ")}`,
-        payload_json: { files: migrationAnalysis.files }
-      });
-      if (input.run.status !== "AWAITING_OWNER_MIGRATION") {
+    const alreadyAppliedForHead = Boolean(
+      input.checkpoints?.some(
+        (cp) => cp.step_key === "expand_migrations_applied" && cp.commit_sha === headCommitSha
+      )
+    );
+    if (alreadyAppliedForHead) {
+      migrationsApplied = true;
+    } else {
+      if (!input.ownerApprovedExpandMigrations) {
+        await input.apiClient.appendEvent({
+          run_id: input.run.id,
+          project_id: input.project.id,
+          event_type: "ship.expand_migration.awaiting_owner",
+          level: "info",
+          message: `Safe expand SQL migrations detected: ${migrationAnalysis.files.join(", ")}`,
+          payload_json: { files: migrationAnalysis.files }
+        });
+        if (input.run.status !== "AWAITING_OWNER_MIGRATION") {
+          await input.beforeLeaseRelease?.();
+          await input.apiClient.transition({
+            run_id: input.run.id,
+            to_status: "AWAITING_OWNER_MIGRATION",
+            has_contract_migration: false,
+            checkpoint: {
+              step_key: "expand_migrations",
+              commit_sha: input.run.head_commit_sha,
+              payload_json: { files: migrationAnalysis.files }
+            }
+          });
+        }
+        return {
+          outcome: "awaiting_owner_migration",
+          status: "AWAITING_OWNER_MIGRATION",
+          migrationFiles: migrationAnalysis.files
+        };
+      }
+
+      const migrateCmd = input.projectConfig.trusted_scripts?.migrate_cmd;
+      if (!migrateCmd) {
         await input.beforeLeaseRelease?.();
         await input.apiClient.transition({
           run_id: input.run.id,
-          to_status: "AWAITING_OWNER_MIGRATION",
-          has_contract_migration: false,
-          checkpoint: {
-            step_key: "expand_migrations",
-            commit_sha: input.run.head_commit_sha,
-            payload_json: { files: migrationAnalysis.files }
-          }
+          to_status: "DEPLOY_UNKNOWN",
+          reason: "MIGRATE_CMD_NOT_CONFIGURED"
         });
+        return {
+          outcome: "deploy_unknown",
+          status: "DEPLOY_UNKNOWN",
+          deployStarted: false,
+          reason: "MIGRATE_CMD_NOT_CONFIGURED"
+        };
       }
-      return {
-        outcome: "awaiting_owner_migration",
-        status: "AWAITING_OWNER_MIGRATION",
-        migrationFiles: migrationAnalysis.files
-      };
-    }
 
-    const migrateCmd = input.projectConfig.trusted_scripts?.migrate_cmd;
-    if (!migrateCmd) {
-      await input.beforeLeaseRelease?.();
+      const migRes = await adapter.runMigrate({
+        scriptPath: migrateCmd,
+        expectedSha256: input.projectConfig.trusted_scripts?.migrate_cmd_sha256,
+        worktreePath: input.worktreePath,
+        headCommitSha,
+        migrationFiles: migrationAnalysis.txFiles,
+        noTxMigrationFiles: migrationAnalysis.noTxFiles,
+        runId: input.run.id,
+        projectSlug: input.project.slug,
+        timeoutMs: input.timeoutMs,
+        signal: input.signal,
+        onSpawn: input.onSpawn
+      });
+
+      if (!migRes.ok) {
+        const safeReason = redactor.redactString(migRes.reason);
+        await input.apiClient.appendEvent({
+          run_id: input.run.id,
+          project_id: input.project.id,
+          event_type: "ship.migrate.failed",
+          level: "error",
+          message: safeReason
+        });
+        await input.beforeLeaseRelease?.();
+        await input.apiClient.transition({
+          run_id: input.run.id,
+          to_status: "DEPLOY_UNKNOWN",
+          reason: safeReason
+        });
+        return {
+          outcome: "deploy_unknown",
+          status: "DEPLOY_UNKNOWN",
+          deployStarted: migRes.deployStarted,
+          reason: safeReason
+        };
+      }
+      migrationsApplied = true;
       await input.apiClient.transition({
         run_id: input.run.id,
-        to_status: "DEPLOY_UNKNOWN",
-        reason: "MIGRATE_CMD_NOT_CONFIGURED"
+        to_status: "SHIPPING",
+        checkpoint: {
+          step_key: "expand_migrations_applied",
+          commit_sha: headCommitSha,
+          payload_json: {
+            files: migrationAnalysis.files,
+            tx_files: migrationAnalysis.txFiles,
+            no_tx_files: migrationAnalysis.noTxFiles
+          }
+        }
       });
-      return {
-        outcome: "deploy_unknown",
-        status: "DEPLOY_UNKNOWN",
-        deployStarted: false,
-        reason: "MIGRATE_CMD_NOT_CONFIGURED"
-      };
     }
-
-    const migRes = await adapter.runMigrate({
-      scriptPath: migrateCmd,
-      expectedSha256: input.projectConfig.trusted_scripts?.migrate_cmd_sha256,
-      worktreePath: input.worktreePath,
-      headCommitSha: input.run.head_commit_sha ?? latestBaseSha,
-      migrationFiles: migrationAnalysis.txFiles,
-      noTxMigrationFiles: migrationAnalysis.noTxFiles,
-      runId: input.run.id,
-      projectSlug: input.project.slug,
-      timeoutMs: input.timeoutMs,
-      signal: input.signal,
-      onSpawn: input.onSpawn
-    });
-
-    if (!migRes.ok) {
-      const safeReason = redactor.redactString(migRes.reason);
-      await input.apiClient.appendEvent({
-        run_id: input.run.id,
-        project_id: input.project.id,
-        event_type: "ship.migrate.failed",
-        level: "error",
-        message: safeReason
-      });
-      await input.beforeLeaseRelease?.();
-      await input.apiClient.transition({
-        run_id: input.run.id,
-        to_status: "DEPLOY_UNKNOWN",
-        reason: safeReason
-      });
-      return {
-        outcome: "deploy_unknown",
-        status: "DEPLOY_UNKNOWN",
-        deployStarted: migRes.deployStarted,
-        reason: safeReason
-      };
-    }
-    migrationsApplied = true;
   }
 
   // 3. Run trusted ship_cmd via ShellProdAdapter
@@ -873,7 +986,13 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
   const configuredShipTimeoutMs = input.projectConfig.trusted_scripts?.ship_timeout_sec
     ? input.projectConfig.trusted_scripts.ship_timeout_sec * 1000
     : undefined;
-  const headCommitSha = input.run.head_commit_sha ?? latestBaseSha;
+  const shipExtraEnv: Record<string, string> = {};
+  if (input.apiBaseUrl) {
+    shipExtraEnv.SHIPQUEUE_API_URL = input.apiBaseUrl;
+  }
+  if (input.drainingTimeoutMin !== undefined) {
+    shipExtraEnv.SHIPQUEUE_DRAIN_TIMEOUT_MIN = String(input.drainingTimeoutMin);
+  }
   const shipRes = await adapter.runShip({
     scriptPath: shipCmd,
     expectedSha256: input.projectConfig.trusted_scripts?.ship_cmd_sha256,
@@ -884,7 +1003,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
     runId: input.run.id,
     projectSlug: input.project.slug,
     migrationsApplied,
-    extraEnv: input.apiBaseUrl ? { SHIPQUEUE_API_URL: input.apiBaseUrl } : undefined,
+    extraEnv: Object.keys(shipExtraEnv).length > 0 ? shipExtraEnv : undefined,
     timeoutMs: input.timeoutMs ?? configuredShipTimeoutMs,
     signal: input.signal,
     onSpawn: input.onSpawn
@@ -1016,6 +1135,9 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
       const postShipExtraEnv: Record<string, string> = {};
       if (input.apiBaseUrl) {
         postShipExtraEnv.SHIPQUEUE_API_URL = input.apiBaseUrl;
+      }
+      if (input.drainingTimeoutMin !== undefined) {
+        postShipExtraEnv.SHIPQUEUE_DRAIN_TIMEOUT_MIN = String(input.drainingTimeoutMin);
       }
       if (shipRes.pendingSelfUpdate) {
         postShipExtraEnv.PENDING_SELF_UPDATE_SHA = shipRes.pendingSelfUpdate.new_sha;

@@ -96,12 +96,9 @@ export function extractClientIp(request: Request): string {
     if (val) return val.slice(0, 128);
   }
 
-  // Prefer trusted proxy-overwritten X-Real-IP (set via Caddy: header_up X-Real-IP {remote_host})
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp.slice(0, 128);
-
   // For X-Forwarded-For, take the rightmost untrusted hop appended by our reverse proxy
-  // (never index 0, which any client can spoof to bypass rate limiting).
+  // (never index 0, and evaluated before X-Real-IP so a client-spoofed X-Real-IP passed
+  // through by default reverse-proxy configs cannot bypass rate limiting).
   const xff = request.headers.get("x-forwarded-for");
   if (xff) {
     const parts = xff
@@ -116,6 +113,11 @@ export function extractClientIp(request: Request): string {
       if (selected) return selected.slice(0, 128);
     }
   }
+
+  // Use X-Real-IP only as a fallback when X-Forwarded-For is absent
+  // (or set SHIPQUEUE_CLIENT_IP_HEADER=x-real-ip when your proxy explicitly overwrites X-Real-IP).
+  const realIp = request.headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp.slice(0, 128);
 
   return "127.0.0.1";
 }

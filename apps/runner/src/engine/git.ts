@@ -96,11 +96,110 @@ export async function getHeadSha(cwd: string): Promise<string> {
   return getRefSha(cwd, "HEAD");
 }
 
+export async function isAncestor(
+  cwd: string,
+  ancestorRef: string,
+  descendantRef = "HEAD"
+): Promise<boolean> {
+  const res = await runGit(cwd, ["merge-base", "--is-ancestor", ancestorRef, descendantRef], {
+    allowFailure: true
+  });
+  return res.exitCode === 0;
+}
+
 export interface GitDiffEntry {
   status: string;
   path: string;
   mode?: string;
   isSymlink?: boolean;
+}
+
+export interface RawGitDiffZRecord {
+  oldMode: string;
+  newMode: string;
+  oldSha: string;
+  newSha: string;
+  rawStatus: string;
+  status: string;
+  path: string;
+  oldPath?: string;
+}
+
+/**
+ * Parses NUL-delimited `git diff -z --raw --no-abbrev` output without any C-quoting ambiguity.
+ * Format: `:<oldMode> <newMode> <oldSha> <newSha> <status>\0<path>\0`
+ * (or `:<oldMode> <newMode> <oldSha> <newSha> <R|C><score>\0<oldPath>\0<newPath>\0`).
+ */
+export function parseGitDiffRawZ(stdout: string): RawGitDiffZRecord[] {
+  const records: RawGitDiffZRecord[] = [];
+  if (!stdout) return records;
+  const tokens = stdout.split("\0");
+  let idx = 0;
+  while (idx < tokens.length) {
+    const rawHeader = (tokens[idx] ?? "").replace(/^[\r\n]+/, "");
+    if (!rawHeader) {
+      idx += 1;
+      continue;
+    }
+    if (!rawHeader.startsWith(":")) {
+      idx += 1;
+      continue;
+    }
+    // Defensive check: in `git diff -z --raw`, metadata and path are separated by NUL,
+    // but if a tab is ever present inside the token, split cleanly before the tab.
+    let metaSegment = rawHeader.slice(1);
+    let inlinePath: string | undefined;
+    const tabPos = metaSegment.indexOf("\t");
+    if (tabPos !== -1) {
+      inlinePath = metaSegment.slice(tabPos + 1);
+      metaSegment = metaSegment.slice(0, tabPos);
+    }
+    const metaParts = metaSegment.trim().split(/\s+/);
+    if (metaParts.length < 5) {
+      idx += 1;
+      continue;
+    }
+    const oldMode = metaParts[0] ?? "";
+    const newMode = metaParts[1] ?? "";
+    const oldSha = metaParts[2] ?? "";
+    const newSha = metaParts[3] ?? "";
+    const rawStatus = (metaParts[4] ?? "").toUpperCase();
+    const status = rawStatus.slice(0, 1);
+
+    if (status === "R" || status === "C") {
+      const oldPath = inlinePath ?? tokens[idx + 1] ?? "";
+      const newPath = inlinePath !== undefined ? tokens[idx + 1] ?? "" : tokens[idx + 2] ?? "";
+      idx += inlinePath !== undefined ? 2 : 3;
+      const targetPath = newPath || oldPath;
+      if (targetPath) {
+        records.push({
+          oldMode,
+          newMode,
+          oldSha,
+          newSha,
+          rawStatus,
+          status,
+          path: targetPath,
+          ...(oldPath && newPath ? { oldPath } : {})
+        });
+      }
+    } else {
+      const filePath = inlinePath ?? tokens[idx + 1] ?? "";
+      idx += inlinePath !== undefined ? 1 : 2;
+      if (filePath) {
+        records.push({
+          oldMode,
+          newMode,
+          oldSha,
+          newSha,
+          rawStatus,
+          status,
+          path: filePath
+        });
+      }
+    }
+  }
+  return records;
 }
 
 export async function getDiffEntries(
@@ -119,42 +218,36 @@ export async function getDiffEntries(
     }
   }
 
-  // Use --raw to obtain exact git file modes (100644/100755 vs 120000 symlink vs 160000 submodule)
+  // Use -z --raw --no-abbrev to obtain exact git file modes and unquoted literal paths
   const diffRangeArgs = mergeBaseSha
-    ? ["-c", "core.quotepath=false", "diff", "--no-renames", "--raw", mergeBaseSha]
-    : ["-c", "core.quotepath=false", "diff", "--no-renames", "--raw", `${baseRef}...HEAD`];
+    ? ["diff", "-z", "--no-renames", "--no-abbrev", "--raw", mergeBaseSha, "--"]
+    : ["diff", "-z", "--no-renames", "--no-abbrev", "--raw", `${baseRef}...HEAD`, "--"];
 
   const res = await runGit(cwd, diffRangeArgs);
-  for (const rawLine of res.stdout.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || !line.startsWith(":")) continue;
-    const tabIdx = line.indexOf("\t");
-    if (tabIdx <= 0) continue;
-    const metaParts = line.slice(1, tabIdx).trim().split(/\s+/);
-    const filePath = line.slice(tabIdx + 1).trim();
-    if (metaParts.length < 5 || !filePath) continue;
-    const oldMode = metaParts[0] ?? "";
-    const newMode = metaParts[1] ?? "";
-    const rawStatus = (metaParts[4] ?? "").toUpperCase();
-    const status = rawStatus.slice(0, 1);
-    const effectiveMode = status === "D" ? oldMode : newMode;
-    byPath.set(filePath, {
-      status,
+  for (const rec of parseGitDiffRawZ(res.stdout)) {
+    const effectiveMode = rec.status === "D" ? rec.oldMode : rec.newMode;
+    byPath.set(rec.path, {
+      status: rec.status,
       mode: effectiveMode || undefined,
       isSymlink: effectiveMode === "120000"
     });
+    if (rec.oldPath && !byPath.has(rec.oldPath)) {
+      byPath.set(rec.oldPath, {
+        status: "D",
+        mode: rec.oldMode || undefined,
+        isSymlink: rec.oldMode === "120000"
+      });
+    }
   }
 
   if (includeWorkingTree) {
     const untrackedRes = await runGit(cwd, [
-      "-c",
-      "core.quotepath=false",
       "ls-files",
+      "-z",
       "--others",
       "--exclude-standard"
     ]);
-    for (const rawLine of untrackedRes.stdout.split(/\r?\n/)) {
-      const filePath = rawLine.trim();
+    for (const filePath of untrackedRes.stdout.split("\0")) {
       if (!filePath) continue;
       if (!byPath.has(filePath)) {
         byPath.set(filePath, { status: "A" });
@@ -192,17 +285,14 @@ export async function getDiffEntries(
 
 export async function getDiffFiles(cwd: string, baseRef: string): Promise<string[]> {
   const res = await runGit(cwd, [
-    "-c",
-    "core.quotepath=false",
     "diff",
+    "-z",
     "--no-renames",
     "--name-only",
-    `${baseRef}...HEAD`
+    `${baseRef}...HEAD`,
+    "--"
   ]);
-  return res.stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
+  return res.stdout.split("\0").filter((p) => p.length > 0);
 }
 
 export async function getDiffFilesBetween(
@@ -211,17 +301,14 @@ export async function getDiffFilesBetween(
   toRef: string
 ): Promise<string[]> {
   const res = await runGit(cwd, [
-    "-c",
-    "core.quotepath=false",
     "diff",
+    "-z",
     "--no-renames",
     "--name-only",
-    `${fromRef}..${toRef}`
+    `${fromRef}..${toRef}`,
+    "--"
   ]);
-  return res.stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
+  return res.stdout.split("\0").filter((p) => p.length > 0);
 }
 
 export async function getDiffText(cwd: string, baseRef: string): Promise<string> {
@@ -230,28 +317,29 @@ export async function getDiffText(cwd: string, baseRef: string): Promise<string>
 }
 
 export async function getWorkingTreeChangedFiles(cwd: string): Promise<string[]> {
-  const res = await runGit(cwd, [
-    "-c",
-    "core.quotepath=false",
-    "status",
-    "--porcelain",
-    "-uall"
-  ]);
-  const files: string[] = [];
-  for (const rawLine of res.stdout.split(/\r?\n/)) {
-    if (rawLine.length < 4) continue;
-    let filePart = rawLine.slice(3).trim();
-    if (!filePart) continue;
-    const renameIdx = filePart.indexOf(" -> ");
-    if (renameIdx !== -1) {
-      filePart = filePart.slice(renameIdx + 4).trim();
+  const res = await runGit(cwd, ["status", "-z", "--porcelain", "-uall"]);
+  const seen = new Set<string>();
+  const tokens = res.stdout.split("\0");
+  let idx = 0;
+  while (idx < tokens.length) {
+    const entry = tokens[idx] ?? "";
+    if (entry.length < 4) {
+      idx += 1;
+      continue;
     }
-    if (filePart.startsWith('"') && filePart.endsWith('"') && filePart.length >= 2) {
-      filePart = filePart.slice(1, -1);
+    const x = entry[0] ?? " ";
+    const y = entry[1] ?? " ";
+    const firstPath = entry.slice(3);
+    if (firstPath) seen.add(firstPath);
+    if (x === "R" || x === "C" || y === "R" || y === "C") {
+      const secondPath = tokens[idx + 1] ?? "";
+      if (secondPath) seen.add(secondPath);
+      idx += 2;
+    } else {
+      idx += 1;
     }
-    if (filePart) files.push(filePart);
   }
-  return files;
+  return Array.from(seen);
 }
 
 export async function assertCleanWorkingTree(cwd: string): Promise<void> {
@@ -521,13 +609,10 @@ export async function rebaseOntoBase(
   for (let step = 0; step < maxSteps; step += 1) {
     const unmergedRes = await runGit(
       cwd,
-      ["-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=U"],
+      ["diff", "-z", "--name-only", "--diff-filter=U"],
       { allowFailure: true }
     );
-    const unmergedFiles = unmergedRes.stdout
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean);
+    const unmergedFiles = unmergedRes.stdout.split("\0").filter((p) => p.length > 0);
 
     if (unmergedRes.exitCode !== 0 || unmergedFiles.length === 0) {
       await runGit(cwd, ["rebase", "--abort"], { allowFailure: true });

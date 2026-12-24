@@ -439,7 +439,13 @@ export function resolveAdminStageUrl(
     return null;
   }
   const rel = (relPath ?? "").trim();
-  if (!rel || !rel.startsWith("/") || /\s/.test(rel)) {
+  if (
+    !rel ||
+    !rel.startsWith("/") ||
+    rel.startsWith("//") ||
+    rel.includes("\\") ||
+    /\s/.test(rel)
+  ) {
     return parsedBase.toString().replace(/\/$/, "") === parsedBase.origin
       ? base
       : parsedBase.toString();
@@ -509,6 +515,16 @@ export function collectOwnerActionItems(
   for (const project of projects) {
     for (const pkg of project.packages) {
       const status = pkg.latest_run?.status ?? pkg.status;
+      if (status === "WAITING_QUOTA" && (pkg.latest_run?.resume_at ?? null) === null) {
+        items.push({
+          project,
+          pkg,
+          status,
+          priority: 9,
+          hint: "Ожидание квоты без времени автосброса - проверь баланс и состояние пулов моделей"
+        });
+        continue;
+      }
       const meta = OWNER_ACTION_PRIORITY[status];
       if (!meta) continue;
       items.push({

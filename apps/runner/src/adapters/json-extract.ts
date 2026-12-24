@@ -439,16 +439,82 @@ export function parseClaudeJsonOutput(rawStdout: string): ParsedAgentStreamOutpu
   const trimmed = rawStdout.trim();
   if (!trimmed) return { text: "" };
 
-  try {
-    const parsed = JSON.parse(trimmed) as unknown;
-    if (isPlainObject(parsed) && typeof parsed.result === "string") {
-      const usage = isPlainObject(parsed.usage) ? parsed.usage : null;
-      return {
-        text: parsed.result,
-        inputTokens: usage ? toFiniteNumber(usage.input_tokens) : undefined,
-        outputTokens: usage ? toFiniteNumber(usage.output_tokens) : undefined
-      };
+  const extractFromObj = (parsed: unknown): ParsedAgentStreamOutput | null => {
+    if (!isPlainObject(parsed)) return null;
+    const hasResultString = typeof parsed.result === "string";
+    const isErrorFlag = parsed.is_error === true;
+    const isErrorSubtype =
+      typeof parsed.subtype === "string" &&
+      (parsed.subtype === "error" || parsed.subtype.startsWith("error_"));
+    const hasErrorField =
+      (typeof parsed.error === "string" && parsed.error.trim().length > 0) ||
+      isPlainObject(parsed.error);
+
+    if (!hasResultString && !isErrorFlag && !isErrorSubtype && !hasErrorField) {
+      return null;
     }
+
+    const usage = isPlainObject(parsed.usage) ? parsed.usage : null;
+    const text = hasResultString ? (parsed.result as string) : "";
+    let errorMessage: string | undefined;
+
+    if (isErrorFlag || isErrorSubtype || hasErrorField) {
+      const errParts: string[] = [];
+      if (typeof parsed.error === "string" && parsed.error.trim()) {
+        errParts.push(parsed.error.trim());
+      } else if (isPlainObject(parsed.error)) {
+        const errObj = parsed.error;
+        if (
+          typeof errObj.type === "string" &&
+          typeof errObj.message === "string" &&
+          errObj.type.trim() &&
+          errObj.message.trim()
+        ) {
+          errParts.push(`${errObj.type.trim()}: ${errObj.message.trim()}`);
+        } else if (typeof errObj.message === "string" && errObj.message.trim()) {
+          errParts.push(errObj.message.trim());
+        } else if (typeof errObj.type === "string" && errObj.type.trim()) {
+          errParts.push(errObj.type.trim());
+        } else {
+          errParts.push(JSON.stringify(errObj));
+        }
+      }
+      if (Array.isArray(parsed.errors)) {
+        for (const item of parsed.errors) {
+          if (typeof item === "string" && item.trim()) {
+            errParts.push(item.trim());
+          } else if (isPlainObject(item) && typeof item.message === "string" && item.message.trim()) {
+            errParts.push(item.message.trim());
+          }
+        }
+      }
+      if (errParts.length === 0 && hasResultString && text.trim()) {
+        errParts.push(text.trim());
+      }
+      if (errParts.length === 0 && typeof parsed.message === "string" && parsed.message.trim()) {
+        errParts.push(parsed.message.trim());
+      }
+      if (errParts.length === 0) {
+        errParts.push(
+          typeof parsed.subtype === "string" && parsed.subtype.trim()
+            ? `claude error (${parsed.subtype.trim()})`
+            : "claude returned error output"
+        );
+      }
+      errorMessage = Array.from(new Set(errParts)).join("; ");
+    }
+
+    return {
+      text,
+      inputTokens: usage ? toFiniteNumber(usage.input_tokens) : undefined,
+      outputTokens: usage ? toFiniteNumber(usage.output_tokens) : undefined,
+      errorMessage
+    };
+  };
+
+  try {
+    const direct = extractFromObj(JSON.parse(trimmed));
+    if (direct) return direct;
   } catch {
     // Try NDJSON stream-json lines if not a single JSON object
   }
@@ -458,15 +524,8 @@ export function parseClaudeJsonOutput(rawStdout: string): ParsedAgentStreamOutpu
     const line = (lines[i] ?? "").trim();
     if (!line || !line.startsWith("{")) continue;
     try {
-      const parsed = JSON.parse(line) as unknown;
-      if (isPlainObject(parsed) && typeof parsed.result === "string") {
-        const usage = isPlainObject(parsed.usage) ? parsed.usage : null;
-        return {
-          text: parsed.result,
-          inputTokens: usage ? toFiniteNumber(usage.input_tokens) : undefined,
-          outputTokens: usage ? toFiniteNumber(usage.output_tokens) : undefined
-        };
-      }
+      const candidate = extractFromObj(JSON.parse(line));
+      if (candidate) return candidate;
     } catch {
       continue;
     }
@@ -484,18 +543,37 @@ export function parseAgyJsonOutput(rawStdout: string): ParsedAgentStreamOutput {
   if (!trimmed) return { text: "" };
 
   const extractFromObj = (parsed: unknown): ParsedAgentStreamOutput | null => {
-    if (!isPlainObject(parsed) || typeof parsed.response !== "string") return null;
+    if (!isPlainObject(parsed)) return null;
+    const hasResponseString = typeof parsed.response === "string";
+    const isErrorStatus =
+      typeof parsed.status === "string" && parsed.status.toUpperCase() === "ERROR";
+    if (!hasResponseString && !isErrorStatus) return null;
+
+    const responseText = hasResponseString ? (parsed.response as string) : "";
     const usage = isPlainObject(parsed.usage) ? parsed.usage : null;
     const errorReasons: string[] = [];
-    if (typeof parsed.status === "string" && parsed.status.toUpperCase() === "ERROR") {
-      const errDetail =
-        typeof parsed.error === "string" && parsed.error.trim()
-          ? parsed.error.trim()
-          : "agy returned status=ERROR";
+    if (isErrorStatus) {
+      let errDetail = "agy returned status=ERROR";
+      if (typeof parsed.error === "string" && parsed.error.trim()) {
+        errDetail = parsed.error.trim();
+      } else if (isPlainObject(parsed.error)) {
+        const errObj = parsed.error;
+        if (typeof errObj.message === "string" && errObj.message.trim()) {
+          errDetail = errObj.message.trim();
+        } else if (typeof errObj.code === "string" && errObj.code.trim()) {
+          errDetail = errObj.code.trim();
+        } else {
+          errDetail = JSON.stringify(errObj);
+        }
+      } else if (typeof parsed.message === "string" && parsed.message.trim()) {
+        errDetail = parsed.message.trim();
+      } else if (responseText.trim()) {
+        errDetail = responseText.trim();
+      }
       errorReasons.push(errDetail);
     }
     if (
-      parsed.response.trim() === "" &&
+      responseText.trim() === "" &&
       Array.isArray(parsed.denied_actions) &&
       parsed.denied_actions.length > 0
     ) {
@@ -510,7 +588,7 @@ export function parseAgyJsonOutput(rawStdout: string): ParsedAgentStreamOutput {
       errorReasons.push(`agy headless denied_actions: ${actions}`);
     }
     return {
-      text: parsed.response,
+      text: responseText,
       inputTokens: usage ? toFiniteNumber(usage.input_tokens) : undefined,
       outputTokens: usage ? toFiniteNumber(usage.output_tokens) : undefined,
       errorMessage: errorReasons.length > 0 ? errorReasons.join("; ") : undefined

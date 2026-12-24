@@ -750,7 +750,7 @@ describe("Phase 2: /admin auth, CSRF, rate limit, events, decisions, artifacts, 
     expect(verifyAdminPassword("wrong-password", hash)).toBe(false);
   });
 
-  it("9. Defect #1: rate limiter uses rightmost X-Forwarded-For hop (and prefers X-Real-IP), blocking spoofed left-side XFF", async () => {
+  it("9. Defect #1: rate limiter uses rightmost X-Forwarded-For hop (ignoring spoofed X-Real-IP when XFF is present, with X-Real-IP fallback)", async () => {
     // 5 failed attempts rotating spoofed left IP while keeping rightmost proxy-appended client IP constant
     for (let i = 1; i <= 5; i += 1) {
       const failRes = await adminLoginPost(
@@ -771,29 +771,47 @@ describe("Phase 2: /admin auth, CSRF, rate limit, events, decisions, artifacts, 
     );
     expect(blockedRes.status).toBe(429);
 
-    // X-Real-IP takes priority over spoofed X-Forwarded-For
+    // Spoofed rotating X-Real-IP MUST NOT bypass rate limit when rightmost X-Forwarded-For hop is constant
     for (let i = 1; i <= 5; i += 1) {
       const res = await adminLoginPost(
         makeRequest("POST", "/api/admin/auth/login", {
           body: { password: "wrong-password" },
           headers: {
-            "x-real-ip": "203.0.113.77",
-            "x-forwarded-for": `198.51.100.${20 + i}`
+            "x-real-ip": `198.51.100.${20 + i}`,
+            "x-forwarded-for": `198.51.100.${40 + i}, 203.0.113.77`
           }
         })
       );
       expect(res.status).toBe(401);
     }
-    const blockedRealIp = await adminLoginPost(
+    const blockedSpoofedRealIp = await adminLoginPost(
       makeRequest("POST", "/api/admin/auth/login", {
         body: { password: ADMIN_PASSWORD },
         headers: {
-          "x-real-ip": "203.0.113.77",
-          "x-forwarded-for": "198.51.100.99"
+          "x-real-ip": "198.51.100.99",
+          "x-forwarded-for": "198.51.100.98, 203.0.113.77"
         }
       })
     );
-    expect(blockedRealIp.status).toBe(429);
+    expect(blockedSpoofedRealIp.status).toBe(429);
+
+    // Fallback to X-Real-IP works when X-Forwarded-For is absent
+    for (let i = 1; i <= 5; i += 1) {
+      const res = await adminLoginPost(
+        makeRequest("POST", "/api/admin/auth/login", {
+          body: { password: "wrong-password" },
+          headers: { "x-real-ip": "203.0.113.88" }
+        })
+      );
+      expect(res.status).toBe(401);
+    }
+    const blockedFallbackRealIp = await adminLoginPost(
+      makeRequest("POST", "/api/admin/auth/login", {
+        body: { password: ADMIN_PASSWORD },
+        headers: { "x-real-ip": "203.0.113.88" }
+      })
+    );
+    expect(blockedFallbackRealIp.status).toBe(429);
   });
 
   it("10. Defect #2: rejects non-http(s) stage_url_template and stage_url (javascript:/data:) fail-closed with 400", async () => {

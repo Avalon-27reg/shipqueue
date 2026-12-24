@@ -17,7 +17,7 @@ export const dynamic = "force-dynamic";
 
 const loginBodySchema = z
   .object({
-    password: z.string().min(1)
+    password: z.string().min(1).max(1024)
   })
   .strict();
 

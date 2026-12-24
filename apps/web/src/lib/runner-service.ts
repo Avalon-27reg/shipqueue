@@ -132,7 +132,8 @@ export const PENDING_CARD_STATUSES: readonly PackageRunStatus[] = [
   "CONFLICT_BLOCKED",
   "SHIP_LOCK_BUSY",
   "NEEDS_RESCOPE",
-  "DEPLOY_UNKNOWN"
+  "DEPLOY_UNKNOWN",
+  "WAITING_QUOTA"
 ];
 
 const PREMERGE_INVALIDATING_STATES = new Set<PackageRunStatus>([
@@ -259,6 +260,7 @@ export const transitionBodySchema = z
     shared_merge_files: z.array(z.string().trim().min(1)).optional(),
     tier: z.enum(["standard", "complex"]).optional(),
     local_eligible: z.boolean().optional(),
+    release_lease: z.boolean().optional(),
     phase: runPhaseInputSchema.optional(),
     checkpoint: stepCheckpointInputSchema.optional(),
     reason: z.string().optional()
@@ -484,6 +486,18 @@ export async function reconcileRunnerRuns(
       }
     }
   }
+
+  // Release any leftover READY_FOR_STAGING handoff lease held by this restarting runner
+  // so it can be immediately re-claimed in mode="stage" without waiting for TTL expiry
+  await db
+    .update(runs)
+    .set({
+      runnerId: null,
+      leaseExpiresAt: null,
+      activePgid: null,
+      updatedAt: now
+    })
+    .where(and(eq(runs.runnerId, runnerId), eq(runs.status, "READY_FOR_STAGING")));
 
   // Strictly at the very end, after ALL recovery transitions completed cleanly:
   const reconcileCompletedAt = new Date();
@@ -1240,7 +1254,7 @@ export async function recordRunnerHeartbeat(
 
     const isOwnedWorking =
       run.runnerId === runnerId &&
-      ACTIVE_CONCURRENCY_STATES.includes(run.status) &&
+      (ACTIVE_CONCURRENCY_STATES.includes(run.status) || run.status === "READY_FOR_STAGING") &&
       run.leaseExpiresAt !== null &&
       run.leaseExpiresAt.getTime() >= now.getTime();
 
@@ -1339,13 +1353,18 @@ export async function appendRedactedRunEvent(
       return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found for project" };
     }
 
-    // Allow post_ship.warning audit event on SHIPPED runs after atomic completeShipTransaction released lease
+    // Allow post_ship.warning audit event on SHIPPED runs after atomic completeShipTransaction released lease,
+    // and stage.auto_ship.triggered right after decideRun("ship") moved run into unassigned SHIPPING
     const isPostShipWarningAfterShip =
       run.status === "SHIPPED" &&
       run.runnerId === null &&
       input.event_type === "ship.post_ship.warning";
+    const isAutoShipTriggeredEvent =
+      run.status === "SHIPPING" &&
+      run.runnerId === null &&
+      input.event_type === "stage.auto_ship.triggered";
 
-    if (!isPostShipWarningAfterShip) {
+    if (!isPostShipWarningAfterShip && !isAutoShipTriggeredEvent) {
       const ownership = checkRunnerOwnershipAndLease(run, runnerId, now);
       if (!ownership.ok) return ownership;
     }
@@ -1787,9 +1806,14 @@ export async function transitionRun(
       return ownership;
     }
 
+    const headChanged =
+      input.head_commit_sha !== undefined && input.head_commit_sha !== run.headCommitSha;
+
     const sameStateMetadataUpdate =
       run.status === input.to_status &&
-      (input.phase !== undefined ||
+      (Boolean(input.release_lease) ||
+        headChanged ||
+        input.phase !== undefined ||
         input.checkpoint !== undefined ||
         input.active_pool_id !== undefined ||
         input.active_model !== undefined ||
@@ -1806,9 +1830,6 @@ export async function transitionRun(
         error: `Transition ${run.status} -> ${input.to_status} is not allowed`
       };
     }
-
-    const headChanged =
-      input.head_commit_sha !== undefined && input.head_commit_sha !== run.headCommitSha;
 
     if (input.to_status === "READY_FOR_STAGING" || input.to_status === "STAGING") {
       const verdictToCheck =
@@ -1864,8 +1885,11 @@ export async function transitionRun(
     }
 
     const staysActiveWithLease =
-      isWorkingStateForRecovery(input.to_status) || input.to_status === "SHIPPING";
+      isWorkingStateForRecovery(input.to_status) ||
+      input.to_status === "SHIPPING" ||
+      (input.to_status === "READY_FOR_STAGING" && !input.release_lease);
     const releasesLeaseForReclaim =
+      Boolean(input.release_lease && input.to_status === "READY_FOR_STAGING") ||
       OWNER_GATED_OR_TERMINAL_STATES.has(input.to_status) ||
       input.to_status === "WAITING_QUOTA" ||
       input.to_status === "WAITING_SCOPE" ||
@@ -1882,9 +1906,14 @@ export async function transitionRun(
     } else if (!staysActiveWithLease) {
       runUpdate.leaseExpiresAt = null;
       runUpdate.activePgid = null;
-    } else if (run.leaseExpiresAt === null) {
-      // Entering an active working/shipping state from a waiting state refreshes lease
-      runUpdate.leaseExpiresAt = new Date(now.getTime() + DEFAULT_LEASE_TTL_SEC * 1000);
+    } else {
+      if (input.to_status === "READY_FOR_STAGING") {
+        runUpdate.activePgid = null;
+      }
+      if (run.leaseExpiresAt === null) {
+        // Entering an active working/shipping/ready-stage state from a waiting state refreshes lease
+        runUpdate.leaseExpiresAt = new Date(now.getTime() + DEFAULT_LEASE_TTL_SEC * 1000);
+      }
     }
     if (input.to_status === "WAITING_QUOTA") {
       runUpdate.quotaOriginStatus = run.status === "WAITING_QUOTA" ? run.quotaOriginStatus : run.status;

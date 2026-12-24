@@ -229,11 +229,23 @@ export async function getAdminOverview(
   for (const cp of checkpointRows) {
     // Never leak internal confirmation nonce hashes to admin overview
     if (cp.stepKey === "destructive_ship_nonce") continue;
+    let sanitizedPayload: Record<string, unknown> | null = null;
+    if (cp.payloadJson) {
+      const redacted = redactor.redactValue(cp.payloadJson);
+      const {
+        screenshots_desktop: _omittedDesktop,
+        screenshots_mobile: _omittedMobile,
+        ...restPayload
+      } = redacted;
+      void _omittedDesktop;
+      void _omittedMobile;
+      sanitizedPayload = restPayload;
+    }
     const list = checkpointsByRun.get(cp.runId) ?? [];
     list.push({
       step_key: cp.stepKey,
       commit_sha: cp.commitSha,
-      payload_json: cp.payloadJson ? redactor.redactValue(cp.payloadJson) : null
+      payload_json: sanitizedPayload
     });
     checkpointsByRun.set(cp.runId, list);
   }
