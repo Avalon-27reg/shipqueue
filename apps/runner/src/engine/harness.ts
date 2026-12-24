@@ -125,6 +125,45 @@ function computeErrorSignature(cmd: string, exitCode: number | null, output: str
     .slice(0, 16);
 }
 
+export const DEFAULT_PROMPT_DIFF_MAX_BYTES = 48 * 1024;
+
+function sliceUtf8ByBytes(input: string, maxBytes: number): string {
+  const buf = Buffer.from(input, "utf8");
+  if (buf.length <= maxBytes) return input;
+  let end = maxBytes;
+  // Back up past UTF-8 continuation bytes (10xxxxxx) so we never split a multi-byte character
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
+
+/**
+ * Formats git diff for CLI-passed review/premerge prompts while staying well below
+ * OS MAX_ARG_STRLEN (128 KiB on Linux) to prevent spawn E2BIG on large diffs.
+ * Always includes the full list of changed files so reviewers can inspect any file directly in cwd.
+ */
+export function formatBoundedDiffForPrompt(
+  diffText: string,
+  changedFiles: readonly string[],
+  maxBytes = DEFAULT_PROMPT_DIFF_MAX_BYTES
+): string {
+  const fileListHeader =
+    changedFiles.length > 0
+      ? `Changed files (${changedFiles.length}):\n${changedFiles.map((f) => `- ${f}`).join("\n")}\n\n`
+      : "";
+  const headerBytes = Buffer.byteLength(fileListHeader, "utf8");
+  const totalDiffBytes = Buffer.byteLength(diffText, "utf8");
+  const budgetForDiff = Math.max(4096, maxBytes - headerBytes);
+
+  if (totalDiffBytes <= budgetForDiff) {
+    return `${fileListHeader}${diffText}`;
+  }
+
+  const truncated = sliceUtf8ByBytes(diffText, budgetForDiff);
+  return `${fileListHeader}${truncated}\n\n[Diff truncated at ${budgetForDiff} of ${totalDiffBytes} bytes to stay below OS argv MAX_ARG_STRLEN; inspect the full changed files directly in the repository clone.]`;
+}
+
 async function loadBuiltinAuditPrompt(): Promise<string> {
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
@@ -1558,9 +1597,11 @@ export class HarnessRunner {
             if (!postRebase.ok) return postRebase.outcome;
 
             const diffText = await getDiffText(worktreePath, projectCfg.base_ref);
+            const revDiffFiles = await getDiffFiles(worktreePath, projectCfg.base_ref);
+            const boundedRevDiff = formatBoundedDiffForPrompt(diffText, revDiffFiles);
             const reviewRes = await runReadOnlyReview(
               worktreePath,
-              `Review revision #${revisionNo}. Output strict JSON ONLY with no extra keys: {"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...","findings":[]}.\n\nDiff:\n${diffText}`
+              `Review revision #${revisionNo}. Output strict JSON ONLY with no extra keys: {"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...","findings":[]}.\n\nDiff:\n${boundedRevDiff}`
             );
             if (reviewRes.kind === "outcome") return reviewRes.outcome;
 
@@ -1775,9 +1816,10 @@ export class HarnessRunner {
                   }
                 }
 
+                const boundedPhaseDiff = formatBoundedDiffForPrompt(diffText, phaseDiffFiles);
                 const reviewRes = await runReadOnlyReview(
                   worktreePath,
-                  `Independently review phase "${phase.title}". Output strict JSON ONLY with no extra keys: {"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...","findings":[]}.\n\nDiff:\n${diffText}`
+                  `Independently review phase "${phase.title}". Output strict JSON ONLY with no extra keys: {"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...","findings":[]}.\n\nDiff:\n${boundedPhaseDiff}`
                 );
                 if (reviewRes.kind === "outcome") return reviewRes.outcome;
                 lastReviewerModels = reviewRes.reviewerModels;
@@ -1992,6 +2034,8 @@ export class HarnessRunner {
         if (budgetHit) return await pauseBudget(budgetHit);
 
         const diffText = await getDiffText(worktreePath, projectCfg.base_ref);
+        const premergeDiffFiles = await getDiffFiles(worktreePath, projectCfg.base_ref);
+        const boundedPremergeDiff = formatBoundedDiffForPrompt(diffText, premergeDiffFiles);
         const premergePrompt = [
           "Perform strict 4-point premerge check (regression, side_effects, think_ahead, compatibility) + floor_guard.",
           "Every item with status \"pass\" MUST include a non-empty evidence string.",
@@ -2008,7 +2052,7 @@ export class HarnessRunner {
             null,
             2
           ),
-          `Diff (${projectCfg.base_ref}...HEAD):\n${diffText}`
+          `Diff (${projectCfg.base_ref}...HEAD):\n${boundedPremergeDiff}`
         ].join("\n\n");
 
         const premergeRun = await runReviewersWithFailover({

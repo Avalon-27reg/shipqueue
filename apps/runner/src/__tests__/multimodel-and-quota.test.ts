@@ -19,7 +19,7 @@ import {
   type ProviderPoolConfig,
   type RunnerConfig
 } from "../config.js";
-import { HarnessRunner } from "../engine/harness.js";
+import { formatBoundedDiffForPrompt, HarnessRunner } from "../engine/harness.js";
 import {
   mergePremergeVerdicts,
   ModelRouter,
@@ -1396,5 +1396,142 @@ describe("Phase 1A: provider_pools, adapters (agy + opencode), ModelRouter, Quot
     expect(ocRes.exitCode).toBe(1);
     expect(ocRes.stderr).toContain("402");
     expect(ocRes.stderr).toContain("Insufficient Balance");
+  });
+
+  it("16. bounds large git diffs in review and premerge prompts well below Linux MAX_ARG_STRLEN (prevents spawn E2BIG)", async () => {
+    const smallDiff = "diff --git a/a.ts b/a.ts\n+export const a = 1;\n";
+    const smallOut = formatBoundedDiffForPrompt(smallDiff, ["a.ts"]);
+    expect(smallOut).toContain("export const a = 1;");
+    expect(smallOut).not.toContain("truncated");
+
+    const hugeDiff =
+      "diff --git a/big.ts b/big.ts\n" + `+const x = '${"я".repeat(100)}';\n`.repeat(1200);
+    expect(Buffer.byteLength(hugeDiff, "utf8")).toBeGreaterThan(150 * 1024);
+    const bounded = formatBoundedDiffForPrompt(hugeDiff, ["src/big.ts", "src/other.ts"]);
+    expect(Buffer.byteLength(bounded, "utf8")).toBeLessThan(64 * 1024);
+    expect(bounded).toContain("src/big.ts");
+    expect(bounded).toContain("src/other.ts");
+    expect(bounded).toContain("truncated");
+
+    // End-to-end HarnessRunner check: 180 KiB diff never exceeds 96 KiB in review or premerge prompts
+    const repo = await createTempGitRepoWithPlan({
+      planMarkdown: "# Plan\n\n## Фаза 1. Large file - `[ ]`\n- create src/big.ts\n"
+    });
+    tempDirs.push(repo.rootDir);
+
+    const api = createInMemoryRunnerApi({
+      projectSlug: "acme-app",
+      planPath: repo.planRelPath
+    });
+    const observedReviewPrompts: string[] = [];
+
+    const adapters = new Map<string, AgentAdapter>([
+      [
+        "agy",
+        {
+          name: "agy",
+          capabilities: ["audit", "implement", "review"],
+          async run(input) {
+            if (input.role === "audit") {
+              return {
+                stdout: JSON.stringify({
+                  status: "ready",
+                  plan_path: repo.planRelPath,
+                  scope_files: ["src/big.ts"],
+                  open_questions: [],
+                  tier: "standard",
+                  local_eligible: false
+                }),
+                stderr: "",
+                exitCode: 0,
+                durationMs: 5,
+                model: input.model,
+                family: "google"
+              };
+            }
+            if (input.role === "review") {
+              observedReviewPrompts.push(input.prompt);
+              if (input.prompt.toLowerCase().includes("premerge")) {
+                return {
+                  stdout: JSON.stringify(GREEN_PREMERGE),
+                  stderr: "",
+                  exitCode: 0,
+                  durationMs: 5,
+                  model: input.model,
+                  family: input.familyOverride ?? "anthropic"
+                };
+              }
+              return {
+                stdout: JSON.stringify({ verdict: "APPROVED", summary: "ok" }),
+                stderr: "",
+                exitCode: 0,
+                durationMs: 5,
+                model: input.model,
+                family: input.familyOverride ?? "anthropic"
+              };
+            }
+            await fs.mkdir(path.join(input.cwd, "src"), { recursive: true });
+            await fs.writeFile(
+              path.join(input.cwd, "src/big.ts"),
+              `${"// ".padEnd(180, "x")}\n`.repeat(1000)
+            );
+            return {
+              stdout: "done",
+              stderr: "",
+              exitCode: 0,
+              durationMs: 5,
+              model: input.model,
+              family: "google"
+            };
+          }
+        }
+      ],
+      [
+        "opencode",
+        {
+          name: "opencode",
+          capabilities: ["audit", "implement", "review"],
+          async run(input) {
+            observedReviewPrompts.push(input.prompt);
+            if (input.prompt.toLowerCase().includes("premerge")) {
+              return {
+                stdout: JSON.stringify(GREEN_PREMERGE),
+                stderr: "",
+                exitCode: 0,
+                durationMs: 5,
+                model: input.model,
+                family: "deepseek"
+              };
+            }
+            return {
+              stdout: JSON.stringify({ verdict: "APPROVED", summary: "ok" }),
+              stderr: "",
+              exitCode: 0,
+              durationMs: 5,
+              model: input.model,
+              family: "deepseek"
+            };
+          }
+        }
+      ]
+    ]);
+
+    const harness = new HarnessRunner({
+      apiClient: api.client,
+      config: {
+        ...repo.makeRunnerConfig("acme-app"),
+        models: undefined,
+        provider_pools: makeStandardPools()
+      },
+      adapters
+    });
+
+    const outcome = await harness.runOnce();
+    expect(outcome.status).toBe("READY_FOR_STAGING");
+    expect(observedReviewPrompts.length).toBeGreaterThanOrEqual(2);
+    for (const p of observedReviewPrompts) {
+      expect(Buffer.byteLength(p, "utf8")).toBeLessThan(96 * 1024);
+      expect(p).toContain("src/big.ts");
+    }
   });
 });
