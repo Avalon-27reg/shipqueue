@@ -1076,9 +1076,14 @@ export class ShipQueueDaemon {
     }
 
     if (shipRes.outcome === "conflict_blocked") {
-      const directKey = makeDirectAckKey(claimed.run.id, "CONFLICT_BLOCKED", headSha);
+      const effectiveHeadSha = shipRes.headCommitSha ?? headSha;
+      const directKey = makeDirectAckKey(claimed.run.id, "CONFLICT_BLOCKED", effectiveHeadSha);
       const ctx: TelegramRunContext = {
-        run: { ...claimed.run, status: "CONFLICT_BLOCKED" },
+        run: {
+          ...claimed.run,
+          status: "CONFLICT_BLOCKED",
+          head_commit_sha: effectiveHeadSha
+        },
         package: claimed.package,
         project: claimed.project
       };
@@ -1090,6 +1095,7 @@ export class ShipQueueDaemon {
         );
       }
       this.pendingDirectAck.add(directKey);
+      this.pendingDirectAck.add(makeDirectAckKey(claimed.run.id, "CONFLICT_BLOCKED", headSha));
       return;
     }
 

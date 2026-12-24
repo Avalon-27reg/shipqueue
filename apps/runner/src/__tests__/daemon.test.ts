@@ -880,4 +880,89 @@ describe("ShipQueueDaemon end-to-end orchestration, adapter_env isolation, and C
       await tgServer.close();
     }
   });
+
+  it("7. ship shared_merge_regenerate failure updates head_commit_sha and sends CONFLICT_BLOCKED Telegram card strictly once (no duplicate from dispatchPendingCards)", async () => {
+    const repo = await createTempGitRepoWithPlan({
+      planMarkdown: "# Plan\n\n## Фаза 1. Shared merge regen - `[x]`\n"
+    });
+    tempDirs.push(repo.rootDir);
+
+    // Create shared file on main
+    const sharedFile = path.join(repo.repoDir, "release-list.txt");
+    await fs.writeFile(sharedFile, "v1\n", "utf8");
+    const { commitAll, createCleanWorktree, runGit } = await import("../engine/git.js");
+    const oldBaseSha = await commitAll(repo.repoDir, "chore: init release-list v1");
+
+    // Create run branch from oldBaseSha modifying release-list.txt
+    const runId = crypto.randomUUID();
+    const branchName = `shipqueue/shared-regen-a1-${runId.slice(0, 8)}`;
+    const prepWt = path.join(repo.rootDir, "prep-wt");
+    await createCleanWorktree({
+      repoPath: repo.repoDir,
+      worktreePath: prepWt,
+      baseRef: "main",
+      branchName,
+      hasRemote: false
+    });
+    await fs.writeFile(path.join(prepWt, "release-list.txt"), "v1\nv2-branch\n", "utf8");
+    const oldHeadSha = await commitAll(prepWt, "feat: add v2-branch");
+    await runGit(repo.repoDir, ["worktree", "remove", "--force", prepWt]);
+
+    // Advance main with conflicting edit to release-list.txt
+    await fs.writeFile(sharedFile, "v1\nv2-main\n", "utf8");
+    await commitAll(repo.repoDir, "feat: add v2-main on trunk");
+
+    const tgServer = await createMockTelegramServer();
+    try {
+      const baseCfg = repo.makeRunnerConfig("regen-app", {
+        shared_merge_files: ["release-list.txt"],
+        shared_merge_regenerate_cmds: ["exit 1"]
+      });
+      const config: RunnerConfig = {
+        ...baseCfg,
+        projects: {
+          ...baseCfg.projects,
+          "regen-app": {
+            ...baseCfg.projects["regen-app"]!,
+            base_ref: "main",
+            has_remote: false
+          }
+        },
+        telegram: {
+          bot_token_env: "TEST_TG_BOT_TOKEN",
+          allowed_chat_ids: [888002],
+          allowed_user_ids: [888002],
+          api_base_url: tgServer.baseUrl
+        }
+      };
+
+      const backend = makeFakeInMemoryDaemonBackend({
+        projectSlug: "regen-app",
+        planPath: repo.planRelPath
+      });
+      // Put backend run into SHIPPING with matching package key and oldBaseSha & oldHeadSha
+      backend.pkg.key = "shared-regen";
+      backend.run.id = runId;
+      backend.run.status = "SHIPPING";
+      backend.run.base_trunk_sha = oldBaseSha;
+      backend.run.head_commit_sha = oldHeadSha;
+      backend.run.stage_verified_sha = oldHeadSha;
+
+      const daemon = new ShipQueueDaemon({
+        config,
+        apiClient: backend.apiClient,
+        telegramToken: "fake-unit-test-tg-token-007",
+        logger: { info: () => {}, warn: () => {}, error: () => {} }
+      });
+
+      const tick = await daemon.tickOnce();
+      expect(tick.finalStatus).toBe("CONFLICT_BLOCKED");
+      expect(backend.run.head_commit_sha).not.toBe(oldHeadSha);
+
+      const sent = tgServer.calls.filter((c) => c.method === "sendMessage");
+      expect(sent).toHaveLength(1);
+    } finally {
+      await tgServer.close();
+    }
+  });
 });

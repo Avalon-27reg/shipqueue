@@ -522,6 +522,7 @@ export type ExecuteShipFlowResult =
       outcome: "conflict_blocked";
       status: "CONFLICT_BLOCKED";
       latestBaseSha: string;
+      headCommitSha?: string | null;
       stderr: string;
     }
   | {
@@ -611,6 +612,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
         outcome: "conflict_blocked",
         status: "CONFLICT_BLOCKED",
         latestBaseSha,
+        headCommitSha: input.run.head_commit_sha,
         stderr: safeStderr
       };
     }
@@ -656,6 +658,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
           outcome: "conflict_blocked",
           status: "CONFLICT_BLOCKED",
           latestBaseSha,
+          headCommitSha: finalRebasedSha,
           stderr: safeReason
         };
       }

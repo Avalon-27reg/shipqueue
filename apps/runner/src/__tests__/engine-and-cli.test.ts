@@ -8,7 +8,7 @@ import { HeartbeatController } from "../engine/heartbeat.js";
 import { runInSandbox } from "../security/sandbox.js";
 import { HarnessRunner } from "../engine/harness.js";
 import { runCli } from "../cli.js";
-import { runGit } from "../engine/git.js";
+import { cleanupWorktree, createCleanWorktree, runGit } from "../engine/git.js";
 import { createInMemoryRunnerApi, createTempGitRepoWithPlan } from "./test-helpers.js";
 
 describe("Harness engine, CLI, heartbeat, crash recovery, and git edge cases", () => {
@@ -631,5 +631,44 @@ describe("Harness engine, CLI, heartbeat, crash recovery, and git edge cases", (
     expect(outcome.status).toBe("READY_FOR_STAGING");
     expect(api.state.phases.map((p) => p.phase_index)).toEqual([2]);
     expect(api.state.checkpoints.map((c) => c.step_key)).toEqual(["phase:2"]);
+  });
+
+  it("16. cleanupWorktree removes read-only build dirs without stripping execute bits on hard-linked CAS store binaries", async () => {
+    const repo = await createTempGitRepoWithPlan({
+      planMarkdown: "# Plan\n\n## Фаза 1. Hardlink safety - `[ ]`\n"
+    });
+    tempDirs.push(repo.rootDir);
+
+    const casDir = path.join(repo.rootDir, "fake-pnpm-cas");
+    await fs.mkdir(casDir, { recursive: true });
+    const casExecPath = path.join(casDir, "esbuild-exec");
+    await fs.writeFile(casExecPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await fs.chmod(casExecPath, 0o755);
+
+    const wtPath = path.join(repo.rootDir, "wt-hardlink");
+    await createCleanWorktree({
+      repoPath: repo.repoDir,
+      worktreePath: wtPath,
+      baseRef: "main",
+      branchName: "shipqueue/hardlink-safety-test",
+      hasRemote: false
+    });
+
+    // Simulate pnpm hard-linked binary inside worktree node_modules + read-only .next build directory
+    const wtBinDir = path.join(wtPath, "node_modules", ".pnpm", "esbuild", "bin");
+    await fs.mkdir(wtBinDir, { recursive: true });
+    await fs.link(casExecPath, path.join(wtBinDir, "esbuild"));
+
+    const roBuildDir = path.join(wtPath, ".next", "cache");
+    await fs.mkdir(roBuildDir, { recursive: true });
+    const roFile = path.join(roBuildDir, "readonly.txt");
+    await fs.writeFile(roFile, "cached", { mode: 0o444 });
+    await fs.chmod(roBuildDir, 0o555);
+
+    await cleanupWorktree(repo.repoDir, wtPath);
+
+    await expect(fs.stat(wtPath)).rejects.toThrow();
+    const casStat = await fs.stat(casExecPath);
+    expect(casStat.mode & 0o777).toBe(0o755);
   });
 });

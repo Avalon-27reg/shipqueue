@@ -399,20 +399,20 @@ export async function createCleanWorktree(params: {
 }
 
 async function makeTreeWritable(dirPath: string): Promise<void> {
+  // Only chmod directories (never regular files): in POSIX, unlinking a file requires
+  // write+exec on its parent directory only, while chmod on hard-linked files (e.g. pnpm CAS store)
+  // mutates shared executable inodes across the host.
+  await fs.chmod(dirPath, 0o700).catch(() => undefined);
   let entries;
   try {
     entries = await fs.readdir(dirPath, { withFileTypes: true });
   } catch {
     return;
   }
-  await fs.chmod(dirPath, 0o700).catch(() => undefined);
   for (const entry of entries) {
-    const full = path.join(dirPath, entry.name);
     if (entry.isSymbolicLink()) continue;
     if (entry.isDirectory()) {
-      await makeTreeWritable(full);
-    } else {
-      await fs.chmod(full, 0o600).catch(() => undefined);
+      await makeTreeWritable(path.join(dirPath, entry.name));
     }
   }
 }
