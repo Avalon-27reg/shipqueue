@@ -80,13 +80,37 @@ import { QuotaManager } from "./quota-manager.js";
 import { classifyQuotaError } from "./quota-patterns.js";
 import { regenerateSharedMergeFiles } from "./shared-merge.js";
 
-const reviewVerdictSchema = z
+const reviewFindingSchema = z.union([
+  z.string(),
+  z.record(z.unknown()).transform((obj) => {
+    const parts: string[] = [];
+    for (const key of ["severity", "file", "path", "line", "title", "message", "issue", "summary", "detail"]) {
+      const val = obj[key];
+      if (typeof val === "string" && val.trim()) {
+        parts.push(val.trim());
+      } else if (typeof val === "number" && Number.isFinite(val)) {
+        parts.push(`L${val}`);
+      }
+    }
+    return parts.length > 0 ? parts.join(": ") : JSON.stringify(obj);
+  })
+]);
+
+export const reviewVerdictSchema = z
   .object({
     verdict: z.enum(["APPROVED", "CHANGES_REQUESTED"]),
     summary: z.string().trim().min(1),
-    findings: z.array(z.string()).optional()
+    findings: z.array(reviewFindingSchema).optional()
   })
   .strict();
+
+export function formatCommandFailureOutput(raw: string, maxChars = 3000): string {
+  if (raw.length <= maxChars) return raw;
+  const headLen = Math.min(800, Math.floor(maxChars * 0.25));
+  const tailLen = Math.max(200, maxChars - headLen - 40);
+  const omitted = raw.length - headLen - tailLen;
+  return `${raw.slice(0, headLen)}\n... [${omitted} chars omitted] ...\n${raw.slice(-tailLen)}`;
+}
 
 export interface HarnessRunOutcome {
   claimed: boolean;
@@ -1359,7 +1383,11 @@ export class HarnessRunner {
             if (parsed.data.verdict !== "APPROVED") {
               allApproved = false;
             }
-            summaries.push(`[${item.candidate.model}] ${parsed.data.summary}`);
+            const findingsSuffix =
+              parsed.data.findings && parsed.data.findings.length > 0
+                ? ` | Findings: ${parsed.data.findings.join("; ")}`
+                : "";
+            summaries.push(`[${item.candidate.model}] ${parsed.data.summary}${findingsSuffix}`);
           }
 
           return {
@@ -1565,7 +1593,7 @@ export class HarnessRunner {
                 return await blockRun(`CIRCUIT_BREAKER: repeated revision executor failure (${sig})`);
               }
               lastErrorSig = sig;
-              lastFeedback = `Executor exited ${execOut.exitCode}: ${this.redactor.redactString(execOut.stderr.slice(0, 3000))}`;
+              lastFeedback = `Executor exited ${execOut.exitCode}: ${this.redactor.redactString(formatCommandFailureOutput(execOut.stderr, 3000))}`;
               continue;
             }
 
@@ -1576,7 +1604,7 @@ export class HarnessRunner {
                 return await blockRun(`CIRCUIT_BREAKER: repeated phase_verify failure (${sig})`);
               }
               lastErrorSig = sig;
-              lastFeedback = `Command "${verifyRes.cmd}" exited ${verifyRes.exitCode}:\n${this.redactor.redactString(verifyRes.output.slice(0, 3000))}`;
+              lastFeedback = `Command "${verifyRes.cmd}" exited ${verifyRes.exitCode}:\n${this.redactor.redactString(formatCommandFailureOutput(verifyRes.output, 3000))}`;
               continue;
             }
 
@@ -1752,7 +1780,7 @@ export class HarnessRunner {
                       );
                     }
                   }
-                  lastFeedback = `Executor exited ${execOut.exitCode}: ${this.redactor.redactString(execOut.stderr.slice(0, 3000))}`;
+                  lastFeedback = `Executor exited ${execOut.exitCode}: ${this.redactor.redactString(formatCommandFailureOutput(execOut.stderr, 3000))}`;
                   continue;
                 }
 
@@ -1777,7 +1805,7 @@ export class HarnessRunner {
                       localEligible = false;
                     }
                   }
-                  lastFeedback = `Command "${verifyRes.cmd}" exited ${verifyRes.exitCode}:\n${this.redactor.redactString(verifyRes.output.slice(0, 3000))}`;
+                  lastFeedback = `Command "${verifyRes.cmd}" exited ${verifyRes.exitCode}:\n${this.redactor.redactString(formatCommandFailureOutput(verifyRes.output, 3000))}`;
                   continue;
                 }
 
@@ -1998,7 +2026,7 @@ export class HarnessRunner {
               worktreePath,
               [
                 `Fix verification failure on command "${failedCmd.cmd}" (exit ${failedCmd.exitCode}).`,
-                `Output:\n${this.redactor.redactString(failedCmd.output.slice(0, 4000))}`
+                `Output:\n${this.redactor.redactString(formatCommandFailureOutput(failedCmd.output, 4000))}`
               ].join("\n\n")
             );
             if (fixRun.kind === "outcome") return fixRun.outcome;

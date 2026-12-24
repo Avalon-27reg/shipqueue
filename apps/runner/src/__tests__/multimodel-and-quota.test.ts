@@ -19,7 +19,12 @@ import {
   type ProviderPoolConfig,
   type RunnerConfig
 } from "../config.js";
-import { formatBoundedDiffForPrompt, HarnessRunner } from "../engine/harness.js";
+import {
+  formatBoundedDiffForPrompt,
+  formatCommandFailureOutput,
+  HarnessRunner,
+  reviewVerdictSchema
+} from "../engine/harness.js";
 import {
   mergePremergeVerdicts,
   ModelRouter,
@@ -1533,5 +1538,182 @@ describe("Phase 1A: provider_pools, adapters (agy + opencode), ModelRouter, Quot
       expect(Buffer.byteLength(p, "utf8")).toBeLessThan(96 * 1024);
       expect(p).toContain("src/big.ts");
     }
+  });
+
+  it("17. ShipQueueDaemon respects pool.binary when adapters not injected, reviewVerdictSchema normalizes object findings, and command failure output keeps tail", async () => {
+    // (a) formatCommandFailureOutput keeps tail where TAP/vitest failures live
+    const longTap =
+      "TAP version 13\n" +
+      "ok 1 - passing test line that repeats many times\n".repeat(120) +
+      "not ok 228 - release-meta rejects bad url\n  expected null\n";
+    const formatted = formatCommandFailureOutput(longTap, 3000);
+    expect(formatted.length).toBeLessThanOrEqual(3100);
+    expect(formatted).toContain("TAP version 13");
+    expect(formatted).toContain("not ok 228 - release-meta rejects bad url");
+
+    // (b) reviewVerdictSchema accepts both string and structured object findings while rejecting extra top-level keys
+    const objFindings = reviewVerdictSchema.safeParse({
+      verdict: "CHANGES_REQUESTED",
+      summary: "Found edge case",
+      findings: [{ file: "src/a.ts", line: 42, message: "guard null input" }]
+    });
+    expect(objFindings.success).toBe(true);
+    if (objFindings.success) {
+      expect(objFindings.data.findings?.[0]).toContain("src/a.ts");
+      expect(objFindings.data.findings?.[0]).toContain("guard null input");
+    }
+    expect(
+      reviewVerdictSchema.safeParse({
+        verdict: "APPROVED",
+        summary: "ok",
+        extra_forged: true
+      }).success
+    ).toBe(false);
+
+    // (c) ShipQueueDaemon without custom adapters MUST invoke pool.binary (e.g. custom opencode wrapper -> 402 exhausted failover)
+    const repo = await createTempGitRepoWithPlan({
+      planMarkdown: "# Plan\n\n## Фаза 1. Small fix - `[ ]`\n- create src/x.ts\n"
+    });
+    tempDirs.push(repo.rootDir);
+
+    const binDir = await makeTempDir("shipqueue-pool-bin-");
+    const markerFile = path.join(binDir, "wrapper-invoked.txt");
+    const fakeDeepSeekWrapper = path.join(binDir, "fake-opencode-deepseek.sh");
+    await fs.writeFile(
+      fakeDeepSeekWrapper,
+      [
+        "#!/bin/sh",
+        `echo invoked >> "${markerFile}"`,
+        'printf \'{"type":"error","error":{"name":"APIError","data":{"statusCode":402,"message":"Insufficient Balance"}}}\\n\'',
+        "exit 1"
+      ].join("\n"),
+      { mode: 0o700 }
+    );
+    const fakeAgy = path.join(binDir, "fake-agy.sh");
+    const auditPayload = JSON.stringify({
+      status: "SUCCESS",
+      response: JSON.stringify({
+        status: "ready",
+        plan_path: repo.planRelPath,
+        scope_files: ["src/x.ts"],
+        open_questions: [],
+        tier: "standard",
+        local_eligible: false
+      })
+    });
+    await fs.writeFile(
+      fakeAgy,
+      [
+        "#!/bin/sh",
+        'case "$*" in',
+        '  *"--mode plan"*)',
+        "    cat <<'AGY_EOF'",
+        auditPayload,
+        "AGY_EOF",
+        "    ;;",
+        "  *)",
+        '    mkdir -p src && echo "export const x = 1;" > src/x.ts',
+        "    cat <<'AGY_IMPL_EOF'",
+        '{"status":"SUCCESS","response":"done"}',
+        "AGY_IMPL_EOF",
+        "    ;;",
+        "esac"
+      ].join("\n"),
+      { mode: 0o700 }
+    );
+    const fakeCodex = path.join(binDir, "fake-codex.sh");
+    const premergeNdjson = JSON.stringify({
+      type: "item.completed",
+      item: { type: "agent_message", text: JSON.stringify(GREEN_PREMERGE) }
+    });
+    const reviewNdjson = JSON.stringify({
+      type: "item.completed",
+      item: {
+        type: "agent_message",
+        text: JSON.stringify({ verdict: "APPROVED", summary: "clean", findings: [] })
+      }
+    });
+    await fs.writeFile(
+      fakeCodex,
+      [
+        "#!/bin/sh",
+        'case "$*" in',
+        "  *premerge*|*PREMERGE*)",
+        "    cat <<'CODEX_PM_EOF'",
+        premergeNdjson,
+        "CODEX_PM_EOF",
+        "    ;;",
+        "  *)",
+        "    cat <<'CODEX_REV_EOF'",
+        reviewNdjson,
+        "CODEX_REV_EOF",
+        "    ;;",
+        "esac"
+      ].join("\n"),
+      { mode: 0o700 }
+    );
+
+    const api = createInMemoryRunnerApi({
+      projectSlug: "acme-app",
+      planPath: repo.planRelPath
+    });
+    const customPools: ProviderPoolConfig[] = [
+      {
+        id: "agy-gemini",
+        adapter: "agy",
+        family: "google",
+        binary: fakeAgy,
+        models_by_tier: { standard: "gemini-4-carbon-high", complex: "gemini-4-neon-high" },
+        roles: ["implement", "audit"],
+        priority: 10,
+        max_concurrency: 1,
+        local_fallback: false,
+        probe_kind: "none",
+        min_quota_pct: 15
+      },
+      {
+        id: "deepseek-api",
+        adapter: "opencode",
+        family: "deepseek",
+        binary: fakeDeepSeekWrapper,
+        models_by_tier: { standard: "deepseek/deepseek-v4-pro", review: "deepseek/deepseek-v4-pro" },
+        roles: ["review", "premerge"],
+        priority: 20,
+        max_concurrency: 1,
+        local_fallback: false,
+        probe_kind: "none",
+        min_quota_pct: 15
+      },
+      {
+        id: "codex-reserve",
+        adapter: "codex",
+        family: "openai",
+        binary: fakeCodex,
+        models_by_tier: { standard: "gpt-6.1-sol", review: "gpt-6.1-sol" },
+        roles: ["review", "premerge"],
+        priority: 90,
+        max_concurrency: 1,
+        local_fallback: false,
+        probe_kind: "none",
+        min_quota_pct: 15
+      }
+    ];
+
+    const quotaManager = new QuotaManager({ pools: customPools });
+    const daemon = new ShipQueueDaemon({
+      config: {
+        ...repo.makeRunnerConfig("acme-app"),
+        models: undefined,
+        provider_pools: customPools
+      },
+      apiClient: api.client,
+      quotaManager
+    });
+
+    const tick = await daemon.tickOnce();
+    expect(tick.harnessOutcome?.status).toBe("READY_FOR_STAGING");
+    const wrapperCalled = await fs.readFile(markerFile, "utf8").catch(() => "");
+    expect(wrapperCalled).toContain("invoked");
+    expect(quotaManager.getHealth("deepseek-api")?.status).toBe("exhausted");
   });
 });

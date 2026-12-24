@@ -10,7 +10,7 @@ import {
   type PublicRunDto
 } from "@shipqueue/contracts";
 import { resolveRuntimeGitSha } from "@shipqueue/contracts/runtime-git-sha";
-import { createDefaultAdapterRegistry, type AgentAdapter } from "./adapters/index.js";
+import type { AgentAdapter } from "./adapters/index.js";
 import {
   normalizeProviderPools,
   type ProjectConfig,
@@ -265,7 +265,7 @@ export class ShipQueueDaemon {
     this.harness = new HarnessRunner({
       apiClient: options.apiClient,
       config: options.config,
-      adapters: options.adapters ?? createDefaultAdapterRegistry(),
+      adapters: options.adapters,
       quotaManager: this.quotaManager,
       buildSemaphore: this.buildSemaphore,
       poolSemaphore: this.poolSemaphore,
