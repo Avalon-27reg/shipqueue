@@ -326,6 +326,7 @@ export function parseCodexNdjson(rawStdout: string): ParsedAgentStreamOutput {
 
   const messages: string[] = [];
   const deltas: string[] = [];
+  const errorParts: string[] = [];
   let inputTokens = 0;
   let outputTokens = 0;
   let hasInputTokens = false;
@@ -375,6 +376,24 @@ export function parseCodexNdjson(rawStdout: string): ParsedAgentStreamOutput {
     } else if (type === "message" && typeof parsed.text === "string") {
       messages.push(parsed.text);
       recognizedEvents += 1;
+    } else if (type === "error") {
+      recognizedEvents += 1;
+      if (typeof parsed.message === "string" && parsed.message.trim()) {
+        errorParts.push(parsed.message.trim());
+      } else if (isPlainObject(parsed.error) && typeof parsed.error.message === "string" && parsed.error.message.trim()) {
+        errorParts.push(parsed.error.message.trim());
+      } else {
+        errorParts.push("codex NDJSON error event");
+      }
+    } else if (type === "turn.failed") {
+      recognizedEvents += 1;
+      if (isPlainObject(parsed.error) && typeof parsed.error.message === "string" && parsed.error.message.trim()) {
+        errorParts.push(parsed.error.message.trim());
+      } else if (typeof parsed.message === "string" && parsed.message.trim()) {
+        errorParts.push(parsed.message.trim());
+      } else {
+        errorParts.push("codex turn.failed");
+      }
     }
 
     if (isPlainObject(parsed.usage)) {
@@ -393,19 +412,22 @@ export function parseCodexNdjson(rawStdout: string): ParsedAgentStreamOutput {
 
   const combined =
     messages.length > 0 ? messages.join("\n") : deltas.length > 0 ? deltas.join("") : "";
+  const errorMessage = errorParts.length > 0 ? Array.from(new Set(errorParts)).join("\n") : undefined;
 
   if (recognizedEvents === 0 || !combined) {
     return {
-      text: rawStdout,
+      text: errorMessage ? "" : rawStdout,
       inputTokens: hasInputTokens ? inputTokens : undefined,
-      outputTokens: hasOutputTokens ? outputTokens : undefined
+      outputTokens: hasOutputTokens ? outputTokens : undefined,
+      errorMessage
     };
   }
 
   return {
     text: combined,
     inputTokens: hasInputTokens ? inputTokens : undefined,
-    outputTokens: hasOutputTokens ? outputTokens : undefined
+    outputTokens: hasOutputTokens ? outputTokens : undefined,
+    errorMessage
   };
 }
 

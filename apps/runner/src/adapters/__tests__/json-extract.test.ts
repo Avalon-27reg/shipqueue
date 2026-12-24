@@ -126,4 +126,26 @@ describe("json-extract and adapter CLI arg builders", () => {
     );
     expect(errored.errorMessage).toContain("rate_limit_exceeded");
   });
+
+  it("extracts errorMessage from codex NDJSON error and turn.failed events even when earlier agent_message exists", () => {
+    const ndjson = [
+      JSON.stringify({ type: "thread.started", thread_id: "thr_1" }),
+      JSON.stringify({ type: "turn.started" }),
+      JSON.stringify({
+        type: "item.completed",
+        item: { id: "item_1", type: "agent_message", text: "Checking diff..." }
+      }),
+      JSON.stringify({
+        type: "error",
+        message: "You’ve hit your usage limit. Try again at 8:28 AM."
+      }),
+      JSON.stringify({
+        type: "turn.failed",
+        error: { message: "You’ve hit your usage limit. Try again at 8:28 AM." }
+      })
+    ].join("\n");
+
+    const parsed = parseCodexNdjson(ndjson);
+    expect(parsed.errorMessage).toContain("usage limit");
+  });
 });

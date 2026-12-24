@@ -54,15 +54,19 @@ export function createCodexAdapter(binary = "codex"): AgentAdapter {
       });
 
       const parsed = parseCodexNdjson(res.stdout);
+      const stderr = parsed.errorMessage
+        ? [res.stderr.trim(), parsed.errorMessage].filter(Boolean).join("\n")
+        : res.stderr;
+      const exitCode = parsed.errorMessage && res.exitCode === 0 ? 1 : res.exitCode;
       return {
         stdout: parsed.text,
-        stderr: res.stderr,
-        exitCode: res.exitCode,
+        stderr,
+        exitCode,
         durationMs: res.durationMs,
         inputTokens: parsed.inputTokens,
         outputTokens: parsed.outputTokens,
         model,
-        family: resolveModelFamily(model)
+        family: input.familyOverride ?? resolveModelFamily(model)
       };
     }
   };
