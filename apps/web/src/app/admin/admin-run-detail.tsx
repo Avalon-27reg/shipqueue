@@ -294,7 +294,7 @@ export function AdminRunDetail({
           {/* 1. Interactive Acceptance Checklist & Human Summary */}
           {verdict?.human_summary || checklistSteps.length > 0 ? (
             <div className="space-y-4">
-              {verdict?.human_summary ? (
+              {verdict?.human_summary && (verdict.check_steps?.length ?? 0) > 0 ? (
                 <div className="rounded-lg border border-[#E5E2DC] bg-[#FAF9F7] p-4">
                   <p className="text-xs font-medium text-[#6B6862]">Что изменилось</p>
                   <p className="mt-1.5 text-sm leading-relaxed text-[#1A1918]">
