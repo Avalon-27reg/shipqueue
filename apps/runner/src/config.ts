@@ -71,6 +71,7 @@ export const providerPoolSchema = z
     max_concurrency: z.number().int().min(1).default(1),
     roles: z.array(providerPoolRoleSchema).min(1),
     priority: z.number().int().default(50),
+    reserve: z.boolean().optional(),
     local_fallback: z.boolean().default(false),
     probe_kind: z.enum(["agy_usage", "http_models", "none"]).default("none"),
     probe_url: z.string().url().optional(),
@@ -402,7 +403,9 @@ export function validateProviderPoolsZarubin(pools: readonly ProviderPoolConfig[
   }
 
   // Primary (non-reserve, non-local) implement failover chain must leave >= 1 independent cloud review/premerge family
-  const primaryCloudImplement = implementPools.filter((p) => !p.local_fallback && p.priority < 80);
+  const primaryCloudImplement = implementPools.filter(
+    (p) => !p.local_fallback && !(p.reserve ?? p.priority >= 80)
+  );
   const failoverChain =
     primaryCloudImplement.length > 0
       ? primaryCloudImplement

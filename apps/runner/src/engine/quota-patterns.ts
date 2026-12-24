@@ -21,7 +21,11 @@ const RATE_LIMIT_PATTERNS: ReadonlyArray<{ name: string; regex: RegExp }> = [
   { name: "http_429", regex: /(?:^|[\s:(])429(?:\s+too\s+many\s+requests|\b)/i },
   { name: "too_many_requests", regex: /too\s+many\s+requests/i },
   { name: "rate_limit", regex: /rate[_ -]?limit(?:ed|_exceeded|\s+exceeded|\s+reached)?/i },
-  { name: "quota_exceeded", regex: /quota[_ -]?exceeded/i },
+  {
+    name: "quota_exceeded",
+    regex:
+      /quota[_ -]?exceeded|exceeded\s+your\s+(?:current\s+)?quota|(?:reached|hit)\s+(?:your\s+)?quota(?:\s+limit)?|quota\s+limit\s+(?:reached|exceeded)/i
+  },
   { name: "usage_limit", regex: /usage\s+limit/i },
   { name: "resource_exhausted", regex: /resource[_ -]?exhausted/i },
   { name: "overloaded_error", regex: /overloaded[_ -]?error|capacity\s+exceeded/i }

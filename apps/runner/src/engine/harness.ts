@@ -1326,7 +1326,29 @@ export class HarnessRunner {
             changed_files: Array.from(allChangedSet).sort(),
             shared_merge_files: projectCfg.shared_merge_files
           });
-          if (!checkRes.conflict) return null;
+          if (!checkRes.conflict) {
+            const mergedScope =
+              checkRes.merged_scope_files.length > 0
+                ? checkRes.merged_scope_files
+                : Array.from(
+                    new Set([
+                      ...reservedSet,
+                      ...Array.from(allChangedSet).filter((f) => !sharedSet.has(f))
+                    ])
+                  ).sort();
+            auditScopeFiles = mergedScope;
+            await this.apiClient.transition({
+              run_id: claimed.run.id,
+              to_status: currentStatus,
+              head_commit_sha: headCommitSha,
+              base_trunk_sha: baseTrunkSha,
+              scope_files_json: mergedScope,
+              executor_families_json: Array.from(executorFamilies),
+              tier: currentTier,
+              local_eligible: localEligible
+            });
+            return null;
+          }
 
           // Fail-closed: revert uncommitted & committed conflicting phase step back to consistent (rollbackHeadSha, rollbackBaseTrunkSha)
           await runGit(cwd, ["reset", "--hard", rollbackHeadSha]);

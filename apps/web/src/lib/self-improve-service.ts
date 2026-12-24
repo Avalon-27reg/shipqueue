@@ -260,9 +260,17 @@ export async function setSystemDraining(
   return payload;
 }
 
+function parsePositiveIntEnv(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!/^[1-9][0-9]*$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
 export async function enqueueIncidentFix(
   db: ShipQueueDb,
-  _runnerId: string,
+  runnerId: string,
   input: z.infer<typeof enqueueIncidentFixBodySchema>,
   now: Date = new Date()
 ): Promise<
@@ -299,6 +307,13 @@ export async function enqueueIncidentFix(
     };
   }
 
+  const envMaxDaily = parsePositiveIntEnv(process.env.SHIPQUEUE_SELF_IMPROVE_MAX_DAILY_LIMIT);
+  const envMinThreshold = parsePositiveIntEnv(process.env.SHIPQUEUE_SELF_IMPROVE_MIN_THRESHOLD);
+  const effectiveDailyLimit =
+    envMaxDaily !== null ? Math.min(input.daily_limit, envMaxDaily) : input.daily_limit;
+  const effectiveThreshold =
+    envMinThreshold !== null ? Math.max(input.threshold, envMinThreshold) : input.threshold;
+
   const redactor = getWebSecretRedactor();
   const safeSignature = redactor.redactString(input.signature).slice(0, 200);
   const safeContext =
@@ -322,6 +337,34 @@ export async function enqueueIncidentFix(
           body: {
             code: "SELF_IMPROVE_RECURSION_FORBIDDEN",
             error: "Self-improve cannot enqueue an incident fix from a run of auto-incident-*"
+          }
+        };
+      }
+    } else if (!input.sample_package_key) {
+      const [activeSelfImproveRun] = await tx
+        .select({ packageKey: packages.key })
+        .from(runs)
+        .innerJoin(packages, eq(runs.packageId, packages.id))
+        .where(
+          and(
+            eq(runs.runnerId, runnerId),
+            sql`${packages.key} LIKE ${`${SELF_IMPROVE_PACKAGE_PREFIX}%`}`,
+            or(
+              inArray(runs.status, [...ACTIVE_CONCURRENCY_STATUSES]),
+              and(isNotNull(runs.leaseExpiresAt), sql`${runs.leaseExpiresAt} >= ${now}`)
+            )
+          )
+        )
+        .limit(1);
+
+      if (activeSelfImproveRun) {
+        return {
+          ok: false as const,
+          status: 400,
+          body: {
+            code: "SELF_IMPROVE_RECURSION_FORBIDDEN",
+            error:
+              "Self-improve cannot enqueue an incident fix while runner holds an active auto-incident-* run"
           }
         };
       }
@@ -351,6 +394,27 @@ export async function enqueueIncidentFix(
       .from(systemIncidents)
       .where(eq(systemIncidents.signature, safeSignature))
       .for("update");
+
+    if (existingIncident?.sampleRunId) {
+      const [existingSampleRow] = await tx
+        .select({ packageKey: packages.key })
+        .from(runs)
+        .innerJoin(packages, eq(runs.packageId, packages.id))
+        .where(eq(runs.id, existingIncident.sampleRunId))
+        .limit(1);
+
+      if (existingSampleRow?.packageKey.startsWith(SELF_IMPROVE_PACKAGE_PREFIX)) {
+        return {
+          ok: false as const,
+          status: 400,
+          body: {
+            code: "SELF_IMPROVE_RECURSION_FORBIDDEN",
+            error:
+              "Self-improve cannot enqueue an incident fix linked to an auto-incident-* sample_run_id"
+          }
+        };
+      }
+    }
 
     let incident: typeof systemIncidents.$inferSelect;
     if (existingIncident) {
@@ -428,7 +492,7 @@ export async function enqueueIncidentFix(
       };
     }
 
-    if (incident.occurrences < input.threshold) {
+    if (incident.occurrences < effectiveThreshold) {
       return {
         ok: true as const,
         status: 200 as const,
@@ -446,7 +510,7 @@ export async function enqueueIncidentFix(
       VALUES ((CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date, 1)
       ON CONFLICT (day_utc)
       DO UPDATE SET count = self_improve_daily_quota.count + 1
-      WHERE self_improve_daily_quota.count < ${input.daily_limit}
+      WHERE self_improve_daily_quota.count < ${effectiveDailyLimit}
       RETURNING count
     `);
 
@@ -456,7 +520,7 @@ export async function enqueueIncidentFix(
         status: 429,
         body: {
           code: "DAILY_QUOTA_EXCEEDED",
-          error: `Self-improve daily quota limit (${input.daily_limit}) exceeded for today`,
+          error: `Self-improve daily quota limit (${effectiveDailyLimit}) exceeded for today`,
           enqueued: false as const,
           reason: "daily_quota_exceeded",
           incident: sanitizeIncidentDto(incident)

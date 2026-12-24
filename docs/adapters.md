@@ -43,6 +43,7 @@ Each entry in `provider_pools` represents one independent quota bucket with its 
 | `max_concurrency` | `int >= 1` | `1` | Per-pool concurrent invocation cap enforced by `PoolSemaphore`. |
 | `roles` | `string[]` | required | Non-empty subset of `["implement", "audit", "review", "premerge"]`. |
 | `priority` | `int` | `50` | Lower number is preferred first (tie-broken lexicographically by `id`). |
+| `reserve` | `boolean` | `priority >= 80` | Marks a cloud reserve pool excluded from the primary `implement` failover chain during Zarubin validation (`validateProviderPoolsZarubin`). Defaults to `priority >= 80` when omitted. |
 | `local_fallback` | `boolean` | `false` | Marks a local/self-hosted model pool. Eligible only for `standard` tier when `local_eligible=true`; **never** used for `complex` tier, `review`, or `premerge`. |
 | `probe_kind` | `enum` | `"none"` | `"agy_usage"` (runs `agy usage --json`, enforces `min(5h, weekly) >= min_quota_pct`), `"http_models"` (`GET probe_url` expecting HTTP `200` after cooldown), or `"none"` (recovers cooldown once `now >= cooldown_until`; `exhausted` never auto-recovers by timer). |
 | `probe_url` | `URL` | — | **Required when `probe_kind: "http_models"`.** |

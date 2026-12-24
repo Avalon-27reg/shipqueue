@@ -34,7 +34,8 @@ telegram:
 # 1 pool = 1 independent quota bucket.
 # Zarubin separation is enforced strictly by underlying model family, requiring
 # >= 1 independent cloud (!local_fallback) review/premerge family for every
-# implement pool and failover chain.
+# implement pool and primary failover chain (`reserve: true` marks a cloud
+# reserve pool; defaults to `priority >= 80` when omitted).
 provider_pools:
   - id: "codex-primary"
     adapter: "codex"

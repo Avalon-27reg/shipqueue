@@ -20,6 +20,7 @@ import { POST as importPackagesPost } from "../app/api/cli/packages/import/route
 import { POST as registerProjectPost } from "../app/api/cli/projects/register/route";
 import { POST as claimPost } from "../app/api/runner/claim/route";
 import { POST as eventsPost } from "../app/api/runner/events/route";
+import { POST as enqueueFixPost } from "../app/api/runner/incidents/enqueue-fix/route";
 import { GET as pendingCardsGet } from "../app/api/runner/pending-cards/route";
 import { GET as runnerStatusGet } from "../app/api/runner/status/route";
 import { POST as transitionPost } from "../app/api/runner/transition/route";
@@ -669,5 +670,217 @@ describe("Final Hardening Web Control Plane (S4, S5, B1-B3, B6, B7)", () => {
     expect(updatedInc?.status).toBe("applied");
     expect(await getPendingSelfUpdateState(db)).toBeNull();
     expect((await getEffectiveDrainingState(db)).draining).toBe(false);
+  });
+
+  it("Round2-DS1-DS6: enqueueIncidentFix blocks recursion via active runner lease or existingIncident.sampleRunId when sample_run_id is omitted, and enforces server env quota caps", async () => {
+    // Ensure 'shipqueue' project exists in test DB
+    let sqProjectId: string;
+    const [existingSq] = await db
+      .select()
+      .from(projects)
+      .where(eq(projects.slug, "shipqueue"))
+      .limit(1);
+    if (existingSq) {
+      sqProjectId = existingSq.id;
+    } else {
+      const regRes = await registerProjectPost(
+        makeRequest("POST", "/api/cli/projects/register", {
+          token: CLI_TOKEN,
+          body: { slug: "shipqueue", name: "ShipQueue Core" }
+        })
+      );
+      const regJson = (await regRes.json()) as { project: { id: string } };
+      sqProjectId = regJson.project.id;
+      createdProjectIds.push(sqProjectId);
+    }
+
+    const createdPkgIds: string[] = [];
+    const createdSigs: string[] = [];
+    const prevMaxDaily = process.env.SHIPQUEUE_SELF_IMPROVE_MAX_DAILY_LIMIT;
+    const prevMinThreshold = process.env.SHIPQUEUE_SELF_IMPROVE_MIN_THRESHOLD;
+
+    try {
+      await db.execute(sql`DELETE FROM self_improve_daily_quota`);
+
+      // 1. Runner holds an active lease on an auto-incident-* run and calls enqueue-fix WITHOUT sample_run_id / sample_package_key
+      const [autoPkg] = await db
+        .insert(packages)
+        .values({
+          projectId: sqProjectId,
+          key: `auto-incident-r2-active-${Date.now().toString(36)}`,
+          title: "Active self-improve fix",
+          planPath: "inline://auto-incident-r2.md",
+          status: "EXECUTING",
+          priorityScore: 50
+        })
+        .returning();
+      createdPkgIds.push(autoPkg!.id);
+
+      const [autoRun] = await db
+        .insert(runs)
+        .values({
+          packageId: autoPkg!.id,
+          projectId: sqProjectId,
+          status: "EXECUTING",
+          attemptNo: 1,
+          runnerId,
+          leaseExpiresAt: new Date(Date.now() + 60_000)
+        })
+        .returning();
+
+      const omittedActiveSig = `r2:omitted-active:${Date.now()}`;
+      createdSigs.push(omittedActiveSig);
+      const omittedWhileActiveRes = await enqueueFixPost(
+        makeRequest("POST", "/api/runner/incidents/enqueue-fix", {
+          token: runnerToken,
+          body: {
+            signature: omittedActiveSig,
+            category: "adapter_parse",
+            threshold: 1,
+            daily_limit: 5
+          }
+        })
+      );
+      expect(omittedWhileActiveRes.status).toBe(400);
+      expect(((await omittedWhileActiveRes.json()) as { code: string }).code).toBe(
+        "SELF_IMPROVE_RECURSION_FORBIDDEN"
+      );
+
+      // Release active auto-incident-* run from runnerId -> normal omitted sample_run_id calls succeed again
+      await db
+        .update(runs)
+        .set({ status: "BLOCKED", runnerId: null, leaseExpiresAt: null })
+        .where(eq(runs.id, autoRun!.id));
+
+      // 2. Existing incident row already linked to sampleRunId of auto-incident-* -> omitted sample_run_id still blocked!
+      const poisonedSig = `r2:existing-sample-auto:${Date.now()}`;
+      const [poisonedInc] = await db
+        .insert(systemIncidents)
+        .values({
+          signature: poisonedSig,
+          category: "adapter_parse",
+          status: "open",
+          occurrences: 1,
+          sampleRunId: autoRun!.id
+        })
+        .returning();
+      createdIncidentIds.push(poisonedInc!.id);
+
+      const existingPoisonedRes = await enqueueFixPost(
+        makeRequest("POST", "/api/runner/incidents/enqueue-fix", {
+          token: runnerToken,
+          body: {
+            signature: poisonedSig,
+            category: "adapter_parse",
+            threshold: 1,
+            daily_limit: 5
+          }
+        })
+      );
+      expect(existingPoisonedRes.status).toBe(400);
+      expect(((await existingPoisonedRes.json()) as { code: string }).code).toBe(
+        "SELF_IMPROVE_RECURSION_FORBIDDEN"
+      );
+
+      // 3. Server-side env ceilings SHIPQUEUE_SELF_IMPROVE_MIN_THRESHOLD=3 and SHIPQUEUE_SELF_IMPROVE_MAX_DAILY_LIMIT=1 override permissive client payload
+      process.env.SHIPQUEUE_SELF_IMPROVE_MIN_THRESHOLD = "3";
+      process.env.SHIPQUEUE_SELF_IMPROVE_MAX_DAILY_LIMIT = "1";
+
+      const sigA = `r2:cap-sig-a:${Date.now()}`;
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        const resBelow = await enqueueFixPost(
+          makeRequest("POST", "/api/runner/incidents/enqueue-fix", {
+            token: runnerToken,
+            body: {
+              signature: sigA,
+              category: "quota_pattern",
+              threshold: 1,
+              daily_limit: 20
+            }
+          })
+        );
+        expect(resBelow.status).toBe(200);
+        const bodyBelow = (await resBelow.json()) as {
+          enqueued: boolean;
+          reason: string;
+          incident: { id: string };
+        };
+        if (attempt === 1) createdIncidentIds.push(bodyBelow.incident.id);
+        expect(bodyBelow.enqueued).toBe(false);
+        expect(bodyBelow.reason).toBe("below_threshold");
+      }
+
+      const resHitA = await enqueueFixPost(
+        makeRequest("POST", "/api/runner/incidents/enqueue-fix", {
+          token: runnerToken,
+          body: {
+            signature: sigA,
+            category: "quota_pattern",
+            threshold: 1,
+            daily_limit: 20
+          }
+        })
+      );
+      expect(resHitA.status).toBe(201);
+      const bodyHitA = (await resHitA.json()) as {
+        enqueued: boolean;
+        package?: { id: string };
+      };
+      expect(bodyHitA.enqueued).toBe(true);
+      if (bodyHitA.package?.id) createdPkgIds.push(bodyHitA.package.id);
+
+      // Second distinct signature hits occurrence 3 -> blocked by server max daily limit 1 (429) despite client daily_limit: 20
+      const sigB = `r2:cap-sig-b:${Date.now()}`;
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        const r = await enqueueFixPost(
+          makeRequest("POST", "/api/runner/incidents/enqueue-fix", {
+            token: runnerToken,
+            body: {
+              signature: sigB,
+              category: "quota_pattern",
+              threshold: 1,
+              daily_limit: 20
+            }
+          })
+        );
+        if (attempt === 1) {
+          const b = (await r.json()) as { incident: { id: string } };
+          createdIncidentIds.push(b.incident.id);
+        }
+      }
+      const resQuotaBlocked = await enqueueFixPost(
+        makeRequest("POST", "/api/runner/incidents/enqueue-fix", {
+          token: runnerToken,
+          body: {
+            signature: sigB,
+            category: "quota_pattern",
+            threshold: 1,
+            daily_limit: 20
+          }
+        })
+      );
+      expect(resQuotaBlocked.status).toBe(429);
+      expect(((await resQuotaBlocked.json()) as { code: string }).code).toBe(
+        "DAILY_QUOTA_EXCEEDED"
+      );
+    } finally {
+      if (prevMaxDaily === undefined) delete process.env.SHIPQUEUE_SELF_IMPROVE_MAX_DAILY_LIMIT;
+      else process.env.SHIPQUEUE_SELF_IMPROVE_MAX_DAILY_LIMIT = prevMaxDaily;
+      if (prevMinThreshold === undefined) delete process.env.SHIPQUEUE_SELF_IMPROVE_MIN_THRESHOLD;
+      else process.env.SHIPQUEUE_SELF_IMPROVE_MIN_THRESHOLD = prevMinThreshold;
+
+      await db.execute(sql`DELETE FROM self_improve_daily_quota`);
+      await db.execute(sql`DELETE FROM system_incidents WHERE signature LIKE 'r2:%'`);
+      for (const sig of createdSigs) {
+        await db.delete(systemIncidents).where(eq(systemIncidents.signature, sig));
+      }
+      for (const incId of createdIncidentIds.splice(0)) {
+        await db.delete(systemIncidents).where(eq(systemIncidents.id, incId));
+      }
+      await db.execute(sql`DELETE FROM packages WHERE key LIKE 'auto-incident-r2-%'`);
+      for (const pkgId of createdPkgIds) {
+        await db.delete(packages).where(eq(packages.id, pkgId));
+      }
+    }
   });
 });

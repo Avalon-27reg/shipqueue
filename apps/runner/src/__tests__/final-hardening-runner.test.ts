@@ -7,7 +7,14 @@ import type { PremergeVerdict, PublicPackageDto, PublicProjectDto, PublicRunDto 
 import { createClaudeAdapter } from "../adapters/claude.js";
 import { createCodexAdapter } from "../adapters/codex.js";
 import { parseAgyJsonOutput, parseClaudeJsonOutput } from "../adapters/json-extract.js";
-import { readDeclarativeWorkflowContext, type ProviderPoolConfig, type RunnerConfig } from "../config.js";
+import {
+  providerPoolSchema,
+  readDeclarativeWorkflowContext,
+  validateProviderPoolsZarubin,
+  ZarubinViolationError,
+  type ProviderPoolConfig,
+  type RunnerConfig
+} from "../config.js";
 import { ShipQueueDaemon } from "../daemon.js";
 import {
   analyzePendingMigrations,
@@ -20,6 +27,7 @@ import type { ClaimedWorkResponse, PendingCardItem } from "../engine/api-client.
 import { commitAll, getHeadSha, runGit } from "../engine/git.js";
 import { HarnessRunner } from "../engine/harness.js";
 import { markPhaseCompleted, parseOpenPhases } from "../engine/phase-parser.js";
+import { classifyQuotaError } from "../engine/quota-patterns.js";
 import { QuotaManager } from "../engine/quota-manager.js";
 import { regenerateSharedMergeFiles } from "../engine/shared-merge.js";
 import {
@@ -1863,6 +1871,140 @@ describe("Final Hardening Runner (S1-S4, B1, B2, B4-B8)", () => {
         (t) => t.to_status === "AWAITING_ACCEPTANCE" && t.head_commit_sha === actualBranchHeadSha
       )
     ).toBe(true);
+  });
+
+  it("Round2-DS2: classifyQuotaError classifies OpenAI/Codex 'You exceeded your current quota' and 'reached your quota limit' as rate_limit", () => {
+    const res1 = classifyQuotaError(
+      "Error: You exceeded your current quota, please check your plan and billing details.",
+      1
+    );
+    expect(res1.kind).toBe("rate_limit");
+
+    const res2 = classifyQuotaError(
+      "OpenAI API error: You have reached your quota limit for this window. Retry after 120s",
+      1
+    );
+    expect(res2.kind).toBe("rate_limit");
+    expect(res2.retryAfterSec).toBe(120);
+  });
+
+  it("Round2-DS3: HarnessRunner expands and persists scope_files_json via same-state transition when out-of-scope file has conflict=false", async () => {
+    const repo = await createTempGitRepoWithPlan({
+      planMarkdown: [
+        "# Scope Expansion Plan",
+        "",
+        "## Phase 1. Edit planned and extra helper - [ ]",
+        "- Update planned.ts and extra-helper.ts"
+      ].join("\n")
+    });
+    tempDirs.push(repo.rootDir);
+
+    const adapters = repo.makeMockAdapters({
+      planPath: repo.planRelPath,
+      onImplement: async (cwd) => {
+        await fs.mkdir(path.join(cwd, "src"), { recursive: true });
+        await fs.writeFile(path.join(cwd, "src/planned.ts"), "export const p = 1;\n", "utf8");
+        await fs.writeFile(
+          path.join(cwd, "src/extra-helper.ts"),
+          "export const extra = 2;\n",
+          "utf8"
+        );
+      }
+    });
+    adapters.set("mock-deepseek", {
+      name: "mock-deepseek",
+      capabilities: ["audit", "review"],
+      async run() {
+        return {
+          stdout: JSON.stringify({
+            status: "ready",
+            plan_path: repo.planRelPath,
+            scope_files: ["src/planned.ts"],
+            tier: "standard",
+            local_eligible: false,
+            open_questions: []
+          }),
+          stderr: "",
+          exitCode: 0,
+          durationMs: 5,
+          model: "deepseek-reasoner",
+          family: "deepseek"
+        };
+      }
+    });
+
+    const api = createInMemoryRunnerApi({
+      projectSlug: "r2-scope-expand",
+      planPath: repo.planRelPath
+    });
+    let checkScopeCalls = 0;
+    api.client.checkScope = async (input) => {
+      checkScopeCalls += 1;
+      return {
+        conflict: false,
+        out_of_scope_files: input.changed_files.filter((f) => f !== "src/planned.ts"),
+        conflicting_files: [],
+        conflicting_run_ids: [],
+        merged_scope_files: []
+      };
+    };
+
+    const scopeUpdatesDuringExecuting: string[][] = [];
+    const origTransition = api.client.transition.bind(api.client);
+    api.client.transition = async (req) => {
+      if (req.to_status === "EXECUTING" && req.scope_files_json && !req.checkpoint) {
+        scopeUpdatesDuringExecuting.push([...req.scope_files_json]);
+      }
+      return origTransition(req);
+    };
+
+    const runner = new HarnessRunner({
+      apiClient: api.client,
+      config: repo.makeRunnerConfig("r2-scope-expand"),
+      adapters
+    });
+
+    const outcome = await runner.runOnce();
+    expect(outcome.status).toBe("READY_FOR_STAGING");
+    // Once expanded on the post-exec check, pre-commit check sees updated auditScopeFiles and does not re-call checkScope
+    expect(checkScopeCalls).toBe(1);
+    expect(scopeUpdatesDuringExecuting).toEqual([["src/extra-helper.ts", "src/planned.ts"]]);
+  });
+
+  it("Round2-DS5: providerPoolSchema supports explicit reserve flag and validateProviderPoolsZarubin honors reserve override", () => {
+    const openaiPrimary = providerPoolSchema.parse({
+      id: "codex-main",
+      adapter: "codex",
+      family: "openai",
+      models_by_tier: { standard: "gpt-example" },
+      roles: ["implement", "review", "premerge"],
+      priority: 10
+    });
+    const anthropicExplicitReserve = providerPoolSchema.parse({
+      id: "claude-reserve-low-prio-num",
+      adapter: "claude",
+      family: "anthropic",
+      models_by_tier: { standard: "claude-example" },
+      roles: ["implement", "review", "premerge"],
+      priority: 40,
+      reserve: true
+    });
+
+    expect(anthropicExplicitReserve.reserve).toBe(true);
+    // With reserve: true on anthropic (despite priority 40 < 80), primary failover chain is [openai], leaving anthropic for independent cloud review/premerge
+    expect(() =>
+      validateProviderPoolsZarubin([openaiPrimary, anthropicExplicitReserve])
+    ).not.toThrow();
+
+    // Conversely, reserve: false on priority 85 forces pool into primary implement failover chain -> leaves 0 independent cloud review families
+    const anthropicExplicitPrimaryHighNum = providerPoolSchema.parse({
+      ...anthropicExplicitReserve,
+      priority: 85,
+      reserve: false
+    });
+    expect(() =>
+      validateProviderPoolsZarubin([openaiPrimary, anthropicExplicitPrimaryHighNum])
+    ).toThrow(ZarubinViolationError);
   });
 });
 
