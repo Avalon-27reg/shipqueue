@@ -949,4 +949,18 @@ describe("Phase 3: Self-Improve runner (inline_plan_md, allowlist, pending_self_
       .map((b) => decodeCallbackData(b.callback_data)?.op);
     expect(normalOps).toContain("ap");
   });
+
+  it("10. cli.js executes when invoked through a release symlink (current -> releases/<sha>)", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "sq-cli-symlink-"));
+    try {
+      const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../../..");
+      const currentLink = path.join(tmpDir, "current");
+      await fs.symlink(repoRoot, currentLink);
+      const cliViaSymlink = path.join(currentLink, "apps/runner/dist/cli.js");
+      const { stdout } = await execFileAsync(process.execPath, [cliViaSymlink, "--help"]);
+      expect(stdout).toContain("ShipQueue CLI");
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
