@@ -41,7 +41,16 @@ export const premergeVerdictSchema = z
     side_effects: premergeCheckItemSchema,
     think_ahead: premergeCheckItemSchema,
     compatibility: premergeCheckItemSchema,
-    floor_guard: floorGuardVerdictSchema
+    floor_guard: floorGuardVerdictSchema,
+    human_summary: z.string().trim().min(1).max(800).optional(),
+    user_visible_changes: z.boolean().optional(),
+    check_path: z
+      .string()
+      .trim()
+      .regex(/^\/[^\s]*$/, "check_path must be a relative path starting with /")
+      .max(200)
+      .nullable()
+      .optional()
   })
   .strict();
 

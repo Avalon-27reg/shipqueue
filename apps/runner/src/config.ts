@@ -142,12 +142,29 @@ export const trustedScriptsSchema = z
   })
   .strict();
 
+export const DEFAULT_UI_PATH_PATTERNS = [
+  "**/*.tsx",
+  "**/*.jsx",
+  "**/*.css",
+  "**/*.scss",
+  "**/*.html",
+  "**/components/**",
+  "**/pages/**",
+  "**/app/**"
+] as const;
+
+export const acceptancePolicySchema = z.enum(["manual", "auto_ship_safe"]);
+
 export const projectConfigSchema = z
   .object({
     repo_path: z.string().trim().min(1),
     base_ref: z.string().trim().min(1).default("origin/main"),
     has_remote: z.boolean().default(true),
     stage_url_template: z.string().trim().min(1).optional(),
+    acceptance_policy: acceptancePolicySchema.default("manual"),
+    ui_path_patterns: z
+      .array(z.string().trim().min(1))
+      .default([...DEFAULT_UI_PATH_PATTERNS]),
     protected_paths: z.array(z.string().trim().min(1)).default([]),
     budget_cap: budgetCapSchema.default({
       max_phase_minutes: 30,
@@ -207,7 +224,8 @@ export const runnerConfigSchema = z
         forbidden_bot_token_envs: z.array(z.string().trim().min(1)).optional(),
         allowed_chat_ids: z.array(z.union([z.string(), z.number()])).default([]),
         allowed_user_ids: z.array(z.union([z.string(), z.number()])).optional(),
-        api_base_url: z.string().url().optional()
+        api_base_url: z.string().url().optional(),
+        admin_public_url: z.string().url().optional()
       })
       .strict()
       .optional(),
@@ -250,6 +268,7 @@ export type RoutingConfig = z.infer<typeof routingConfigSchema>;
 export type SelfImproveConfig = z.infer<typeof selfImproveConfigSchema>;
 export type BudgetCapConfig = z.infer<typeof budgetCapSchema>;
 export type TrustedScriptsConfig = z.infer<typeof trustedScriptsSchema>;
+export type AcceptancePolicy = z.infer<typeof acceptancePolicySchema>;
 export type ProjectConfig = z.infer<typeof projectConfigSchema>;
 export type RunnerConfig = z.infer<typeof runnerConfigSchema>;
 

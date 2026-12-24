@@ -2,6 +2,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
+  isPremergeGreen,
+  isSelfImprovePackage,
   MAX_RUN_ARTIFACT_BYTES,
   type PremergeVerdict,
   type PublicPackageDto,
@@ -12,6 +14,7 @@ import {
 import type { ProjectConfig } from "../config.js";
 import type { RunnerApiClient } from "../engine/api-client.js";
 import type { BuildSemaphore } from "../engine/build-semaphore.js";
+import { matchProtectedPaths } from "../security/protected-paths.js";
 import { SecretRedactor } from "../security/redactor.js";
 import {
   createStepOutputFile,
@@ -132,6 +135,7 @@ export interface AcceptanceBriefInput {
   packageTitle: string;
   summary: string;
   stageUrl: string | null;
+  adminPublicUrl?: string | null;
   stageVerifiedSha: string;
   premergeVerdict: PremergeVerdict;
   destructiveGate: boolean;
@@ -150,12 +154,128 @@ export interface AcceptanceBrief {
   hasContractMigration: boolean;
   migrationFiles: string[];
   reviewerSummary: string | null;
+  userVisibleChanges?: boolean;
   screenshots: CapturedScreenshots;
+}
+
+const SQL_MIGRATION_PATTERNS = [
+  "**/*.sql",
+  "**/migrations/**",
+  "**/drizzle/**"
+] as const;
+
+export function resolveStageCheckUrl(
+  stageUrl: string | null | undefined,
+  checkPath: string | null | undefined
+): string | null {
+  const base = (stageUrl ?? "").trim();
+  if (!base) return null;
+  const rel = (checkPath ?? "").trim();
+  if (!rel || !rel.startsWith("/")) return base;
+  try {
+    const parsed = new URL(base);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return base;
+    return new URL(rel, parsed.origin).toString();
+  } catch {
+    return base;
+  }
+}
+
+export interface AutoShipEligibilityInput {
+  projectSlug: string;
+  packageKey: string;
+  projectConfig: Pick<ProjectConfig, "acceptance_policy" | "ui_path_patterns" | "protected_paths">;
+  premergeVerdict: PremergeVerdict;
+  headCommitSha: string;
+  stageVerifiedSha: string;
+  destructiveGate: boolean;
+  hasContractMigration: boolean;
+  migrationFiles?: readonly string[];
+  changedFiles: readonly string[];
+}
+
+export interface AutoShipEligibilityResult {
+  eligible: boolean;
+  reason: string;
+}
+
+/**
+ * Strictly fail-closed policy deciding whether a verified package may skip
+ * manual acceptance and ship automatically (acceptance_policy: "auto_ship_safe").
+ */
+export function evaluateAutoShipEligibility(
+  input: AutoShipEligibilityInput
+): AutoShipEligibilityResult {
+  if (input.projectConfig.acceptance_policy !== "auto_ship_safe") {
+    return { eligible: false, reason: "acceptance_policy is manual" };
+  }
+  if (isSelfImprovePackage(input.projectSlug, input.packageKey)) {
+    return {
+      eligible: false,
+      reason: "self-improve packages are governed exclusively by self_improve.auto_apply"
+    };
+  }
+  if (input.destructiveGate) {
+    return { eligible: false, reason: "destructive_gate is enabled" };
+  }
+  if (input.hasContractMigration || (input.migrationFiles && input.migrationFiles.length > 0)) {
+    return { eligible: false, reason: "SQL migrations require manual owner review" };
+  }
+  if (!input.headCommitSha || input.stageVerifiedSha !== input.headCommitSha) {
+    return { eligible: false, reason: "stage_verified_sha does not match head_commit_sha" };
+  }
+  if (!isPremergeGreen(input.premergeVerdict) || input.premergeVerdict.floor_guard.exit_code !== 0) {
+    return { eligible: false, reason: "PREMERGE or floor_guard is not green" };
+  }
+  if (input.premergeVerdict.user_visible_changes !== false) {
+    return {
+      eligible: false,
+      reason: "changes are user-visible or reviewer did not confirm internal-only scope"
+    };
+  }
+  if (input.changedFiles.length === 0) {
+    return { eligible: false, reason: "changedFiles is empty (fail-closed)" };
+  }
+  const touchedProtected = matchProtectedPaths(
+    input.changedFiles,
+    input.projectConfig.protected_paths
+  );
+  if (touchedProtected.length > 0) {
+    return {
+      eligible: false,
+      reason: `protected paths touched: ${touchedProtected.slice(0, 5).join(", ")}`
+    };
+  }
+  const touchedSql = matchProtectedPaths(input.changedFiles, SQL_MIGRATION_PATTERNS);
+  if (touchedSql.length > 0) {
+    return {
+      eligible: false,
+      reason: `SQL/migration paths touched: ${touchedSql.slice(0, 5).join(", ")}`
+    };
+  }
+  const touchedUi = matchProtectedPaths(
+    input.changedFiles,
+    input.projectConfig.ui_path_patterns
+  );
+  if (touchedUi.length > 0) {
+    return {
+      eligible: false,
+      reason: `UI paths touched: ${touchedUi.slice(0, 5).join(", ")}`
+    };
+  }
+  return {
+    eligible: true,
+    reason: `auto_ship_safe passed (${input.changedFiles.length} internal files, all gates green)`
+  };
 }
 
 function formatPremergeLine(label: string, status: string, evidence: string): string {
   const mark = status === "pass" ? "OK" : status.toUpperCase();
   return `- ${label}: ${mark} (${evidence})`;
+}
+
+function shortGateMark(status: string): string {
+  return status === "pass" ? "OK" : status.toUpperCase();
 }
 
 export function buildAcceptanceBrief(
@@ -165,37 +285,14 @@ export function buildAcceptanceBrief(
   const screenshots: CapturedScreenshots = input.screenshots ?? { warnings: [] };
   const migrationFiles = [...(input.migrationFiles ?? [])];
   const shortSha = input.stageVerifiedSha.slice(0, 12);
-
-  const lines: string[] = [
-    `[${input.projectName}] Приёмка пакета ${input.packageKey}: ${input.packageTitle}`,
-    "",
-    `Что сделано: ${input.summary}`,
-    `Staging URL: ${input.stageUrl ?? "не задан"}`,
-    `Проверенный коммит (stage_verified_sha): ${shortSha} (${input.stageVerifiedSha})`,
-    "",
-    "PREMERGE (4 пункта + планка):",
-    formatPremergeLine(
-      "Регрессия",
-      input.premergeVerdict.regression.status,
-      input.premergeVerdict.regression.evidence
-    ),
-    formatPremergeLine(
-      "Побочные эффекты",
-      input.premergeVerdict.side_effects.status,
-      input.premergeVerdict.side_effects.evidence
-    ),
-    formatPremergeLine(
-      "На шаг вперёд",
-      input.premergeVerdict.think_ahead.status,
-      input.premergeVerdict.think_ahead.evidence
-    ),
-    formatPremergeLine(
-      "Совместимость",
-      input.premergeVerdict.compatibility.status,
-      input.premergeVerdict.compatibility.evidence
-    ),
-    `- Планка (floor_guard): ${input.premergeVerdict.floor_guard.status.toUpperCase()} (exit=${input.premergeVerdict.floor_guard.exit_code})`
-  ];
+  const effectiveStageUrl = resolveStageCheckUrl(
+    input.stageUrl,
+    input.premergeVerdict.check_path ?? null
+  );
+  const adminUrl = input.adminPublicUrl
+    ? `${input.adminPublicUrl.trim().replace(/\/+$/, "")}/admin`
+    : null;
+  const humanSummary = input.premergeVerdict.human_summary?.trim() || null;
 
   const risks: string[] = [];
   if (input.destructiveGate) {
@@ -208,18 +305,65 @@ export function buildAcceptanceBrief(
     risks.push(`SQL-миграции: ${migrationFiles.join(", ")}`);
   }
 
-  lines.push("");
-  lines.push(`Риски: ${risks.length > 0 ? risks.join("; ") : "нет особых рисков"}`);
-
-  if (input.reviewerSummary) {
-    lines.push(`Резюме ревьюера: ${input.reviewerSummary}`);
+  let lines: string[];
+  if (humanSummary) {
+    const fgMark = input.premergeVerdict.floor_guard.status.toUpperCase();
+    lines = [
+      `[${input.projectName}] Приёмка: ${input.packageKey} - ${input.packageTitle}`,
+      "",
+      "Что изменилось и как проверить:",
+      humanSummary,
+      "",
+      `Стенд: ${effectiveStageUrl ?? "не задан"}`,
+      `Коммит: ${shortSha}`,
+      `Гейты: Регрессия ${shortGateMark(input.premergeVerdict.regression.status)} · Побочки ${shortGateMark(input.premergeVerdict.side_effects.status)} · Риски ${shortGateMark(input.premergeVerdict.think_ahead.status)} · Совместимость ${shortGateMark(input.premergeVerdict.compatibility.status)} · Планка ${fgMark}`,
+      `Риски: ${risks.length > 0 ? risks.join("; ") : "нет особых рисков"}`
+    ];
+    if (adminUrl) {
+      lines.push(`Детали PREMERGE и скриншоты: ${adminUrl}`);
+    }
+  } else {
+    lines = [
+      `[${input.projectName}] Приёмка пакета ${input.packageKey}: ${input.packageTitle}`,
+      "",
+      `Что сделано: ${input.summary}`,
+      `Staging URL: ${effectiveStageUrl ?? "не задан"}`,
+      `Проверенный коммит (stage_verified_sha): ${shortSha} (${input.stageVerifiedSha})`,
+      "",
+      "PREMERGE (4 пункта + планка):",
+      formatPremergeLine(
+        "Регрессия",
+        input.premergeVerdict.regression.status,
+        input.premergeVerdict.regression.evidence
+      ),
+      formatPremergeLine(
+        "Побочные эффекты",
+        input.premergeVerdict.side_effects.status,
+        input.premergeVerdict.side_effects.evidence
+      ),
+      formatPremergeLine(
+        "На шаг вперёд",
+        input.premergeVerdict.think_ahead.status,
+        input.premergeVerdict.think_ahead.evidence
+      ),
+      formatPremergeLine(
+        "Совместимость",
+        input.premergeVerdict.compatibility.status,
+        input.premergeVerdict.compatibility.evidence
+      ),
+      `- Планка (floor_guard): ${input.premergeVerdict.floor_guard.status.toUpperCase()} (exit=${input.premergeVerdict.floor_guard.exit_code})`,
+      "",
+      `Риски: ${risks.length > 0 ? risks.join("; ") : "нет особых рисков"}`
+    ];
+    if (input.reviewerSummary) {
+      lines.push(`Резюме ревьюера: ${input.reviewerSummary}`);
+    }
+    if (adminUrl) {
+      lines.push(`Подробности в панели: ${adminUrl}`);
+    }
   }
 
-  if (screenshots.desktopPath || screenshots.mobilePath) {
-    lines.push(
-      `Скриншоты: desktop=${screenshots.desktopPath ?? "нет"}, mobile=${screenshots.mobilePath ?? "нет"}`
-    );
-  } else if (screenshots.warnings.length > 0) {
+  if (screenshots.warnings.length > 0 && !screenshots.desktopPath && !screenshots.mobilePath) {
     lines.push(`Скриншоты: ${screenshots.warnings.join("; ")}`);
   }
 
@@ -231,13 +375,14 @@ export function buildAcceptanceBrief(
 
   return {
     text: sanitizedText,
-    stageUrl: input.stageUrl ? redactor.redactString(input.stageUrl) : null,
+    stageUrl: effectiveStageUrl ? redactor.redactString(effectiveStageUrl) : null,
     stageVerifiedSha: input.stageVerifiedSha,
     premergeVerdict: sanitizedVerdict,
     destructiveGate: input.destructiveGate,
     hasContractMigration: input.hasContractMigration,
     migrationFiles,
     reviewerSummary: sanitizedReviewerSummary,
+    userVisibleChanges: input.premergeVerdict.user_visible_changes,
     screenshots: {
       desktopPath: screenshots.desktopPath,
       mobilePath: screenshots.mobilePath,
@@ -257,6 +402,7 @@ export interface StageDeployInput {
   premergeVerdict: PremergeVerdict;
   summary?: string;
   reviewerSummary?: string | null;
+  adminPublicUrl?: string | null;
   hasContractMigration?: boolean;
   migrationFiles?: readonly string[];
   screenshotCapturer?: ScreenshotCapturer;
@@ -404,11 +550,20 @@ export class StageAdapter {
       input.projectConfig.stage_url_template ||
       input.project.stage_url_template ||
       null;
+    const effectiveCheckUrl = resolveStageCheckUrl(
+      stageUrl,
+      input.premergeVerdict.check_path ?? null
+    );
 
-    // 5. Resolve screenshots: prefer paths written by stage_cmd into SHIPQUEUE_OUTPUT,
-    //    fallback to optional Playwright capturer
-    const outputDesktopPath = (stageOutput.SCREENSHOT_DESKTOP_PATH ?? "").trim() || undefined;
-    const outputMobilePath = (stageOutput.SCREENSHOT_MOBILE_PATH ?? "").trim() || undefined;
+    // 5. Resolve screenshots: skip irrelevant homepage screenshots when reviewer confirmed
+    //    there are no user-visible UI changes; otherwise prefer stage_cmd outputs or Playwright
+    const skipScreenshots = input.premergeVerdict.user_visible_changes === false;
+    const outputDesktopPath = skipScreenshots
+      ? undefined
+      : (stageOutput.SCREENSHOT_DESKTOP_PATH ?? "").trim() || undefined;
+    const outputMobilePath = skipScreenshots
+      ? undefined
+      : (stageOutput.SCREENSHOT_MOBILE_PATH ?? "").trim() || undefined;
 
     let screenshots: CapturedScreenshots = {
       desktopPath: outputDesktopPath,
@@ -416,13 +571,13 @@ export class StageAdapter {
       warnings: []
     };
 
-    if ((!screenshots.desktopPath || !screenshots.mobilePath) && stageUrl) {
+    if (!skipScreenshots && (!screenshots.desktopPath || !screenshots.mobilePath) && effectiveCheckUrl) {
       const capturer = input.screenshotCapturer ?? new PlaywrightScreenshotCapturer();
       const screenshotDir =
         input.screenshotOutputDir ?? path.join(os.tmpdir(), "shipqueue-screenshots");
       try {
         const captured = await capturer.capture({
-          stageUrl,
+          stageUrl: effectiveCheckUrl,
           outputDir: screenshotDir,
           runId: input.run.id,
           signal: input.signal
@@ -486,6 +641,7 @@ export class StageAdapter {
         packageTitle: input.pkg.title,
         summary: input.summary ?? input.pkg.title,
         stageUrl,
+        adminPublicUrl: input.adminPublicUrl ?? null,
         stageVerifiedSha,
         premergeVerdict: input.premergeVerdict,
         destructiveGate: input.pkg.destructive_gate || hasContractMigration,

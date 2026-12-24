@@ -24,6 +24,7 @@ import {
 } from "./deploy/prod-adapter.js";
 import {
   buildAcceptanceBrief,
+  evaluateAutoShipEligibility,
   StageAdapter,
   type ScreenshotCapturer,
   type StageDeployResult
@@ -42,6 +43,7 @@ import { BuildSemaphore } from "./engine/build-semaphore.js";
 import {
   cleanupWorktree,
   createCleanWorktree,
+  getDiffFiles,
   getHeadSha,
   getRefSha,
   makeRunBranchAndWorktree
@@ -778,6 +780,7 @@ export class ShipQueueDaemon {
         worktreePath,
         headCommitSha,
         premergeVerdict: params.premergeVerdict,
+        adminPublicUrl: this.config.telegram?.admin_public_url ?? null,
         screenshotCapturer: this.screenshotCapturer,
         buildSemaphore: this.buildSemaphore,
         redactor: this.redactor,
@@ -790,13 +793,73 @@ export class ShipQueueDaemon {
         beforeLeaseRelease: () => heartbeat.stopAndWait()
       });
 
-      if (stageRes.outcome === "awaiting_acceptance" && this.telegramBridge) {
+      if (stageRes.outcome === "awaiting_acceptance") {
         const directKey = makeDirectAckKey(
           params.run.id,
           "AWAITING_ACCEPTANCE",
           stageRes.stageVerifiedSha
         );
-        if (!this.pendingDirectAck.has(directKey)) {
+
+        let autoShipTriggered = false;
+        if (projectCfg.acceptance_policy === "auto_ship_safe") {
+          const changedFiles = await getDiffFiles(worktreePath, projectCfg.base_ref).catch(() => []);
+          const eligibility = evaluateAutoShipEligibility({
+            projectSlug: params.project.slug,
+            packageKey: params.pkg.key,
+            projectConfig: projectCfg,
+            premergeVerdict: params.premergeVerdict,
+            headCommitSha,
+            stageVerifiedSha: stageRes.stageVerifiedSha,
+            destructiveGate: params.pkg.destructive_gate,
+            hasContractMigration: stageRes.brief.hasContractMigration,
+            migrationFiles: stageRes.brief.migrationFiles,
+            changedFiles
+          });
+
+          const decideFn = this.bridgeApiClient
+            ? (payload: Record<string, unknown>) => this.bridgeApiClient!.decideRun(payload)
+            : this.apiClient.decideRun
+              ? (payload: Record<string, unknown>) => this.apiClient.decideRun!(payload)
+              : null;
+
+          if (eligibility.eligible && decideFn) {
+            try {
+              await decideFn({
+                run_id: params.run.id,
+                action: "ship",
+                expected_commit_sha: headCommitSha,
+                idempotency_key: `auto-ship-safe:${params.run.id}:${headCommitSha}`,
+                actor: "policy:auto_ship_safe",
+                source: "runner",
+                comment: eligibility.reason
+              });
+              await this.apiClient.appendEvent({
+                run_id: params.run.id,
+                project_id: params.project.id,
+                event_type: "stage.auto_ship.triggered",
+                level: "info",
+                message: `Автовыкат (auto_ship_safe): ${eligibility.reason}`,
+                payload_json: {
+                  head_commit_sha: headCommitSha,
+                  changed_files_count: changedFiles.length
+                }
+              });
+              this.pendingDirectAck.add(directKey);
+              this.pendingDirectAck.add(
+                makeDirectAckKey(params.run.id, "AWAITING_ACCEPTANCE", headCommitSha)
+              );
+              autoShipTriggered = true;
+            } catch (err) {
+              this.logger.warn(
+                `auto_ship_safe decideRun failed for ${params.run.id}; falling back to manual acceptance: ${
+                  err instanceof Error ? err.message : String(err)
+                }`
+              );
+            }
+          }
+        }
+
+        if (!autoShipTriggered && this.telegramBridge && !this.pendingDirectAck.has(directKey)) {
           const updatedRun: PublicRunDto = {
             ...params.run,
             status: "AWAITING_ACCEPTANCE",
@@ -944,14 +1007,27 @@ export class ShipQueueDaemon {
     if (shipRes.outcome === "shipped") {
       const dedupKey = makeCardDedupKey(claimed.run.id, "SHIPPED", headSha, "shipped");
       if (this.sentCardKeys.has(dedupKey)) return;
+      const humanSummary = claimed.run.premerge_verdict_json?.human_summary?.trim();
+      const adminUrl = this.config.telegram?.admin_public_url
+        ? `${this.config.telegram.admin_public_url.trim().replace(/\/+$/, "")}/admin`
+        : null;
       const lines = [
-        `[${claimed.project.name}] Пакет ${claimed.package.key} (${claimed.package.title}) выкачен в прод (SHIPPED).`
+        `[${claimed.project.name}] Пакет ${claimed.package.key} выкачен в прод - ${claimed.package.title}`
       ];
+      if (humanSummary) {
+        lines.push("", humanSummary);
+      }
+      if (headSha) {
+        lines.push(`Коммит: ${headSha.slice(0, 12)}`);
+      }
       if (shipRes.rollbackTargetSha) {
-        lines.push(`Rollback target: ${shipRes.rollbackTargetSha.slice(0, 12)}`);
+        lines.push(`Точка отката: ${shipRes.rollbackTargetSha.slice(0, 12)}`);
       }
       if (shipRes.postShipWarning) {
         lines.push(`Предупреждение post_ship: ${shipRes.postShipWarning}`);
+      }
+      if (adminUrl) {
+        lines.push(`Панель: ${adminUrl}`);
       }
       await this.notifyChatsText(lines.join("\n"));
       this.rememberSentCardKey(dedupKey);
@@ -1116,6 +1192,7 @@ export class ShipQueueDaemon {
                 packageTitle: item.package.title,
                 summary: item.package.title,
                 stageUrl: item.run.stage_url,
+                adminPublicUrl: this.config.telegram?.admin_public_url ?? null,
                 stageVerifiedSha: item.run.stage_verified_sha ?? item.run.head_commit_sha!,
                 premergeVerdict: item.run.premerge_verdict_json,
                 destructiveGate: item.package.destructive_gate || item.run.has_contract_migration,

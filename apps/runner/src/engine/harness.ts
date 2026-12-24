@@ -2067,6 +2067,7 @@ export class HarnessRunner {
         const premergePrompt = [
           "Perform strict 4-point premerge check (regression, side_effects, think_ahead, compatibility) + floor_guard.",
           "Every item with status \"pass\" MUST include a non-empty evidence string.",
+          "Also include a concise Russian owner-facing `human_summary` (2-3 plain Russian sentences: what changed for the user and where to click on staging to verify, OR honestly state that it is an internal technical change with no visible UI impact), `user_visible_changes` (boolean: true if any user-facing UI/UX/endpoint behavior changes, false ONLY if strictly internal library/test/refactor), and `check_path` (relative URL path starting with `/` to open on staging, or null).",
           "Do NOT modify any files (read-only clone).",
           "Respond with STRICT JSON ONLY matching this exact schema (no extra keys):",
           JSON.stringify(
@@ -2075,7 +2076,10 @@ export class HarnessRunner {
               side_effects: { status: "pass | fail | unchecked", evidence: "contracts/consumers check" },
               think_ahead: { status: "pass | fail | unchecked", evidence: "edge cases, zero/large data, concurrency" },
               compatibility: { status: "pass | fail | unchecked", evidence: "backward compatibility, migrations, flags" },
-              floor_guard: { status: "pass | fail | unchecked", exit_code: 0, notes: [] }
+              floor_guard: { status: "pass | fail | unchecked", exit_code: 0, notes: [] },
+              human_summary: "2-3 коротких предложения по-русски для владельца: что изменилось и как проверить",
+              user_visible_changes: true,
+              check_path: "/optional/path/to/check"
             },
             null,
             2

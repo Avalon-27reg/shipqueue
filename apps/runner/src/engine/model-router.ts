@@ -104,6 +104,29 @@ export function mergePremergeVerdicts(
   if (entries.length === 0) {
     throw new Error("mergePremergeVerdicts requires at least one verdict");
   }
+  const humanSummaries = entries
+    .map((e) => e.verdict.human_summary?.trim() ?? "")
+    .filter((s) => s.length > 0);
+  const humanSummary =
+    humanSummaries.length > 0 ? humanSummaries[0]!.slice(0, 800) : undefined;
+
+  // Conservative OR for user_visible_changes:
+  // - If any reviewer reports true -> true
+  // - Only if ALL reviewers explicitly report false -> false
+  // - Otherwise undefined (fail-closed -> requires manual acceptance)
+  const visValues = entries.map((e) => e.verdict.user_visible_changes);
+  let userVisibleChanges: boolean | undefined;
+  if (visValues.some((v) => v === true)) {
+    userVisibleChanges = true;
+  } else if (visValues.every((v) => v === false)) {
+    userVisibleChanges = false;
+  }
+
+  const checkPath =
+    entries
+      .map((e) => e.verdict.check_path?.trim() ?? "")
+      .find((p) => p.length > 0 && p.startsWith("/")) ?? undefined;
+
   return {
     regression: mergeCheckField(entries.map((e) => ({ model: e.model, item: e.verdict.regression }))),
     side_effects: mergeCheckField(
@@ -115,7 +138,10 @@ export function mergePremergeVerdicts(
     compatibility: mergeCheckField(
       entries.map((e) => ({ model: e.model, item: e.verdict.compatibility }))
     ),
-    floor_guard: realFloorGuard
+    floor_guard: realFloorGuard,
+    ...(humanSummary !== undefined ? { human_summary: humanSummary } : {}),
+    ...(userVisibleChanges !== undefined ? { user_visible_changes: userVisibleChanges } : {}),
+    ...(checkPath !== undefined ? { check_path: checkPath } : {})
   };
 }
 

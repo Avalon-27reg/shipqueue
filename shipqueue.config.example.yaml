@@ -28,6 +28,8 @@ runner:
 telegram:
   bot_token_env: "SHIPQUEUE_TELEGRAM_BOT_TOKEN"
   allowed_chat_ids: []
+  # Public URL of your ShipQueue /admin dashboard (linked from Telegram cards):
+  admin_public_url: "https://shipqueue.example.com"
 
 # 1 pool = 1 independent quota bucket.
 # Zarubin separation is enforced strictly by underlying model family, requiring
@@ -123,6 +125,10 @@ projects:
     base_ref: "origin/main"
     has_remote: true
     stage_url_template: "https://stage.acme-app.example.com"
+    # "manual" (default): always pause for owner approval on staging.
+    # "auto_ship_safe": auto-ship strictly non-UI, non-migration, non-protected packages
+    # when all gates + independent premerge confirm user_visible_changes=false.
+    acceptance_policy: "manual"
     protected_paths:
       - "infra/**"
       - "Dockerfile*"

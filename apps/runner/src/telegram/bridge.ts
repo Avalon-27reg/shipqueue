@@ -173,23 +173,25 @@ export class TelegramAcceptanceBridge {
     ctx: TelegramRunContext,
     brief: AcceptanceBrief
   ): Promise<void> {
-    if (brief.screenshots.desktopPath) {
-      await this.tg
-        .sendPhoto({
-          chatId,
-          photo: brief.screenshots.desktopPath,
-          caption: `[${ctx.project.name}] ${ctx.package.key} - desktop`
-        })
-        .catch(() => undefined);
-    }
-    if (brief.screenshots.mobilePath) {
-      await this.tg
-        .sendPhoto({
-          chatId,
-          photo: brief.screenshots.mobilePath,
-          caption: `[${ctx.project.name}] ${ctx.package.key} - mobile`
-        })
-        .catch(() => undefined);
+    if (brief.userVisibleChanges !== false) {
+      if (brief.screenshots.desktopPath) {
+        await this.tg
+          .sendPhoto({
+            chatId,
+            photo: brief.screenshots.desktopPath,
+            caption: `[${ctx.project.name}] ${ctx.package.key} - desktop`
+          })
+          .catch(() => undefined);
+      }
+      if (brief.screenshots.mobilePath) {
+        await this.tg
+          .sendPhoto({
+            chatId,
+            photo: brief.screenshots.mobilePath,
+            caption: `[${ctx.project.name}] ${ctx.package.key} - mobile`
+          })
+          .catch(() => undefined);
+      }
     }
 
     const card = buildAcceptanceCard(
