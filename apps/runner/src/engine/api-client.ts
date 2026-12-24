@@ -1,17 +1,37 @@
 import type {
   PackageRunStatus,
+  PendingSelfUpdateState,
   PremergeVerdict,
   PublicPackageDto,
   PublicProjectDto,
   PublicProviderHealthDto,
   PublicRunArtifactDto,
   PublicRunDto,
-  RunArtifactKind
+  RunArtifactKind,
+  SystemIncidentCategory
 } from "@shipqueue/contracts";
+
+export interface ReconcileRequest {
+  git_sha?: string | null;
+  boot_id?: string | null;
+}
 
 export interface ReconcileResponse {
   recovered_run_ids: string[];
   deploy_unknown_run_ids: string[];
+  pending_self_update?: PendingSelfUpdateState | null;
+}
+
+export interface RunnerSystemStatusResponse {
+  web_git_sha: string | null;
+  draining: boolean;
+  draining_expires_at: string | null;
+  pending_self_update: PendingSelfUpdateState | null;
+  runner_id: string;
+  runner_git_sha: string | null;
+  boot_id: string | null;
+  last_reconcile_ok_at: string | null;
+  active_other_runs_count: number;
 }
 
 export type ClaimMode = "plan" | "revision" | "stage" | "ship";
@@ -168,7 +188,7 @@ export interface RunnerEventRequest {
 }
 
 export interface RunnerApiClient {
-  reconcile(): Promise<ReconcileResponse>;
+  reconcile(input?: ReconcileRequest): Promise<ReconcileResponse>;
   claim(input: ClaimRequest): Promise<ClaimResponse>;
   heartbeat(input: {
     run_id: string;
@@ -186,7 +206,35 @@ export interface RunnerApiClient {
     package_id: string;
     rollback_target_sha?: string | null;
     min_compatible_rollback_sha?: string | null;
+    pending_self_update?: {
+      prev_sha: string;
+      new_sha: string;
+      release_dir: string;
+      prev_boot_id?: string | null;
+    } | null;
   }): Promise<{ run_id: string; package_id: string; staging_lock_released: boolean }>;
+  enqueueIncidentFix?(input: {
+    signature: string;
+    category: SystemIncidentCategory;
+    sample_run_id?: string | null;
+    sample_package_key?: string | null;
+    redacted_context_json?: Record<string, unknown> | null;
+    threshold?: number;
+    daily_limit?: number;
+  }): Promise<unknown>;
+  setDraining?(input: {
+    draining: boolean;
+    timeout_minutes?: number;
+    reason?: string;
+  }): Promise<unknown>;
+  getRunnerStatus?(): Promise<RunnerSystemStatusResponse>;
+  reportSelfUpdate?(input: {
+    run_id: string;
+    outcome: "verified" | "rolled_back";
+    prev_sha: string;
+    new_sha: string;
+    reason?: string;
+  }): Promise<unknown>;
   getRunContext?(runId: string): Promise<RunnerRunContextResponse>;
   getPendingCards?(input?: { project_slugs?: string[] }): Promise<PendingCardsResponse>;
   getRevisionDraft?(query: { run_id?: string; chat_id?: string }): Promise<RevisionDraftHttpDto>;
@@ -331,8 +379,8 @@ export class HttpRunnerApiClient implements RunnerApiClient {
     return this.requestJson<T>("POST", urlPath, body);
   }
 
-  reconcile(): Promise<ReconcileResponse> {
-    return this.postJson<ReconcileResponse>("/api/runner/reconcile", {});
+  reconcile(input?: ReconcileRequest): Promise<ReconcileResponse> {
+    return this.postJson<ReconcileResponse>("/api/runner/reconcile", input ?? {});
   }
 
   claim(input: ClaimRequest): Promise<ClaimResponse> {
@@ -387,8 +435,48 @@ export class HttpRunnerApiClient implements RunnerApiClient {
     package_id: string;
     rollback_target_sha?: string | null;
     min_compatible_rollback_sha?: string | null;
+    pending_self_update?: {
+      prev_sha: string;
+      new_sha: string;
+      release_dir: string;
+      prev_boot_id?: string | null;
+    } | null;
   }): Promise<{ run_id: string; package_id: string; staging_lock_released: boolean }> {
     return this.postJson("/api/runner/ship-complete", input);
+  }
+
+  enqueueIncidentFix(input: {
+    signature: string;
+    category: SystemIncidentCategory;
+    sample_run_id?: string | null;
+    sample_package_key?: string | null;
+    redacted_context_json?: Record<string, unknown> | null;
+    threshold?: number;
+    daily_limit?: number;
+  }): Promise<unknown> {
+    return this.postJson("/api/runner/incidents/enqueue-fix", input);
+  }
+
+  setDraining(input: {
+    draining: boolean;
+    timeout_minutes?: number;
+    reason?: string;
+  }): Promise<unknown> {
+    return this.postJson("/api/runner/system-state/draining", input);
+  }
+
+  getRunnerStatus(): Promise<RunnerSystemStatusResponse> {
+    return this.requestJson("GET", "/api/runner/status");
+  }
+
+  reportSelfUpdate(input: {
+    run_id: string;
+    outcome: "verified" | "rolled_back";
+    prev_sha: string;
+    new_sha: string;
+    reason?: string;
+  }): Promise<unknown> {
+    return this.postJson("/api/runner/self-update/report", input);
   }
 
   getRunContext(runId: string): Promise<RunnerRunContextResponse> {

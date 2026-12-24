@@ -6,12 +6,14 @@ import {
   isWorkingStateForRecovery,
   packageRunStatusSchema,
   premergeVerdictSchema,
+  SELF_IMPROVE_PROJECT_SLUG,
   toPublicPackageDto,
   toPublicProjectDto,
   toPublicProviderHealthDto,
   toPublicRunDto,
   WORKING_STATES_FOR_RECOVERY,
-  type PackageRunStatus
+  type PackageRunStatus,
+  type PendingSelfUpdateState
 } from "@shipqueue/contracts";
 import {
   appendRunEventTx,
@@ -26,10 +28,18 @@ import {
   runners,
   runs,
   stepCheckpoints,
+  systemState,
   type ShipQueueDb
 } from "@shipqueue/db";
 import { z } from "zod";
 import { getWebSecretRedactor } from "./auth";
+import {
+  getEffectiveDrainingState,
+  getPendingSelfUpdateState,
+  pendingSelfUpdateInputSchema,
+  syncIncidentStatusOnRunTransitionTx,
+  SYSTEM_STATE_PENDING_SELF_UPDATE_KEY
+} from "./self-improve-service";
 
 const DEFAULT_LEASE_TTL_SEC = 90;
 const PENDING_CARDS_LIMIT = 200;
@@ -287,19 +297,31 @@ export const stagingLockBodySchema = z
   })
   .strict();
 
+export const reconcileBodySchema = z
+  .object({
+    git_sha: z.string().trim().min(1).max(64).nullable().optional(),
+    boot_id: z.string().trim().min(1).max(200).nullable().optional()
+  })
+  .strict();
+
 export const shipCompleteBodySchema = z
   .object({
     run_id: z.string().uuid(),
     project_id: z.string().uuid(),
     package_id: z.string().uuid(),
     rollback_target_sha: z.string().nullable().optional(),
-    min_compatible_rollback_sha: z.string().nullable().optional()
+    min_compatible_rollback_sha: z.string().nullable().optional(),
+    pending_self_update: pendingSelfUpdateInputSchema.nullable().optional()
   })
   .strict();
 
 export interface ReapResult {
   recovered_run_ids: string[];
   deploy_unknown_run_ids: string[];
+}
+
+export interface ReconcileRunnerResult extends ReapResult {
+  pending_self_update: PendingSelfUpdateState | null;
 }
 
 export async function reapExpiredLeases(
@@ -392,8 +414,9 @@ export async function reapExpiredLeases(
 export async function reconcileRunnerRuns(
   db: ShipQueueDb,
   runnerId: string,
+  options?: { git_sha?: string | null; boot_id?: string | null },
   now: Date = new Date()
-): Promise<ReapResult> {
+): Promise<ReconcileRunnerResult> {
   await db.update(runners).set({ lastSeenAt: now }).where(eq(runners.id, runnerId));
 
   const ownedUnfinished = await db
@@ -462,9 +485,26 @@ export async function reconcileRunnerRuns(
     }
   }
 
+  // Strictly at the very end, after ALL recovery transitions completed cleanly:
+  const reconcileCompletedAt = new Date();
+  const runnerMetaUpdate: Partial<typeof runners.$inferInsert> = {
+    lastSeenAt: reconcileCompletedAt,
+    lastReconcileOkAt: reconcileCompletedAt
+  };
+  if (options?.git_sha !== undefined) {
+    runnerMetaUpdate.gitSha = options.git_sha;
+  }
+  if (options?.boot_id !== undefined) {
+    runnerMetaUpdate.bootId = options.boot_id;
+  }
+  await db.update(runners).set(runnerMetaUpdate).where(eq(runners.id, runnerId));
+
+  const pendingSelfUpdate = await getPendingSelfUpdateState(db);
+
   return {
     recovered_run_ids: recovered,
-    deploy_unknown_run_ids: deployUnknown
+    deploy_unknown_run_ids: deployUnknown,
+    pending_self_update: pendingSelfUpdate
   };
 }
 
@@ -598,6 +638,12 @@ export async function claimNextRun(
   const maxConcurrentRuns = input.max_concurrent_runs ?? 1;
 
   const claimed = await db.transaction(async (tx) => {
+    // Respect global draining flag (e.g. during Self-Improve atomic switchover)
+    const drainingState = await getEffectiveDrainingState(tx, now);
+    if (drainingState.draining) {
+      return null;
+    }
+
     // Serialize claims per runner to strictly enforce runner max_concurrent_runs across ALL projects
     await tx.execute(sql`SELECT id FROM runners WHERE id = ${runnerId} FOR UPDATE`);
 
@@ -1473,6 +1519,15 @@ export async function completeRunnerShip(
       };
     }
 
+    if (input.pending_self_update && project.slug !== SELF_IMPROVE_PROJECT_SLUG) {
+      return {
+        ok: false as const,
+        status: 400,
+        code: "INVALID_PENDING_SELF_UPDATE_PROJECT",
+        error: `pending_self_update is only allowed for project "${SELF_IMPROVE_PROJECT_SLUG}"`
+      };
+    }
+
     const runUpdate: Partial<typeof runs.$inferInsert> = {
       status: "SHIPPED",
       runnerId: null,
@@ -1501,6 +1556,32 @@ export async function completeRunnerShip(
         .set({ activeStagingRunId: null })
         .where(eq(projects.id, project.id));
       stagingLockReleased = true;
+    }
+
+    if (input.pending_self_update) {
+      const pendingPayload = {
+        run_id: run.id,
+        project_id: project.id,
+        prev_sha: input.pending_self_update.prev_sha,
+        new_sha: input.pending_self_update.new_sha,
+        release_dir: input.pending_self_update.release_dir,
+        prev_boot_id: input.pending_self_update.prev_boot_id ?? null,
+        created_at: now.toISOString()
+      };
+      await tx
+        .insert(systemState)
+        .values({
+          key: SYSTEM_STATE_PENDING_SELF_UPDATE_KEY,
+          valueJson: pendingPayload,
+          updatedAt: now
+        })
+        .onConflictDoUpdate({
+          target: systemState.key,
+          set: {
+            valueJson: pendingPayload,
+            updatedAt: now
+          }
+        });
     }
 
     return {
@@ -1891,6 +1972,13 @@ export async function transitionRun(
         updatedRun.headCommitSha,
         now
       );
+
+      await syncIncidentStatusOnRunTransitionTx(tx, {
+        packageId: run.packageId,
+        runId: run.id,
+        toStatus: input.to_status,
+        reason: input.reason ?? null
+      });
     }
 
     if (input.phase) {

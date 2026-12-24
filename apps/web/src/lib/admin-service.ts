@@ -29,6 +29,7 @@ import {
   runners,
   runs,
   stepCheckpoints,
+  systemIncidents,
   type ShipQueueDb
 } from "@shipqueue/db";
 import { getWebSecretRedactor } from "./auth";
@@ -135,7 +136,7 @@ export async function getAdminOverview(
 ): Promise<AdminOverviewResponseDto> {
   const redactor = getWebSecretRedactor();
 
-  const [projectRows, packageRows, runRows, gateRows, providerRows, runnerRows] =
+  const [projectRows, packageRows, runRows, gateRows, providerRows, runnerRows, activeIncidentRows] =
     await Promise.all([
       db.select().from(projects).orderBy(asc(projects.createdAt), asc(projects.slug)),
       db
@@ -153,7 +154,11 @@ export async function getAdminOverview(
         })
         .from(runners)
         .where(isNull(runners.revokedAt))
-        .orderBy(asc(runners.name))
+        .orderBy(asc(runners.name)),
+      db
+        .select({ id: systemIncidents.id })
+        .from(systemIncidents)
+        .where(inArray(systemIncidents.status, ["open", "fix_in_progress", "ready_for_approval"]))
     ]);
 
   // Latest run per package (runs already ordered by attempt_no DESC, created_at DESC)
@@ -353,7 +358,7 @@ export async function getAdminOverview(
     active_runs: activeRuns,
     providers: providersDto,
     runners: runnersDto,
-    incidents_count: 0,
+    incidents_count: activeIncidentRows.length,
     server_time: now.toISOString()
   };
 }

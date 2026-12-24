@@ -1,10 +1,15 @@
-import type {
-  PackageRunStatus,
-  PremergeVerdict,
-  PublicPackageDto,
-  PublicProjectDto,
-  PublicRunDto
+import crypto from "node:crypto";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  SELF_IMPROVE_PROJECT_SLUG,
+  type PackageRunStatus,
+  type PremergeVerdict,
+  type PublicPackageDto,
+  type PublicProjectDto,
+  type PublicRunDto
 } from "@shipqueue/contracts";
+import { resolveRuntimeGitSha } from "@shipqueue/contracts/runtime-git-sha";
 import { createDefaultAdapterRegistry, type AgentAdapter } from "./adapters/index.js";
 import {
   normalizeProviderPools,
@@ -89,6 +94,8 @@ export interface ShipQueueDaemonOptions {
   maxSentCardKeys?: number;
   secretsToRedact?: readonly string[];
   logger?: DaemonLogger;
+  bootId?: string;
+  gitSha?: string | null;
 }
 
 export interface DaemonTickResult {
@@ -206,6 +213,8 @@ export class ShipQueueDaemon {
   private readonly pendingDirectAck = new Set<string>();
   private readonly activeRuns = new Map<string, Promise<void>>();
   private readonly maxSentCardKeys: number;
+  private readonly bootId: string;
+  private readonly gitSha: string | null;
   private abortController: AbortController | null = null;
 
   constructor(options: ShipQueueDaemonOptions) {
@@ -215,6 +224,17 @@ export class ShipQueueDaemon {
     this.pollIntervalMs = options.pollIntervalMs ?? 5_000;
     this.quotaProbeIntervalMs = 60_000;
     this.maxSentCardKeys = Math.max(1, options.maxSentCardKeys ?? DEFAULT_MAX_SENT_CARD_KEYS);
+    this.bootId = options.bootId ?? crypto.randomUUID();
+    let moduleDir = process.cwd();
+    try {
+      moduleDir = path.dirname(fileURLToPath(import.meta.url));
+    } catch {
+      moduleDir = process.cwd();
+    }
+    this.gitSha =
+      options.gitSha !== undefined
+        ? options.gitSha
+        : resolveRuntimeGitSha({ startDirs: [process.cwd(), moduleDir] });
     this.logger = options.logger ?? defaultLogger;
     this.screenshotCapturer = options.screenshotCapturer;
     this.stageAdapter = options.stageAdapter ?? new StageAdapter();
@@ -627,14 +647,54 @@ export class ShipQueueDaemon {
     };
   }
 
-  async reconcile(): Promise<ReconcileResponse> {
-    const res = await this.harness.reconcileStaleRuns();
+  async reconcileOnStart(): Promise<ReconcileResponse> {
+    const res = await this.apiClient.reconcile({
+      git_sha: this.gitSha,
+      boot_id: this.bootId
+    });
     if (res.recovered_run_ids.length > 0 || res.deploy_unknown_run_ids.length > 0) {
       this.logger.warn(
         `Startup reconcile: recovered=${res.recovered_run_ids.length}, deploy_unknown=${res.deploy_unknown_run_ids.length}`
       );
     }
+
+    const pending = res.pending_self_update;
+    if (pending && pending.new_sha !== this.gitSha) {
+      const sqProjectCfg = this.config.projects[SELF_IMPROVE_PROJECT_SLUG];
+      const postShipCmd = sqProjectCfg?.trusted_scripts?.post_ship_cmd;
+      if (sqProjectCfg && postShipCmd) {
+        this.logger.info(
+          `Resuming pending self-update for run ${pending.run_id} (${pending.prev_sha.slice(0, 10)} -> ${pending.new_sha.slice(0, 10)})`
+        );
+        const postRes = await this.prodAdapter.runPostShip({
+          scriptPath: postShipCmd,
+          expectedSha256: sqProjectCfg.trusted_scripts?.post_ship_cmd_sha256,
+          worktreePath: sqProjectCfg.repo_path,
+          headCommitSha: pending.new_sha,
+          runId: pending.run_id,
+          projectSlug: SELF_IMPROVE_PROJECT_SLUG,
+          rollbackTargetSha: pending.prev_sha,
+          extraEnv: {
+            SHIPQUEUE_API_URL: this.config.api.base_url,
+            PENDING_SELF_UPDATE_SHA: pending.new_sha,
+            PENDING_SELF_UPDATE_PREV_SHA: pending.prev_sha,
+            PENDING_SELF_UPDATE_DIR: pending.release_dir,
+            SHIPQUEUE_PREV_BOOT_ID: pending.prev_boot_id ?? this.bootId
+          }
+        });
+        if (!postRes.ok) {
+          this.logger.warn(
+            `Pending self-update post_ship_cmd warning: ${this.redactor.redactString(postRes.warning)}`
+          );
+        }
+      }
+    }
+
     return res;
+  }
+
+  async reconcile(): Promise<ReconcileResponse> {
+    return this.reconcileOnStart();
   }
 
   private async notifyChatsText(text: string): Promise<void> {
@@ -859,7 +919,9 @@ export class ShipQueueDaemon {
         signal: linkSignals(signal, heartbeat.signal),
         postShipSignal: signal,
         onSpawn: (pgid) => heartbeat.setActivePgid(pgid),
-        beforeLeaseRelease: () => heartbeat.stopAndWait()
+        beforeLeaseRelease: () => heartbeat.stopAndWait(),
+        runnerBootId: this.bootId,
+        apiBaseUrl: this.config.api.base_url
       });
 
       await this.notifyShipOutcome(claimed, shipRes);

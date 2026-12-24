@@ -5,10 +5,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   auditReportSchema,
+  checkSelfImproveAllowlist,
   isPremergeGreen,
+  isSelfImprovePackage,
   premergeVerdictSchema,
   type PackageRunStatus,
-  type PremergeVerdict
+  type PremergeVerdict,
+  type SystemIncidentCategory
 } from "@shipqueue/contracts";
 import { z } from "zod";
 import {
@@ -50,6 +53,7 @@ import {
   commitAll,
   createCleanWorktree,
   createReadOnlyClone,
+  getDiffEntries,
   getDiffFiles,
   getDiffFilesBetween,
   getDiffText,
@@ -396,6 +400,74 @@ export class HarnessRunner {
     const escalationThreshold = this.config.routing?.escalation_after_failures ?? 2;
 
     const workflowContext = await readDeclarativeWorkflowContext(projectCfg.repo_path);
+    const isSelfImprove = isSelfImprovePackage(claimed.project.slug, claimed.package.key);
+    const inlinePlanMd =
+      typeof claimed.package.inline_plan_md === "string" &&
+      claimed.package.inline_plan_md.trim().length > 0
+        ? claimed.package.inline_plan_md
+        : null;
+
+    const reportSelfImproveIncident = async (
+      category: SystemIncidentCategory,
+      signatureKey: string,
+      context: Record<string, unknown>
+    ): Promise<void> => {
+      if (!this.config.self_improve?.enabled || isSelfImprove || !this.apiClient.enqueueIncidentFix) {
+        return;
+      }
+      try {
+        await this.apiClient.enqueueIncidentFix({
+          signature: signatureKey,
+          category,
+          sample_run_id: claimed.run.id,
+          sample_package_key: claimed.package.key,
+          redacted_context_json: this.redactor.redactValue(context),
+          threshold: this.config.self_improve.incident_threshold
+        });
+      } catch {
+        // Best-effort incident reporting never disrupts main run execution
+      }
+    };
+
+    const enforceSelfImproveAllowlist = async (
+      cwd: string,
+      options?: { allowEmpty?: boolean }
+    ): Promise<HarnessRunOutcome | null> => {
+      if (!isSelfImprove) return null;
+      const entries = await getDiffEntries(cwd, projectCfg.base_ref, {
+        includeWorkingTree: true
+      });
+      if (entries.length === 0 && options?.allowEmpty) {
+        return null;
+      }
+      const check = checkSelfImproveAllowlist(entries);
+      if (check.ok) return null;
+
+      const reason = `SELF_IMPROVE_OUT_OF_ALLOWLIST: ${check.violations.join(", ")}`;
+      keepFailedWorktree = true;
+      await this.emitEvent(claimed, "self_improve.allowlist_violation", reason, "error", {
+        violations: check.violations,
+        entries
+      });
+      await this.apiClient.transition({
+        run_id: claimed.run.id,
+        to_status: "CANCELLED",
+        head_commit_sha: headCommitSha,
+        base_trunk_sha: baseTrunkSha,
+        executor_families_json: Array.from(executorFamilies),
+        tier: currentTier,
+        local_eligible: localEligible,
+        reason
+      });
+      return {
+        claimed: true,
+        runId: claimed.run.id,
+        status: "CANCELLED",
+        reason,
+        headCommitSha,
+        baseTrunkSha
+      };
+    };
 
     const hasUncommittedChanges = async (dir: string): Promise<boolean> => {
       const st = await runGit(dir, ["status", "--porcelain"], { allowFailure: true });
@@ -774,9 +846,17 @@ export class HarnessRunner {
           await createReadOnlyClone(projectCfg.repo_path, auditCloneDir, baseTrunkSha);
           const auditCodeSha = await getHeadSha(auditCloneDir);
           const auditTrunkSha = baseTrunkSha;
-          const planFileInClone = path.join(auditCloneDir, claimed.package.plan_path);
-          const planBytes = await fs.readFile(planFileInClone);
-          const planSha256 = crypto.createHash("sha256").update(planBytes).digest("hex");
+          let planTextForAudit: string;
+          let planSha256: string;
+          if (inlinePlanMd !== null) {
+            planTextForAudit = inlinePlanMd;
+            planSha256 = crypto.createHash("sha256").update(inlinePlanMd, "utf8").digest("hex");
+          } else {
+            const planFileInClone = path.join(auditCloneDir, claimed.package.plan_path);
+            const planBytes = await fs.readFile(planFileInClone);
+            planTextForAudit = planBytes.toString("utf8");
+            planSha256 = crypto.createHash("sha256").update(planBytes).digest("hex");
+          }
 
           const auditPromptTemplate = await loadBuiltinAuditPrompt();
           const ownerInputCheckpoint = claimed.checkpoints.find(
@@ -790,7 +870,7 @@ export class HarnessRunner {
             auditPromptTemplate,
             workflowContext ? `\n## Repository Context (.shipqueue/WORKFLOW.md)\n${workflowContext}` : "",
             ownerInputResponse ? `\n## Owner Clarification (owner_input)\n${ownerInputResponse}` : "",
-            `\n## Target Plan (${claimed.package.plan_path})\n${planBytes.toString("utf8")}`
+            `\n## Target Plan (${claimed.package.plan_path})\n${planTextForAudit}`
           ]
             .filter(Boolean)
             .join("\n");
@@ -867,9 +947,25 @@ export class HarnessRunner {
             return await blockRun(`AUDIT_FAILED: exit=${auditOut?.exitCode}`);
           }
 
-          const parsedReport = auditReportSchema.safeParse(
-            extractJsonObject(auditOut.stdout, isAuditReportCandidate)
-          );
+          let extractedAudit: unknown;
+          try {
+            extractedAudit = extractJsonObject(auditOut.stdout, isAuditReportCandidate);
+          } catch (parseErr) {
+            const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+            await reportSelfImproveIncident(
+              "adapter_parse",
+              `adapter_parse:audit:${computeErrorSignature("audit_parse", auditOut.exitCode, parseMsg)}`,
+              {
+                stage: "AUDITING",
+                adapter: auditorCandidate?.pool.adapter ?? "unknown",
+                error: parseMsg,
+                stdout_sample: auditOut.stdout.slice(0, 1000)
+              }
+            );
+            return await blockRun(`AUDIT_PARSE_FAILED: ${parseMsg}`);
+          }
+
+          const parsedReport = auditReportSchema.safeParse(extractedAudit);
           if (!parsedReport.success) {
             return await blockRun(
               `AUDIT_SCHEMA_INVALID: ${parsedReport.error.issues.map((i) => i.message).join("; ")}`
@@ -1201,7 +1297,19 @@ export class HarnessRunner {
               parsed = reviewVerdictSchema.safeParse(
                 extractJsonObject(item.out.stdout, isReviewVerdictCandidate)
               );
-            } catch {
+            } catch (parseErr) {
+              const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+              await reportSelfImproveIncident(
+                "adapter_parse",
+                `adapter_parse:review:${computeErrorSignature("review_parse", item.out.exitCode, parseMsg)}`,
+                {
+                  stage: "REVIEW",
+                  adapter: item.candidate.pool.adapter,
+                  model: item.candidate.model,
+                  error: parseMsg,
+                  stdout_sample: item.out.stdout.slice(0, 1000)
+                }
+              );
               parsed = { success: false as const };
             }
             if (!parsed.success) {
@@ -1400,6 +1508,11 @@ export class HarnessRunner {
             if (execRun.kind === "outcome") return execRun.outcome;
             const execOut = execRun.out;
 
+            const revAllowlistEarly = await enforceSelfImproveAllowlist(worktreePath, {
+              allowEmpty: true
+            });
+            if (revAllowlistEarly) return revAllowlistEarly;
+
             const revBreachEarly = await checkAndDeferScopeBreach(
               worktreePath,
               revStartHeadSha,
@@ -1434,6 +1547,11 @@ export class HarnessRunner {
               revStartBaseTrunkSha
             );
             if (revBreachBeforeCommit) return revBreachBeforeCommit;
+
+            const revAllowlistBeforeCommit = await enforceSelfImproveAllowlist(worktreePath, {
+              allowEmpty: false
+            });
+            if (revAllowlistBeforeCommit) return revAllowlistBeforeCommit;
 
             headCommitSha = await commitAll(worktreePath, `chore(shipqueue): revision #${revisionNo}`);
             const postRebase = await syncRebaseIfBaseMoved();
@@ -1478,16 +1596,34 @@ export class HarnessRunner {
           currentStatus = "VERIFYING";
         } else {
           // ---- PLAN MODE: requires >= 1 open [ ] phase (0 open phases = fail-closed BLOCKED) ----
-          const planFilePath = path.join(worktreePath, claimed.package.plan_path);
-          let planContent = await fs.readFile(planFilePath, "utf8");
-          const openPhases = parseOpenPhases(planContent);
-          const hasCompletedPhaseCheckpoints = claimed.checkpoints.some((c) =>
-            c.step_key.startsWith("phase:")
-          );
+          const planFilePath =
+            inlinePlanMd === null ? path.join(worktreePath, claimed.package.plan_path) : null;
+          let planContent =
+            inlinePlanMd !== null ? inlinePlanMd : await fs.readFile(planFilePath!, "utf8");
+          const completedPhaseIndices = new Set<number>();
+          for (const cp of claimed.checkpoints) {
+            const m = /^phase:(\d+)$/.exec(cp.step_key);
+            if (m?.[1]) completedPhaseIndices.add(Number(m[1]));
+          }
+          const allParsedOpenPhases = parseOpenPhases(planContent);
+          const openPhases =
+            inlinePlanMd !== null
+              ? allParsedOpenPhases.filter((p) => !completedPhaseIndices.has(p.index))
+              : allParsedOpenPhases;
+          const hasCompletedPhaseCheckpoints = completedPhaseIndices.size > 0;
 
           if (openPhases.length === 0) {
-            if (hasCompletedPhaseCheckpoints && countClosedPhases(planContent) > 0) {
+            const hasClosedOrRecordedPhases =
+              hasCompletedPhaseCheckpoints &&
+              (countClosedPhases(planContent) > 0 ||
+                (inlinePlanMd !== null && allParsedOpenPhases.length > 0));
+            if (hasClosedOrRecordedPhases) {
               // Run is resuming/retrying after all plan phases were already closed in this run -> proceed to VERIFYING
+              const allowlistBeforeVerify = await enforceSelfImproveAllowlist(worktreePath, {
+                allowEmpty: false
+              });
+              if (allowlistBeforeVerify) return allowlistBeforeVerify;
+
               headCommitSha = await getHeadSha(worktreePath);
               await this.apiClient.transition({
                 run_id: claimed.run.id,
@@ -1536,6 +1672,12 @@ export class HarnessRunner {
                 lastExecutorModel = execRun.candidate.model;
                 phaseInputTokens += execOut.inputTokens ?? 0;
                 phaseOutputTokens += execOut.outputTokens ?? 0;
+
+                // Enforce strict Self-Improve allowlist immediately after executor modifies files
+                const allowlistAfterExec = await enforceSelfImproveAllowlist(worktreePath, {
+                  allowEmpty: true
+                });
+                if (allowlistAfterExec) return allowlistAfterExec;
 
                 const breachAfterExec = await checkAndDeferScopeBreach(
                   worktreePath,
@@ -1605,11 +1747,16 @@ export class HarnessRunner {
                 );
                 if (breachBeforeCommit) return breachBeforeCommit;
 
+                const allowlistBeforeCommit = await enforceSelfImproveAllowlist(worktreePath, {
+                  allowEmpty: false
+                });
+                if (allowlistBeforeCommit) return allowlistBeforeCommit;
+
                 // Commit phase implementation so read-only review clone and rebase see exact changes
                 headCommitSha = await commitAll(worktreePath, `feat(shipqueue): ${phase.title}`);
                 const postRebase = await syncRebaseIfBaseMoved();
                 if (!postRebase.ok) return postRebase.outcome;
-                if (postRebase.rebased) {
+                if (postRebase.rebased && planFilePath !== null) {
                   planContent = await fs.readFile(planFilePath, "utf8");
                 }
 
@@ -1659,13 +1806,17 @@ export class HarnessRunner {
                 return await blockRun(`PHASE_VERIFY_OR_REVIEW_FAILED: ${phase.title}`);
               }
 
-              // ONLY after green phase_verify_cmds AND reviewer APPROVED: re-read plan from disk, mark [x], and commit
-              planContent = await fs.readFile(planFilePath, "utf8");
-              const freshPhase =
-                parseOpenPhases(planContent).find((p) => p.title === phase.title) ?? phase;
-              planContent = markPhaseCompleted(planContent, freshPhase);
-              await fs.writeFile(planFilePath, planContent, "utf8");
-              headCommitSha = await commitAll(worktreePath, `docs(plan): mark ${phase.title} [x]`);
+              // ONLY after green phase_verify_cmds AND reviewer APPROVED: mark [x] on disk for file-based plans
+              if (planFilePath !== null) {
+                planContent = await fs.readFile(planFilePath, "utf8");
+                const freshPhase =
+                  parseOpenPhases(planContent).find((p) => p.title === phase.title) ?? phase;
+                planContent = markPhaseCompleted(planContent, freshPhase);
+                await fs.writeFile(planFilePath, planContent, "utf8");
+                headCommitSha = await commitAll(worktreePath, `docs(plan): mark ${phase.title} [x]`);
+              } else {
+                headCommitSha = await getHeadSha(worktreePath);
+              }
 
               await this.apiClient.transition({
                 run_id: claimed.run.id,
@@ -1695,6 +1846,11 @@ export class HarnessRunner {
               });
             }
 
+            const allowlistBeforeVerifyStage = await enforceSelfImproveAllowlist(worktreePath, {
+              allowEmpty: false
+            });
+            if (allowlistBeforeVerifyStage) return allowlistBeforeVerifyStage;
+
             headCommitSha = await getHeadSha(worktreePath);
             await this.apiClient.transition({
               run_id: claimed.run.id,
@@ -1711,9 +1867,14 @@ export class HarnessRunner {
       }
 
       // ================================================================
-      // STAGE 3: VERIFYING (protected_paths gate BEFORE verify_cmds/STAGING + sandboxed verify_cmds)
+      // STAGE 3: VERIFYING (self-improve allowlist + protected_paths gate BEFORE verify_cmds/STAGING + sandboxed verify_cmds)
       // ================================================================
       if (currentStatus === "VERIFYING") {
+        const allowlistAtVerify = await enforceSelfImproveAllowlist(worktreePath, {
+          allowEmpty: false
+        });
+        if (allowlistAtVerify) return allowlistAtVerify;
+
         headCommitSha = await getHeadSha(worktreePath);
         const changedFiles = await getDiffFiles(worktreePath, projectCfg.base_ref);
         const touchedProtected = matchProtectedPaths(changedFiles, projectCfg.protected_paths);
@@ -1799,6 +1960,10 @@ export class HarnessRunner {
               ].join("\n\n")
             );
             if (fixRun.kind === "outcome") return fixRun.outcome;
+            const allowlistAfterVerifyFix = await enforceSelfImproveAllowlist(worktreePath, {
+              allowEmpty: false
+            });
+            if (allowlistAfterVerifyFix) return allowlistAfterVerifyFix;
             headCommitSha = await commitAll(worktreePath, `fix(shipqueue): verify attempt ${attempt}`);
           }
         }
@@ -1867,7 +2032,19 @@ export class HarnessRunner {
             parsed = premergeVerdictSchema.safeParse(
               extractJsonObject(item.out.stdout, isPremergeVerdictCandidate)
             );
-          } catch {
+          } catch (parseErr) {
+            const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+            await reportSelfImproveIncident(
+              "adapter_parse",
+              `adapter_parse:premerge:${computeErrorSignature("premerge_parse", item.out.exitCode, parseMsg)}`,
+              {
+                stage: "PREMERGE",
+                adapter: item.candidate.pool.adapter,
+                model: item.candidate.model,
+                error: parseMsg,
+                stdout_sample: item.out.stdout.slice(0, 1000)
+              }
+            );
             parsed = { success: false as const };
           }
           if (!parsed.success) {
@@ -1946,6 +2123,11 @@ export class HarnessRunner {
             premergeVerdict: mergedVerdict
           };
         }
+
+        const allowlistBeforeReadyStage = await enforceSelfImproveAllowlist(worktreePath, {
+          allowEmpty: false
+        });
+        if (allowlistBeforeReadyStage) return allowlistBeforeReadyStage;
 
         headCommitSha = await getHeadSha(worktreePath);
         await this.apiClient.transition({

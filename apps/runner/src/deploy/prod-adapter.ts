@@ -28,11 +28,18 @@ const DEFAULT_MIGRATION_PATH_REGEXES: readonly RegExp[] = [
   /(?:^|\/)migrations\/.+\.sql$/i
 ];
 
+export interface PendingSelfUpdateOutput {
+  prev_sha: string;
+  new_sha: string;
+  release_dir: string;
+}
+
 export type ShellProdShipOutcome =
   | {
       outcome: "ok";
       rollbackTargetSha?: string;
       minCompatibleRollbackSha?: string;
+      pendingSelfUpdate?: PendingSelfUpdateOutput;
       deployStarted: boolean;
       output: ShipQueueOutputData;
       stdout: string;
@@ -266,11 +273,24 @@ export class ShellProdAdapter {
       const minCompatibleRollbackSha = output.MIN_COMPATIBLE_ROLLBACK_SHA?.trim() || undefined;
       const reason = output.REASON?.trim() || "";
 
+      const pendingNewSha = output.PENDING_SELF_UPDATE_SHA?.trim() || "";
+      const pendingPrevSha = output.PENDING_SELF_UPDATE_PREV_SHA?.trim() || "";
+      const pendingDir = output.PENDING_SELF_UPDATE_DIR?.trim() || "";
+      const pendingSelfUpdate =
+        pendingNewSha && pendingPrevSha && pendingDir
+          ? {
+              prev_sha: pendingPrevSha,
+              new_sha: pendingNewSha,
+              release_dir: pendingDir
+            }
+          : undefined;
+
       if (cmdRes.exitCode === 0 && output.STATUS === "ok") {
         return {
           outcome: "ok",
           rollbackTargetSha,
           minCompatibleRollbackSha,
+          pendingSelfUpdate,
           deployStarted,
           output,
           stdout: cmdRes.stdout,
@@ -421,6 +441,7 @@ export class ShellProdAdapter {
     runId: string;
     projectSlug: string;
     rollbackTargetSha?: string | null;
+    extraEnv?: Record<string, string>;
     timeoutMs?: number;
     signal?: AbortSignal;
     onSpawn?: (pgid: number) => void;
@@ -442,7 +463,8 @@ export class ShellProdAdapter {
           SHIPQUEUE_HEAD_COMMIT_SHA: options.headCommitSha,
           SHIPQUEUE_RUN_ID: options.runId,
           SHIPQUEUE_PROJECT_SLUG: options.projectSlug,
-          SHIPQUEUE_ROLLBACK_TARGET: options.rollbackTargetSha ?? ""
+          SHIPQUEUE_ROLLBACK_TARGET: options.rollbackTargetSha ?? "",
+          ...(options.extraEnv ?? {})
         }
       });
       const output = await readShipQueueOutputFile(outputHandle.filePath);
@@ -484,6 +506,8 @@ export interface ExecuteShipFlowInput {
   onSpawn?: (pgid: number) => void;
   beforeLeaseRelease?: () => Promise<void>;
   beforePostShipHook?: () => Promise<void>;
+  runnerBootId?: string | null;
+  apiBaseUrl?: string;
 }
 
 export type ExecuteShipFlowResult =
@@ -828,6 +852,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
     runId: input.run.id,
     projectSlug: input.project.slug,
     migrationsApplied,
+    extraEnv: input.apiBaseUrl ? { SHIPQUEUE_API_URL: input.apiBaseUrl } : undefined,
     timeoutMs: input.timeoutMs,
     signal: input.signal,
     onSpawn: input.onSpawn
@@ -915,7 +940,15 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
     project_id: input.project.id,
     package_id: input.pkg.id,
     rollback_target_sha: shipRes.rollbackTargetSha ?? null,
-    min_compatible_rollback_sha: shipRes.minCompatibleRollbackSha ?? null
+    min_compatible_rollback_sha: shipRes.minCompatibleRollbackSha ?? null,
+    ...(shipRes.pendingSelfUpdate
+      ? {
+          pending_self_update: {
+            ...shipRes.pendingSelfUpdate,
+            prev_boot_id: input.runnerBootId ?? null
+          }
+        }
+      : {})
   });
 
   // 5. Independent recoverable post_ship_cmd: crash or failure NEVER rolls back SHIPPED or re-locks staging
@@ -926,6 +959,18 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
     }
     const postShipCmd = input.projectConfig.trusted_scripts?.post_ship_cmd;
     if (postShipCmd) {
+      const postShipExtraEnv: Record<string, string> = {};
+      if (input.apiBaseUrl) {
+        postShipExtraEnv.SHIPQUEUE_API_URL = input.apiBaseUrl;
+      }
+      if (shipRes.pendingSelfUpdate) {
+        postShipExtraEnv.PENDING_SELF_UPDATE_SHA = shipRes.pendingSelfUpdate.new_sha;
+        postShipExtraEnv.PENDING_SELF_UPDATE_PREV_SHA = shipRes.pendingSelfUpdate.prev_sha;
+        postShipExtraEnv.PENDING_SELF_UPDATE_DIR = shipRes.pendingSelfUpdate.release_dir;
+      }
+      if (input.runnerBootId) {
+        postShipExtraEnv.SHIPQUEUE_PREV_BOOT_ID = input.runnerBootId;
+      }
       const postRes = await adapter.runPostShip({
         scriptPath: postShipCmd,
         expectedSha256: input.projectConfig.trusted_scripts?.post_ship_cmd_sha256,
@@ -934,6 +979,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
         runId: input.run.id,
         projectSlug: input.project.slug,
         rollbackTargetSha: shipRes.rollbackTargetSha ?? null,
+        extraEnv: postShipExtraEnv,
         timeoutMs: input.timeoutMs,
         signal: input.postShipSignal
       });

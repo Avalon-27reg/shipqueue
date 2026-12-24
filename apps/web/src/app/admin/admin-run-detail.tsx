@@ -23,6 +23,7 @@ interface PendingDestructiveConfirm {
 
 interface AdminRunDetailProps {
   pkg: AdminPackageItemDto;
+  projectSlug: string;
   csrfToken: string;
   onActionCompleted: () => Promise<void>;
   onAuthExpired: () => void;
@@ -61,6 +62,7 @@ function renderVerdictRows(verdict: PremergeVerdict) {
 
 export function AdminRunDetail({
   pkg,
+  projectSlug,
   csrfToken,
   onActionCompleted,
   onAuthExpired
@@ -160,7 +162,7 @@ export function AdminRunDetail({
     canMarkShipped,
     canRollback,
     canCancel
-  } = getAvailableRunActions(run);
+  } = getAvailableRunActions(run, { projectSlug, packageKey: pkg.key });
 
   return (
     <section

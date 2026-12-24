@@ -1,6 +1,6 @@
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import type { ShipQueueDb } from "./client.js";
-import { ownerDecisions, packages, projects, runEvents, runs } from "./schema.js";
+import { ownerDecisions, packages, projects, runEvents, runs, systemState } from "./schema.js";
 
 export async function acquireStagingLock(
   db: ShipQueueDb,
@@ -41,6 +41,12 @@ export interface CompleteShipInput {
   packageId: string;
   rollbackTargetSha?: string | null;
   minCompatibleRollbackSha?: string | null;
+  pendingSelfUpdate?: {
+    prev_sha: string;
+    new_sha: string;
+    release_dir: string;
+    prev_boot_id?: string | null;
+  } | null;
 }
 
 export interface CompleteShipResult {
@@ -136,6 +142,32 @@ export async function completeShipTransaction(
         and(eq(projects.id, input.projectId), eq(projects.activeStagingRunId, input.runId))
       )
       .returning({ id: projects.id });
+
+    if (input.pendingSelfUpdate) {
+      const pendingPayload = {
+        run_id: input.runId,
+        project_id: input.projectId,
+        prev_sha: input.pendingSelfUpdate.prev_sha,
+        new_sha: input.pendingSelfUpdate.new_sha,
+        release_dir: input.pendingSelfUpdate.release_dir,
+        prev_boot_id: input.pendingSelfUpdate.prev_boot_id ?? null,
+        created_at: now.toISOString()
+      };
+      await tx
+        .insert(systemState)
+        .values({
+          key: "pending_self_update",
+          valueJson: pendingPayload,
+          updatedAt: now
+        })
+        .onConflictDoUpdate({
+          target: systemState.key,
+          set: {
+            valueJson: pendingPayload,
+            updatedAt: now
+          }
+        });
+    }
 
     return {
       runId: input.runId,

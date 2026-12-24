@@ -4,6 +4,7 @@ import {
   canTransition,
   importPackagesPayloadSchema,
   isPremergeGreen,
+  isSelfImprovePackage,
   isStagingLockReleasedOnTransition,
   packageRunStatusSchema,
   toPublicPackageDto,
@@ -27,6 +28,7 @@ import {
 } from "@shipqueue/db";
 import { z } from "zod";
 import { getWebSecretRedactor } from "./auth";
+import { syncIncidentStatusOnRunTransitionTx } from "./self-improve-service";
 
 const DESTRUCTIVE_MARKER_RE = /\b(?:DROP|IRREVERSIBLE)\b|НЕОБРАТИМ/iu;
 const DESTRUCTIVE_SHIP_NONCE_STEP_KEY = "destructive_ship_nonce";
@@ -885,6 +887,22 @@ export async function decideRun(
           targetStatus = "CANCELLED";
           break;
         case "approve_protected_paths": {
+          const [projPkg] = await tx
+            .select({ projectSlug: projects.slug, packageKey: packages.key })
+            .from(packages)
+            .innerJoin(projects, eq(packages.projectId, projects.id))
+            .where(eq(packages.id, run.packageId))
+            .limit(1);
+          if (projPkg && isSelfImprovePackage(projPkg.projectSlug, projPkg.packageKey)) {
+            return {
+              ok: false as const,
+              status: 400,
+              body: {
+                code: "SELF_IMPROVE_APPROVE_PROTECTED_FORBIDDEN",
+                error: "approve_protected_paths is strictly forbidden for Self-Improve packages"
+              }
+            };
+          }
           if (run.status !== "BLOCKED") {
             return {
               ok: false as const,
@@ -1277,6 +1295,13 @@ export async function decideRun(
       .update(packages)
       .set({ status: nextStatus, updatedAt: now })
       .where(eq(packages.id, run.packageId));
+
+    await syncIncidentStatusOnRunTransitionTx(tx, {
+      packageId: run.packageId,
+      runId: run.id,
+      toStatus: nextStatus,
+      reason: safeComment ?? `Owner action: ${input.action}`
+    });
 
     if (isFailedRetryToQueued) {
       await tx.delete(stepCheckpoints).where(eq(stepCheckpoints.runId, run.id));

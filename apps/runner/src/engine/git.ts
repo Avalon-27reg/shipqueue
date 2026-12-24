@@ -96,6 +96,100 @@ export async function getHeadSha(cwd: string): Promise<string> {
   return getRefSha(cwd, "HEAD");
 }
 
+export interface GitDiffEntry {
+  status: string;
+  path: string;
+  mode?: string;
+  isSymlink?: boolean;
+}
+
+export async function getDiffEntries(
+  cwd: string,
+  baseRef: string,
+  options?: { includeWorkingTree?: boolean }
+): Promise<GitDiffEntry[]> {
+  const includeWorkingTree = options?.includeWorkingTree ?? true;
+  const byPath = new Map<string, { status: string; mode?: string; isSymlink?: boolean }>();
+
+  let mergeBaseSha: string | null = null;
+  if (includeWorkingTree) {
+    const mbRes = await runGit(cwd, ["merge-base", baseRef, "HEAD"], { allowFailure: true });
+    if (mbRes.exitCode === 0 && mbRes.stdout.trim()) {
+      mergeBaseSha = mbRes.stdout.trim();
+    }
+  }
+
+  // Use --raw to obtain exact git file modes (100644/100755 vs 120000 symlink vs 160000 submodule)
+  const diffRangeArgs = mergeBaseSha
+    ? ["-c", "core.quotepath=false", "diff", "--no-renames", "--raw", mergeBaseSha]
+    : ["-c", "core.quotepath=false", "diff", "--no-renames", "--raw", `${baseRef}...HEAD`];
+
+  const res = await runGit(cwd, diffRangeArgs);
+  for (const rawLine of res.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith(":")) continue;
+    const tabIdx = line.indexOf("\t");
+    if (tabIdx <= 0) continue;
+    const metaParts = line.slice(1, tabIdx).trim().split(/\s+/);
+    const filePath = line.slice(tabIdx + 1).trim();
+    if (metaParts.length < 5 || !filePath) continue;
+    const oldMode = metaParts[0] ?? "";
+    const newMode = metaParts[1] ?? "";
+    const rawStatus = (metaParts[4] ?? "").toUpperCase();
+    const status = rawStatus.slice(0, 1);
+    const effectiveMode = status === "D" ? oldMode : newMode;
+    byPath.set(filePath, {
+      status,
+      mode: effectiveMode || undefined,
+      isSymlink: effectiveMode === "120000"
+    });
+  }
+
+  if (includeWorkingTree) {
+    const untrackedRes = await runGit(cwd, [
+      "-c",
+      "core.quotepath=false",
+      "ls-files",
+      "--others",
+      "--exclude-standard"
+    ]);
+    for (const rawLine of untrackedRes.stdout.split(/\r?\n/)) {
+      const filePath = rawLine.trim();
+      if (!filePath) continue;
+      if (!byPath.has(filePath)) {
+        byPath.set(filePath, { status: "A" });
+      }
+    }
+
+    // Also inspect lstat on disk for all entries so working-tree symlinks/submodules are caught fail-closed
+    for (const [filePath, entry] of byPath.entries()) {
+      if (entry.status === "D") continue;
+      try {
+        const st = await fs.lstat(path.join(cwd, filePath));
+        if (st.isSymbolicLink()) {
+          entry.isSymlink = true;
+          entry.mode = "120000";
+        } else if (st.isDirectory()) {
+          entry.mode = "160000";
+        } else if (st.isFile() && !entry.mode) {
+          entry.mode = (st.mode & 0o111) !== 0 ? "100755" : "100644";
+        }
+      } catch {
+        // File might not exist on disk when checking committed range; keep git --raw metadata
+      }
+    }
+  }
+
+  return Array.from(byPath.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([filePath, meta]) => ({
+      status: meta.status,
+      path: filePath,
+      mode: meta.mode,
+      isSymlink: meta.isSymlink
+    }));
+}
+
 export async function getDiffFiles(cwd: string, baseRef: string): Promise<string[]> {
   const res = await runGit(cwd, [
     "-c",

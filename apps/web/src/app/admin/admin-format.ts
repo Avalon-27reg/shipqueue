@@ -1,10 +1,37 @@
 import {
   canTransition,
   isPremergeGreen,
+  isSelfImprovePackage,
   type PackageRunStatus,
   type PremergeVerdict,
-  type ProviderHealthStatus
+  type ProviderHealthStatus,
+  type SystemIncidentStatus
 } from "@shipqueue/contracts";
+
+export const INCIDENT_STATUS_LABELS_RU: Record<SystemIncidentStatus, string> = {
+  open: "Открыт",
+  fix_in_progress: "Фикс в работе",
+  ready_for_approval: "Готов к проверке",
+  applied: "Применён",
+  rolled_back: "Откачен",
+  ignored: "Игнорируется"
+};
+
+export function getIncidentBadgeClasses(status: SystemIncidentStatus): string {
+  switch (status) {
+    case "applied":
+      return "bg-[#EDF3EC] text-[#2E5A32] border-[#CFE1CD]";
+    case "ready_for_approval":
+    case "open":
+      return "bg-[#FBF3DB] text-[#8A5A00] border-[#EDE0B5]";
+    case "fix_in_progress":
+      return "bg-[#E8F1F8] text-[#1F5B88] border-[#C8DDF0]";
+    case "rolled_back":
+      return "bg-[#FDEBEC] text-[#9F2F2D] border-[#F0C8CA]";
+    case "ignored":
+      return "bg-[#F4F2EE] text-[#6B6862] border-[#E5E2DC]";
+  }
+}
 
 export interface RunActionsInput {
   status: PackageRunStatus;
@@ -46,11 +73,19 @@ const RETRYABLE_STATUSES = new Set<PackageRunStatus>([
   "PAUSED"
 ]);
 
+export interface RunActionsContext {
+  projectSlug?: string;
+  packageKey?: string;
+}
+
 /**
  * Computes available owner UI decision buttons strictly against state-machine
  * ALLOWED_TRANSITIONS (via canTransition) and decideRun server invariants.
  */
-export function getAvailableRunActions(run: RunActionsInput | null): AvailableRunActions {
+export function getAvailableRunActions(
+  run: RunActionsInput | null,
+  context?: RunActionsContext
+): AvailableRunActions {
   if (!run) {
     return {
       canShip: false,
@@ -91,8 +126,16 @@ export function getAvailableRunActions(run: RunActionsInput | null): AvailableRu
     s === "AWAITING_OWNER_MIGRATION" &&
     canTransition(s, "SHIPPING") &&
     !run.has_contract_migration;
+  const isSelfImprove = Boolean(
+    context?.projectSlug &&
+      context?.packageKey &&
+      isSelfImprovePackage(context.projectSlug, context.packageKey)
+  );
   const canApproveProtected =
-    s === "BLOCKED" && canTransition(s, "VERIFYING") && Boolean(run.head_commit_sha);
+    !isSelfImprove &&
+    s === "BLOCKED" &&
+    canTransition(s, "VERIFYING") &&
+    Boolean(run.head_commit_sha);
 
   const canPause = canTransition(s, "PAUSED");
 

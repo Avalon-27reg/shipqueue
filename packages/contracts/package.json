@@ -10,6 +10,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./runtime-git-sha": {
+      "types": "./dist/runtime-git-sha.d.ts",
+      "default": "./dist/runtime-git-sha.js"
     }
   },
   "scripts": {

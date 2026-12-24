@@ -4,6 +4,7 @@ import {
   boolean,
   check,
   customType,
+  date,
   index,
   integer,
   jsonb,
@@ -16,7 +17,13 @@ import {
   uuid
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
-import type { PackageRunStatus, PremergeVerdict, RunArtifactKind } from "@shipqueue/contracts";
+import type {
+  PackageRunStatus,
+  PremergeVerdict,
+  RunArtifactKind,
+  SystemIncidentCategory,
+  SystemIncidentStatus
+} from "@shipqueue/contracts";
 
 const bytea = customType<{ data: Buffer; driverData: Buffer }>({
   dataType() {
@@ -53,6 +60,7 @@ export const packages = pgTable(
     title: text("title").notNull(),
     planPath: text("plan_path").notNull(),
     auditPath: text("audit_path"),
+    inlinePlanMd: text("inline_plan_md"),
     status: text("status").$type<PackageRunStatus>().notNull().default("DRAFT"),
     priorityScore: integer("priority_score").notNull().default(0),
     destructiveGate: boolean("destructive_gate").notNull().default(false),
@@ -109,6 +117,9 @@ export const runners = pgTable("runners", {
   tokenHash: text("token_hash").notNull().unique(),
   lastSeenAt: timestamp("last_seen_at", { withTimezone: true }),
   revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  gitSha: text("git_sha"),
+  bootId: text("boot_id"),
+  lastReconcileOkAt: timestamp("last_reconcile_ok_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
 });
 
@@ -310,6 +321,50 @@ export const runArtifacts = pgTable(
   ]
 );
 
+export const systemIncidents = pgTable(
+  "system_incidents",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    signature: text("signature").notNull().unique(),
+    category: text("category").$type<SystemIncidentCategory>().notNull(),
+    status: text("status").$type<SystemIncidentStatus>().notNull(),
+    occurrences: integer("occurrences").notNull().default(1),
+    firstSeenAt: timestamp("first_seen_at", { withTimezone: true }).notNull().defaultNow(),
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().defaultNow(),
+    sampleRunId: uuid("sample_run_id").references(() => runs.id, { onDelete: "set null" }),
+    redactedContextJson: jsonb("redacted_context_json").$type<Record<string, unknown> | null>(),
+    fixPackageId: uuid("fix_package_id").references(() => packages.id, { onDelete: "set null" }),
+    fixRunId: uuid("fix_run_id").references(() => runs.id, { onDelete: "set null" }),
+    cooldownUntil: timestamp("cooldown_until", { withTimezone: true }),
+    resolutionNote: text("resolution_note")
+  },
+  (table) => [
+    uniqueIndex("system_incidents_fix_package_uniq")
+      .on(table.fixPackageId)
+      .where(sql`fix_package_id IS NOT NULL`),
+    index("system_incidents_last_seen_idx").on(sql`${table.lastSeenAt} DESC`),
+    check(
+      "system_incidents_category_check",
+      sql`category IN ('adapter_parse','quota_pattern','git_worktree','runner_crash','circuit_breaker','deploy_contract','other')`
+    ),
+    check(
+      "system_incidents_status_check",
+      sql`status IN ('open','fix_in_progress','ready_for_approval','applied','rolled_back','ignored')`
+    )
+  ]
+);
+
+export const selfImproveDailyQuota = pgTable("self_improve_daily_quota", {
+  dayUtc: date("day_utc", { mode: "string" }).primaryKey(),
+  count: integer("count").notNull().default(0)
+});
+
+export const systemState = pgTable("system_state", {
+  key: text("key").primaryKey(),
+  valueJson: jsonb("value_json").$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
+
 export const schema = {
   projects,
   packages,
@@ -324,5 +379,8 @@ export const schema = {
   revisionDrafts,
   runEvents,
   ownerDecisions,
-  providerHealth
+  providerHealth,
+  systemIncidents,
+  selfImproveDailyQuota,
+  systemState
 };

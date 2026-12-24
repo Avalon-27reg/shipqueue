@@ -48,11 +48,55 @@ export interface PublicPackageDto {
   title: string;
   plan_path: string;
   audit_path: string | null;
+  inline_plan_md?: string | null;
   status: PackageRunStatus;
   priority_score: number;
   destructive_gate: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export type SystemIncidentCategory =
+  | "adapter_parse"
+  | "quota_pattern"
+  | "git_worktree"
+  | "runner_crash"
+  | "circuit_breaker"
+  | "deploy_contract"
+  | "other";
+
+export type SystemIncidentStatus =
+  | "open"
+  | "fix_in_progress"
+  | "ready_for_approval"
+  | "applied"
+  | "rolled_back"
+  | "ignored";
+
+export interface PublicSystemIncidentDto {
+  id: string;
+  signature: string;
+  category: SystemIncidentCategory;
+  status: SystemIncidentStatus;
+  occurrences: number;
+  first_seen_at: string;
+  last_seen_at: string;
+  sample_run_id: string | null;
+  redacted_context_json: Record<string, unknown> | null;
+  fix_package_id: string | null;
+  fix_run_id: string | null;
+  cooldown_until: string | null;
+  resolution_note: string | null;
+}
+
+export interface PendingSelfUpdateState {
+  run_id: string;
+  project_id: string;
+  prev_sha: string;
+  new_sha: string;
+  release_dir: string;
+  prev_boot_id: string | null;
+  created_at: string;
 }
 
 export type ProviderHealthStatus = "healthy" | "cooldown" | "exhausted" | "disabled";
@@ -122,6 +166,7 @@ export function toPublicProjectDto(row: Record<string, unknown>): PublicProjectD
 
 export function toPublicPackageDto(row: Record<string, unknown>): PublicPackageDto {
   const auditPath = pickField(row, "audit_path", "auditPath");
+  const inlinePlanMd = pickField(row, "inline_plan_md", "inlinePlanMd");
   return {
     id: String(row.id),
     project_id: String(pickField(row, "project_id", "projectId")),
@@ -129,11 +174,38 @@ export function toPublicPackageDto(row: Record<string, unknown>): PublicPackageD
     title: String(row.title),
     plan_path: String(pickField(row, "plan_path", "planPath")),
     audit_path: auditPath == null ? null : String(auditPath),
+    inline_plan_md: inlinePlanMd == null ? null : String(inlinePlanMd),
     status: String(row.status) as PackageRunStatus,
     priority_score: toNumber(pickField(row, "priority_score", "priorityScore") ?? 0),
     destructive_gate: Boolean(pickField(row, "destructive_gate", "destructiveGate")),
     created_at: toIsoString(pickField(row, "created_at", "createdAt")),
     updated_at: toIsoString(pickField(row, "updated_at", "updatedAt"))
+  };
+}
+
+export function toPublicSystemIncidentDto(
+  row: Record<string, unknown>
+): PublicSystemIncidentDto {
+  const sampleRunId = pickField(row, "sample_run_id", "sampleRunId");
+  const redactedContext = pickField(row, "redacted_context_json", "redactedContextJson");
+  const fixPackageId = pickField(row, "fix_package_id", "fixPackageId");
+  const fixRunId = pickField(row, "fix_run_id", "fixRunId");
+  const resolutionNote = pickField(row, "resolution_note", "resolutionNote");
+
+  return {
+    id: String(row.id),
+    signature: String(row.signature),
+    category: String(row.category) as SystemIncidentCategory,
+    status: String(row.status) as SystemIncidentStatus,
+    occurrences: toNumber(row.occurrences ?? 1),
+    first_seen_at: toIsoString(pickField(row, "first_seen_at", "firstSeenAt")),
+    last_seen_at: toIsoString(pickField(row, "last_seen_at", "lastSeenAt")),
+    sample_run_id: sampleRunId == null ? null : String(sampleRunId),
+    redacted_context_json: (redactedContext ?? null) as Record<string, unknown> | null,
+    fix_package_id: fixPackageId == null ? null : String(fixPackageId),
+    fix_run_id: fixRunId == null ? null : String(fixRunId),
+    cooldown_until: toNullableIsoString(pickField(row, "cooldown_until", "cooldownUntil")),
+    resolution_note: resolutionNote == null ? null : String(resolutionNote)
   };
 }
 

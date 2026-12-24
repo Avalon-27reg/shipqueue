@@ -4,11 +4,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { PublicRunEventDto } from "@shipqueue/contracts";
 import type { AdminOverviewResponseDto } from "../../lib/admin-service";
+import type { AdminIncidentListItemDto } from "../../lib/self-improve-service";
 import {
   formatCooldownRemaining,
   formatTimeShort,
+  getIncidentBadgeClasses,
   getProviderBadgeClasses,
   getStatusBadgeClasses,
+  INCIDENT_STATUS_LABELS_RU,
   KANBAN_COLUMNS,
   PROVIDER_STATUS_LABELS_RU,
   STATUS_LABELS_RU
@@ -41,6 +44,10 @@ export function AdminDashboardClient({
   const [busyPoolId, setBusyPoolId] = useState<string | null>(null);
   const [probingAll, setProbingAll] = useState(false);
   const [busyGateId, setBusyGateId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<"board" | "incidents">("board");
+  const [incidents, setIncidents] = useState<AdminIncidentListItemDto[]>([]);
+  const [loadingIncidents, setLoadingIncidents] = useState(false);
+  const [busyIncidentId, setBusyIncidentId] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerInfo, setBannerInfo] = useState<string | null>(null);
 
@@ -129,17 +136,42 @@ export function AdminDashboardClient({
     void fetchNewEvents(selectedProjectId, true);
   }, [selectedProjectId, fetchNewEvents]);
 
+  const refreshIncidents = useCallback(async () => {
+    setLoadingIncidents(true);
+    try {
+      const res = await fetch("/api/admin/incidents", { cache: "no-store" });
+      if (res.status === 401) {
+        handleAuthExpired();
+        return;
+      }
+      if (!res.ok) return;
+      const data = (await res.json()) as { incidents: AdminIncidentListItemDto[] };
+      setIncidents(data.incidents ?? []);
+    } finally {
+      setLoadingIncidents(false);
+    }
+  }, [handleAuthExpired]);
+
+  useEffect(() => {
+    if (activeTab === "incidents") {
+      void refreshIncidents();
+    }
+  }, [activeTab, refreshIncidents]);
+
   // Live 3-second poll for overview + incremental project events
   useEffect(() => {
     const timer = setInterval(() => {
       void refreshOverview();
+      if (activeTab === "incidents") {
+        void refreshIncidents();
+      }
       const pid = activeProjectIdRef.current;
       if (pid) {
         void fetchNewEvents(pid, false);
       }
     }, POLL_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [refreshOverview, fetchNewEvents]);
+  }, [refreshOverview, refreshIncidents, fetchNewEvents, activeTab]);
 
   // Keep local selectedPackageId valid within selectedProject
   const selectedProject = useMemo(
@@ -272,6 +304,48 @@ export function AdminDashboardClient({
     }
   }
 
+  async function handleIgnoreIncident(incidentId: string) {
+    setBusyIncidentId(incidentId);
+    setBannerError(null);
+    setBannerInfo(null);
+    try {
+      const res = await fetch(`/api/admin/incidents/${encodeURIComponent(incidentId)}/ignore`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-csrf-token": csrfToken
+        },
+        body: JSON.stringify({})
+      });
+      if (res.status === 401) {
+        handleAuthExpired();
+        return;
+      }
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        setBannerError(body.error ?? "Не удалось скрыть инцидент");
+        return;
+      }
+      setBannerInfo("Инцидент переведён в статус «Игнорируется»");
+      await Promise.all([refreshIncidents(), refreshOverview()]);
+    } catch {
+      setBannerError("Ошибка сети при обновлении инцидента");
+    } finally {
+      setBusyIncidentId(null);
+    }
+  }
+
+  function handleJumpToFixPackage(fixPackageId: string) {
+    for (const proj of overview.projects) {
+      if (proj.packages.some((p) => p.id === fixPackageId)) {
+        setSelectedProjectId(proj.id);
+        setSelectedPackageId(fixPackageId);
+        setActiveTab("board");
+        return;
+      }
+    }
+  }
+
   return (
     <div className="min-h-screen bg-[#FAF9F7] text-[#1A1918]">
       {/* Top Bar */}
@@ -307,12 +381,20 @@ export function AdminDashboardClient({
               </span>
             </div>
 
-            <div className="flex items-center gap-1.5 rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-1.5">
-              <span className="text-[#6B6862]">Инциденты:</span>
-              <span className="font-mono-tabular font-medium text-[#1A1918]">
-                {overview.incidents_count}
+            <button
+              type="button"
+              onClick={() => setActiveTab((t) => (t === "incidents" ? "board" : "incidents"))}
+              className={`flex items-center gap-1.5 rounded-md border px-3 py-1.5 transition-colors ${
+                activeTab === "incidents"
+                  ? "border-[#1A1918] bg-[#1A1918] text-[#FFFFFF]"
+                  : "border-[#E5E2DC] bg-[#FFFFFF] text-[#1A1918] hover:border-[#1A1918]"
+              }`}
+            >
+              <span className={activeTab === "incidents" ? "text-[#D4CFC6]" : "text-[#6B6862]"}>
+                Инциденты:
               </span>
-            </div>
+              <span className="font-mono-tabular font-medium">{overview.incidents_count}</span>
+            </button>
 
             <span className="font-mono-tabular hidden text-[#8C8880] sm:inline">
               Обновлено {formatTimeShort(overview.server_time)}
@@ -514,6 +596,137 @@ export function AdminDashboardClient({
           </section>
         ) : null}
 
+        {/* Main View Switcher: Projects Board vs Self-Improve Incidents */}
+        <div className="flex items-center gap-2 border-b border-[#E5E2DC] pb-3">
+          <button
+            type="button"
+            onClick={() => setActiveTab("board")}
+            className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
+              activeTab === "board"
+                ? "bg-[#1A1918] text-[#FFFFFF]"
+                : "border border-[#E5E2DC] bg-[#FFFFFF] text-[#1A1918] hover:border-[#1A1918]"
+            }`}
+          >
+            Доска проектов
+          </button>
+          <button
+            type="button"
+            data-tab="incidents"
+            onClick={() => setActiveTab("incidents")}
+            className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
+              activeTab === "incidents"
+                ? "bg-[#1A1918] text-[#FFFFFF]"
+                : "border border-[#E5E2DC] bg-[#FFFFFF] text-[#1A1918] hover:border-[#1A1918]"
+            }`}
+          >
+            Инциденты ({overview.incidents_count})
+          </button>
+        </div>
+
+        {activeTab === "incidents" ? (
+          <section
+            aria-label="Инциденты Self-Improve"
+            className="rounded-xl border border-[#E5E2DC] bg-[#FFFFFF] p-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E2DC] pb-3">
+              <div>
+                <h2 className="text-sm font-medium text-[#1A1918]">
+                  Системные инциденты (Self-Improve)
+                </h2>
+                <p className="text-xs text-[#6B6862]">
+                  Повторяющиеся сбои парсеров и квот, дедуплицированные по сигнатуре
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={loadingIncidents}
+                onClick={() => void refreshIncidents()}
+                className="rounded-md border border-[#E5E2DC] bg-[#FAF9F7] px-3 py-1.5 text-xs font-medium text-[#1A1918] transition-colors hover:border-[#1A1918] disabled:opacity-50"
+              >
+                {loadingIncidents ? "Обновление..." : "Обновить"}
+              </button>
+            </div>
+
+            {incidents.length === 0 ? (
+              <p className="py-8 text-center text-sm text-[#6B6862]">
+                Зарегистрированных инцидентов пока нет.
+              </p>
+            ) : (
+              <div className="mt-4 overflow-x-auto rounded-lg border border-[#E5E2DC]">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-[#E5E2DC] bg-[#FAF9F7] text-[#6B6862]">
+                      <th className="px-3 py-2 font-medium">Сигнатура</th>
+                      <th className="px-3 py-2 font-medium">Категория</th>
+                      <th className="px-3 py-2 font-medium">Повторы</th>
+                      <th className="px-3 py-2 font-medium">Статус</th>
+                      <th className="px-3 py-2 font-medium">Фикс-пакет</th>
+                      <th className="px-3 py-2 font-medium">Последний раз</th>
+                      <th className="px-3 py-2 text-right font-medium">Действие</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E5E2DC]">
+                    {incidents.map((inc) => (
+                      <tr key={inc.id} data-incident-id={inc.id} className="bg-[#FFFFFF]">
+                        <td className="font-mono-tabular max-w-[280px] truncate px-3 py-2.5 text-[#1A1918]">
+                          {inc.signature}
+                        </td>
+                        <td className="font-mono-tabular px-3 py-2.5 text-[#6B6862]">
+                          {inc.category}
+                        </td>
+                        <td className="font-mono-tabular px-3 py-2.5 font-medium text-[#1A1918]">
+                          {inc.occurrences}
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <span
+                            className={`inline-flex rounded border px-1.5 py-0.5 text-[11px] font-medium ${getIncidentBadgeClasses(
+                              inc.status
+                            )}`}
+                          >
+                            {INCIDENT_STATUS_LABELS_RU[inc.status]}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2.5">
+                          {inc.fix_package_id ? (
+                            <button
+                              type="button"
+                              onClick={() => handleJumpToFixPackage(inc.fix_package_id!)}
+                              className="font-mono-tabular text-[#1F5B88] underline hover:text-[#1A1918]"
+                            >
+                              {inc.fix_package_key ?? inc.fix_package_id.slice(0, 8)}
+                            </button>
+                          ) : (
+                            <span className="text-[#8C8880]">—</span>
+                          )}
+                        </td>
+                        <td className="font-mono-tabular px-3 py-2.5 text-[#8C8880]">
+                          {formatTimeShort(inc.last_seen_at)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right">
+                          {inc.status !== "ignored" && inc.status !== "applied" ? (
+                            <button
+                              type="button"
+                              disabled={busyIncidentId === inc.id}
+                              onClick={() => void handleIgnoreIncident(inc.id)}
+                              className="rounded border border-[#E5E2DC] bg-[#FFFFFF] px-2.5 py-1 text-xs font-medium text-[#1A1918] transition-colors hover:border-[#1A1918] disabled:opacity-50"
+                            >
+                              {busyIncidentId === inc.id ? "..." : "Игнорировать"}
+                            </button>
+                          ) : (
+                            <span className="text-[#8C8880]">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        ) : null}
+
+        {activeTab === "board" ? (
+          <>
         {/* Project Switcher */}
         <section aria-label="Выбор проекта">
           <div className="flex flex-wrap items-center gap-2">
@@ -673,6 +886,7 @@ export function AdminDashboardClient({
                 {selectedPackage ? (
                   <AdminRunDetail
                     pkg={selectedPackage}
+                    projectSlug={selectedProject.slug}
                     csrfToken={csrfToken}
                     onActionCompleted={async () => {
                       await refreshOverview();
@@ -733,6 +947,8 @@ export function AdminDashboardClient({
               </section>
             </div>
           </div>
+        ) : null}
+          </>
         ) : null}
       </main>
     </div>

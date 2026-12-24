@@ -1,7 +1,8 @@
-import type {
-  PublicPackageDto,
-  PublicProjectDto,
-  PublicRunDto
+import {
+  isSelfImprovePackage,
+  type PublicPackageDto,
+  type PublicProjectDto,
+  type PublicRunDto
 } from "@shipqueue/contracts";
 import type { AcceptanceBrief } from "../deploy/stage-adapter.js";
 import { SecretRedactor } from "../security/redactor.js";
@@ -360,6 +361,7 @@ export function buildAttentionCard(
   ];
 
   if (
+    !isSelfImprovePackage(input.project.slug, input.package.key) &&
     input.run.status === "BLOCKED" &&
     input.protectedPaths &&
     input.protectedPaths.length > 0 &&

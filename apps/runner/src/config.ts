@@ -163,6 +163,15 @@ export const projectConfigSchema = z
   })
   .strict();
 
+export const selfImproveConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    auto_apply: z.boolean().default(false),
+    incident_threshold: z.number().int().min(1).max(20).default(2),
+    draining_timeout_min: z.number().int().min(1).max(60).default(15)
+  })
+  .strict();
+
 export const runnerConfigSchema = z
   .object({
     api: z
@@ -205,6 +214,7 @@ export const runnerConfigSchema = z
     models: modelsConfigSchema.optional(),
     provider_pools: z.array(providerPoolSchema).min(1).optional(),
     routing: routingConfigSchema.optional(),
+    self_improve: selfImproveConfigSchema.optional(),
     projects: z.record(z.string().min(1), projectConfigSchema)
   })
   .strict()
@@ -237,6 +247,7 @@ export type ModelsConfig = z.infer<typeof modelsConfigSchema>;
 export type ProviderPoolRole = z.infer<typeof providerPoolRoleSchema>;
 export type ProviderPoolConfig = z.infer<typeof providerPoolSchema>;
 export type RoutingConfig = z.infer<typeof routingConfigSchema>;
+export type SelfImproveConfig = z.infer<typeof selfImproveConfigSchema>;
 export type BudgetCapConfig = z.infer<typeof budgetCapSchema>;
 export type TrustedScriptsConfig = z.infer<typeof trustedScriptsSchema>;
 export type ProjectConfig = z.infer<typeof projectConfigSchema>;
