@@ -172,7 +172,8 @@ describe("Track auto-ship eligibility and autonomous staging/prod self-healing",
     const config = fixture.makeRunnerConfig("demo-transient", {
       max_ship_transient_retries: 2,
       ship_retry_backoff_sec: 15,
-      max_ship_heal_rounds: 0,
+      auto_heal_ship_failures: true,
+      max_ship_heal_rounds: 2,
       trusted_scripts: {
         ship_cmd: scriptPath,
         ship_cmd_sha256: sha256
@@ -289,7 +290,67 @@ describe("Track auto-ship eligibility and autonomous staging/prod self-healing",
       ]
     });
     expect(resExhausted.status).toBe("BLOCKED");
+    expect(savedDrafts).toHaveLength(0);
     expect(state.events.some((e) => e.event_type === "ship.auto_heal.exhausted")).toBe(true);
+
+    // Unrecoverable prod status drift (rc=4) is infra-only and must block immediately without queuing AI code revision
+    const statusDriftScript = await writeExecutableScript(
+      scriptsDir,
+      "status-drift-rc4.sh",
+      [
+        "#!/bin/sh",
+        'printf "DEPLOY_START=0\\nSTATUS=preflight_blocked\\nREASON=handoff_status_failed_rc_4\\n" > "$SHIPQUEUE_OUTPUT"',
+        "exit 3"
+      ].join("\n")
+    );
+    const driftConfig = fixture.makeRunnerConfig("demo-transient", {
+      max_ship_transient_retries: 2,
+      auto_heal_ship_failures: true,
+      max_ship_heal_rounds: 2,
+      trusted_scripts: {
+        ship_cmd: statusDriftScript.scriptPath,
+        ship_cmd_sha256: statusDriftScript.sha256
+      }
+    });
+    state.currentStatus = "SHIPPING";
+    const resDrift = await executeShipFlow({
+      apiClient: client,
+      project: baseProj,
+      pkg: basePkg,
+      run: {
+        id: runId,
+        package_id: packageId,
+        project_id: projectId,
+        status: "SHIPPING",
+        attempt_no: 1,
+        revision_no: 0,
+        active_pool_id: null,
+        active_model: null,
+        tier: "standard",
+        local_eligible: true,
+        quota_origin_status: null,
+        resume_at: null,
+        base_trunk_sha: headSha,
+        head_commit_sha: headSha,
+        stage_verified_sha: headSha,
+        plan_sha256: null,
+        stage_url: null,
+        rollback_target_sha: null,
+        min_compatible_rollback_sha: null,
+        has_contract_migration: false,
+        premerge_verdict_json: makeGreenVerdict(),
+        scope_files_json: null,
+        executor_families_json: [],
+        lease_expires_at: null,
+        created_at: nowIso,
+        updated_at: nowIso
+      },
+      projectConfig: driftConfig.projects["demo-transient"]!,
+      worktreePath: fixture.repoDir,
+      checkpoints: []
+    });
+    expect(resDrift.status).toBe("BLOCKED");
+    expect(savedDrafts).toHaveLength(0);
   });
 
   it("3. routes preflight check failure (handoff_check_failed_rc_1) and non-allowlist SQL (when destructive_gate=false) into REVISION_QUEUED with redacted diagnosis", async () => {

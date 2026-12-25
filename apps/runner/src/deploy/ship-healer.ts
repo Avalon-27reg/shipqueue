@@ -27,13 +27,22 @@ const TRANSIENT_SHIP_REASON_PATTERNS: readonly RegExp[] = [
   /^git_push_failed/i,
   /^gh_pr_create_failed/i,
   /^pr_number_missing/i,
-  /^handoff_status_failed/i,
-  /^handoff_land_failed/i,
+  /^handoff_status_failed(?:_rc_3\b|$)/i,
+  /^handoff_land_failed(?:_rc_3\b|$)/i,
   /worktree_setup/i,
   /\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN)\b/i,
   /\bfetch failed\b/i,
   /\bConnection timed out\b/i,
   /\bssh:\s*connect to host\b/i
+];
+
+const INFRA_ONLY_SHIP_REASON_PATTERNS: readonly RegExp[] = [
+  /^handoff_status_failed/i,
+  /^missing_smoke_secrets$/i,
+  /^missing_handoff_script$/i,
+  /^invalid_worktree$/i,
+  /^detached_or_main_branch$/i,
+  /^git_fetch_origin_main_failed$/i
 ];
 
 const DETERMINISTIC_CODE_OR_CHECK_REASON_PATTERNS: readonly RegExp[] = [
@@ -52,6 +61,15 @@ export function isTransientShipFailureReason(reason: string): boolean {
     return false;
   }
   return TRANSIENT_SHIP_REASON_PATTERNS.some((re) => re.test(trimmed));
+}
+
+export function isInfraOnlyShipFailureReason(reason: string): boolean {
+  const trimmed = reason.trim();
+  if (!trimmed) return false;
+  if (isTransientShipFailureReason(trimmed)) {
+    return false;
+  }
+  return INFRA_ONLY_SHIP_REASON_PATTERNS.some((re) => re.test(trimmed));
 }
 
 export function getTransientRetryAttemptForCommit(

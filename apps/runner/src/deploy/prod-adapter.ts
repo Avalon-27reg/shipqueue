@@ -26,6 +26,7 @@ import { matchProtectedPaths, resolveSafeRepoFile } from "../security/protected-
 import { SecretRedactor } from "../security/redactor.js";
 import {
   enqueueShipAutoHealRevision,
+  isInfraOnlyShipFailureReason,
   isTransientShipFailureReason,
   scheduleTransientShipRetry
 } from "./ship-healer.js";
@@ -1457,6 +1458,46 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
           autoRetrying: true
         };
       }
+
+      await input.apiClient.appendEvent({
+        run_id: input.run.id,
+        project_id: input.project.id,
+        event_type: "ship.auto_heal.exhausted",
+        level: "error",
+        message: `Transient ship preflight failure persisted after ${retryTransient.attemptsUsed}/${retryTransient.maxAttempts} automatic retries: ${safeReason}`
+      });
+      await input.beforeLeaseRelease?.();
+      await input.apiClient.transition({
+        run_id: input.run.id,
+        to_status: "BLOCKED",
+        reason: safeReason
+      });
+      return {
+        outcome: "preflight_blocked",
+        status: "BLOCKED",
+        reason: safeReason
+      };
+    }
+
+    if (isInfraOnlyShipFailureReason(shipRes.reason)) {
+      await input.apiClient.appendEvent({
+        run_id: input.run.id,
+        project_id: input.project.id,
+        event_type: "ship.preflight_blocked",
+        level: "error",
+        message: `Ship preflight blocked by infrastructure/environment invariant (not eligible for AI code revision): ${safeReason}`
+      });
+      await input.beforeLeaseRelease?.();
+      await input.apiClient.transition({
+        run_id: input.run.id,
+        to_status: "BLOCKED",
+        reason: safeReason
+      });
+      return {
+        outcome: "preflight_blocked",
+        status: "BLOCKED",
+        reason: safeReason
+      };
     }
 
     const healPreflight = await enqueueShipAutoHealRevision({
