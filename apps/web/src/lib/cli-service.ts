@@ -1433,6 +1433,7 @@ export async function decideRun(
     if (shouldClearPremerge) {
       runUpdate.premergeVerdictJson = null;
     }
+
     if (isConflictResetToAuditing) {
       runUpdate.baseTrunkSha = null;
       runUpdate.planSha256 = null;
@@ -1524,6 +1525,17 @@ export async function decideRun(
     if (isFailedRetryToQueued) {
       await tx.delete(stepCheckpoints).where(eq(stepCheckpoints.runId, run.id));
       await tx.delete(revisionDrafts).where(eq(revisionDrafts.runId, run.id));
+    }
+
+    if (run.status === "CONFLICT_BLOCKED" && nextStatus !== "CONFLICT_BLOCKED") {
+      await tx
+        .delete(stepCheckpoints)
+        .where(
+          and(
+            eq(stepCheckpoints.runId, run.id),
+            eq(stepCheckpoints.stepKey, "conflict_auto_heal")
+          )
+        );
     }
 
     if (isConflictResetToAuditing) {

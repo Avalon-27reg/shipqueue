@@ -552,7 +552,7 @@ describe("Phase 1A: WAITING_QUOTA transitions, pause_origin, and /api/runner/pro
     expect(revRun).toBeDefined();
   });
 
-  it("6. Round 2 Defect 1: WAITING_QUOTA + trunkMoved with revision_no > 0 transitions to CONFLICT_BLOCKED preserving head_commit_sha and work (NOT AUDITING)", async () => {
+  it("6. Round 2 Defect 1: WAITING_QUOTA + trunkMoved with revision_no > 0 wakes into EXECUTING preserving head_commit_sha and work (NOT AUDITING)", async () => {
     const claimed = await seedClaimedRun("wq-rev-drift");
 
     // Seed revision_no = 1 and head_commit_sha + executor_families_json + WAITING_QUOTA
@@ -598,7 +598,7 @@ describe("Phase 1A: WAITING_QUOTA transitions, pause_origin, and /api/runner/pro
     expect(wakeJson.re_audit_run_ids).not.toContain(claimed.run.id);
 
     const [row] = await db.select().from(runs).where(eq(runs.id, claimed.run.id));
-    expect(row?.status).toBe("CONFLICT_BLOCKED");
+    expect(row?.status).toBe("EXECUTING");
     expect(row?.headCommitSha).toBe("2222222222222222222222222222222222222222");
     expect(row?.executorFamiliesJson).toEqual(["google"]);
     expect(row?.scopeFilesJson).toEqual(["src/rev.ts"]);

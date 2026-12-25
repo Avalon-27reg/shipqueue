@@ -47,8 +47,10 @@ import {
 const DEFAULT_LEASE_TTL_SEC = 90;
 const PENDING_CARDS_LIMIT = 200;
 const PAUSE_ORIGIN_STEP_KEY = "pause_origin";
+const CONFLICT_AUTO_HEAL_STEP_KEY = "conflict_auto_heal";
 const RESERVED_SERVER_CHECKPOINT_KEYS = new Set<string>([
   "pause_origin",
+  "conflict_auto_heal",
   "destructive_ship_nonce",
   "owner_input"
 ]);
@@ -273,6 +275,7 @@ export const transitionBodySchema = z
     tier: z.enum(["standard", "complex"]).optional(),
     local_eligible: z.boolean().optional(),
     release_lease: z.boolean().optional(),
+    conflict_base_sha: z.string().trim().min(1).nullable().optional(),
     phase: runPhaseInputSchema.optional(),
     checkpoint: stepCheckpointInputSchema.optional(),
     reason: z.string().optional()
@@ -1021,34 +1024,48 @@ export async function claimNextRun(
 
         if (trunkMoved) {
           if (waitingRun.revisionNo > 0) {
-            await tx
+            const [syncExecRun] = await tx
               .update(runs)
               .set({
-                status: "CONFLICT_BLOCKED",
-                runnerId: null,
-                leaseExpiresAt: null,
+                status: "EXECUTING",
+                runnerId,
+                leaseExpiresAt,
                 activePgid: null,
+                premergeVerdictJson: null,
+                stageVerifiedSha: null,
+                stageUrl: null,
                 updatedAt: now
               })
-              .where(eq(runs.id, waitingRun.id));
+              .where(eq(runs.id, waitingRun.id))
+              .returning();
 
             await tx
               .update(packages)
-              .set({ status: "CONFLICT_BLOCKED", updatedAt: now })
+              .set({ status: "EXECUTING", updatedAt: now })
               .where(eq(packages.id, pkg.id));
 
             await appendRunEventTx(tx, {
               runId: waitingRun.id,
               projectId: project.id,
-              eventType: "scope.wake.revision_trunk_moved",
-              level: "warn",
-              message: `Moved revision run (revision_no=${waitingRun.revisionNo}) from WAITING_SCOPE to CONFLICT_BLOCKED because base_ref moved (${waitingRun.baseTrunkSha?.slice(0, 12)} -> ${currentBaseSha?.slice(0, 12)})`,
+              eventType: "scope.wake.auto_sync_scheduled",
+              level: "info",
+              message: `Woke from WAITING_SCOPE into EXECUTING for automatic trunk sync (${waitingRun.baseTrunkSha?.slice(0, 12)} -> ${currentBaseSha?.slice(0, 12)})`,
               payloadJson: {
                 revision_no: waitingRun.revisionNo,
                 previous_base_sha: waitingRun.baseTrunkSha,
-                current_base_sha: currentBaseSha
+                current_base_sha: currentBaseSha,
+                head_commit_sha: waitingRun.headCommitSha
               }
             });
+
+            if (syncExecRun) {
+              return {
+                run: syncExecRun,
+                pkg: { ...pkg, status: "EXECUTING" as PackageRunStatus, updatedAt: now },
+                project,
+                mode: syncExecRun.revisionNo > 0 ? ("revision" as const) : ("plan" as const)
+              };
+            }
             continue;
           }
 
@@ -1145,6 +1162,153 @@ export async function claimNextRun(
             project,
             mode: execRun.revisionNo > 0 ? ("revision" as const) : ("plan" as const)
           };
+        }
+      }
+
+      // (d3) Single-shot auto-heal for CONFLICT_BLOCKED runs when currentBaseSha is known
+      if (currentBaseSha) {
+        const conflictCandidates = await tx
+          .select()
+          .from(runs)
+          .where(
+            and(
+              eq(runs.projectId, project.id),
+              eq(runs.status, "CONFLICT_BLOCKED"),
+              isNull(runs.runnerId)
+            )
+          )
+          .orderBy(asc(runs.updatedAt), asc(runs.id))
+          .for("update");
+
+        for (const conflictRun of conflictCandidates) {
+          const cbConflicts = findScopeConflicts(
+            collectNormalizedScopePaths(conflictRun.scopeFilesJson),
+            activeScopeHolders.filter((r) => r.id !== conflictRun.id),
+            sharedMergeSet
+          );
+          if (cbConflicts.conflictingFiles.length > 0) {
+            continue;
+          }
+
+          const attemptedKey = `${conflictRun.headCommitSha ?? "null"}:${currentBaseSha}`;
+          const [healCp] = await tx
+            .select({ payloadJson: stepCheckpoints.payloadJson })
+            .from(stepCheckpoints)
+            .where(
+              and(
+                eq(stepCheckpoints.runId, conflictRun.id),
+                eq(stepCheckpoints.stepKey, CONFLICT_AUTO_HEAL_STEP_KEY)
+              )
+            )
+            .limit(1);
+
+          if (healCp?.payloadJson?.attempted_key === attemptedKey) {
+            continue;
+          }
+
+          const [pkg] = await tx
+            .select()
+            .from(packages)
+            .where(eq(packages.id, conflictRun.packageId))
+            .limit(1);
+          if (!pkg) continue;
+
+          await tx
+            .insert(stepCheckpoints)
+            .values({
+              runId: conflictRun.id,
+              stepKey: CONFLICT_AUTO_HEAL_STEP_KEY,
+              commitSha: conflictRun.headCommitSha,
+              payloadJson: {
+                attempted_key: attemptedKey,
+                current_base_sha: currentBaseSha,
+                at: now.toISOString()
+              }
+            })
+            .onConflictDoUpdate({
+              target: [stepCheckpoints.runId, stepCheckpoints.stepKey],
+              set: {
+                commitSha: conflictRun.headCommitSha,
+                payloadJson: {
+                  attempted_key: attemptedKey,
+                  current_base_sha: currentBaseSha,
+                  at: now.toISOString()
+                }
+              }
+            });
+
+          const shouldResetToAuditing =
+            conflictRun.headCommitSha === null && conflictRun.revisionNo === 0;
+          const healTargetStatus: PackageRunStatus = shouldResetToAuditing
+            ? "AUDITING"
+            : "EXECUTING";
+
+          const [healedRun] = await tx
+            .update(runs)
+            .set({
+              status: healTargetStatus,
+              runnerId,
+              leaseExpiresAt,
+              activePgid: null,
+              premergeVerdictJson: null,
+              stageVerifiedSha: null,
+              stageUrl: null,
+              ...(shouldResetToAuditing
+                ? {
+                    baseTrunkSha: null,
+                    planSha256: null,
+                    scopeFilesJson: null
+                  }
+                : {}),
+              updatedAt: now
+            })
+            .where(eq(runs.id, conflictRun.id))
+            .returning();
+
+          await tx
+            .update(packages)
+            .set({ status: healTargetStatus, updatedAt: now })
+            .where(eq(packages.id, pkg.id));
+
+          if (shouldResetToAuditing) {
+            await tx
+              .delete(stepCheckpoints)
+              .where(
+                and(
+                  eq(stepCheckpoints.runId, conflictRun.id),
+                  eq(stepCheckpoints.stepKey, "audit")
+                )
+              );
+          }
+
+          await appendRunEventTx(tx, {
+            runId: conflictRun.id,
+            projectId: project.id,
+            eventType: "conflict.auto_heal.claimed",
+            level: "info",
+            message: `Auto-claimed CONFLICT_BLOCKED run into ${healTargetStatus} for automatic conflict resolution against ${currentBaseSha.slice(0, 12)}`,
+            payloadJson: {
+              attempted_key: attemptedKey,
+              target_status: healTargetStatus,
+              previous_base_sha: conflictRun.baseTrunkSha,
+              current_base_sha: currentBaseSha,
+              head_commit_sha: conflictRun.headCommitSha
+            }
+          });
+
+          if (healedRun) {
+            return {
+              run: healedRun,
+              pkg: { ...pkg, status: healTargetStatus, updatedAt: now },
+              project,
+              mode:
+                healTargetStatus === "AUDITING"
+                  ? ("plan" as const)
+                  : healedRun.revisionNo > 0
+                    ? ("revision" as const)
+                    : ("plan" as const)
+            };
+          }
         }
       }
 
@@ -2071,6 +2235,33 @@ export async function transitionRun(
         });
     }
 
+    if (input.to_status === "CONFLICT_BLOCKED" && input.conflict_base_sha) {
+      const attemptedKey = `${updatedRun.headCommitSha ?? "null"}:${input.conflict_base_sha}`;
+      await tx
+        .insert(stepCheckpoints)
+        .values({
+          runId: run.id,
+          stepKey: CONFLICT_AUTO_HEAL_STEP_KEY,
+          commitSha: updatedRun.headCommitSha,
+          payloadJson: {
+            attempted_key: attemptedKey,
+            current_base_sha: input.conflict_base_sha,
+            at: now.toISOString()
+          }
+        })
+        .onConflictDoUpdate({
+          target: [stepCheckpoints.runId, stepCheckpoints.stepKey],
+          set: {
+            commitSha: updatedRun.headCommitSha,
+            payloadJson: {
+              attempted_key: attemptedKey,
+              current_base_sha: input.conflict_base_sha,
+              at: now.toISOString()
+            }
+          }
+        });
+    }
+
     if (input.checkpoint) {
       const safePayload =
         input.checkpoint.payload_json != null
@@ -2889,35 +3080,45 @@ export async function wakeWaitingQuotaRuns(
 
         if (trunkMoved) {
           if (run.revisionNo > 0) {
-            // Revision runs already have owner feedback & feature branch work: never wipe them; block for conflict resolution
+            // Preserve committed branch work and owner feedback; wake into EXECUTING (or VERIFYING) for automatic trunk sync
+            const syncTargetStatus: PackageRunStatus =
+              run.quotaOriginStatus === "VERIFYING" || run.quotaOriginStatus === "PREMERGE"
+                ? "VERIFYING"
+                : "EXECUTING";
+
             await tx
               .update(runs)
               .set({
-                status: "CONFLICT_BLOCKED",
+                status: syncTargetStatus,
                 runnerId: null,
                 leaseExpiresAt: null,
                 activePgid: null,
                 quotaOriginStatus: null,
                 resumeAt: null,
+                premergeVerdictJson: null,
+                stageVerifiedSha: null,
+                stageUrl: null,
                 updatedAt: now
               })
               .where(eq(runs.id, run.id));
 
             await tx
               .update(packages)
-              .set({ status: "CONFLICT_BLOCKED", updatedAt: now })
+              .set({ status: syncTargetStatus, updatedAt: now })
               .where(eq(packages.id, run.packageId));
 
             await appendRunEventTx(tx, {
               runId: run.id,
               projectId: project.id,
-              eventType: "quota.wake.revision_trunk_moved",
-              level: "warn",
-              message: `Moved revision run (revision_no=${run.revisionNo}) from WAITING_QUOTA to CONFLICT_BLOCKED because base_ref moved (${run.baseTrunkSha?.slice(0, 12)} -> ${currentBaseSha?.slice(0, 12)})`,
+              eventType: "quota.wake.auto_sync_scheduled",
+              level: "info",
+              message: `Woke from WAITING_QUOTA into ${syncTargetStatus} for automatic trunk sync (${run.baseTrunkSha?.slice(0, 12)} -> ${currentBaseSha?.slice(0, 12)})`,
               payloadJson: {
                 revision_no: run.revisionNo,
+                target_status: syncTargetStatus,
                 previous_base_sha: run.baseTrunkSha,
                 current_base_sha: currentBaseSha,
+                head_commit_sha: run.headCommitSha,
                 recovered_pool_ids: input.recovered_pool_ids ?? []
               }
             });

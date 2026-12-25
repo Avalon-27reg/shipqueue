@@ -52,7 +52,13 @@ import {
   type RunnerApiClient
 } from "./api-client.js";
 import { BuildSemaphore, SemaphoreAbortError } from "./build-semaphore.js";
+import type { ShipConflictResolver } from "../deploy/prod-adapter.js";
 import {
+  syncOrResolveOntoBase,
+  type ConflictTreeValidationResult
+} from "./conflict-resolver.js";
+import {
+  abortMergeIfInProgress,
   assertCleanWorkingTree,
   cleanupWorktree,
   commitAll,
@@ -65,11 +71,9 @@ import {
   getHeadSha,
   getRefSha,
   getWorkingTreeChangedFiles,
-  isAncestor,
   keepFailedWorktree as preserveFailedWorktree,
   makeRunBranchAndWorktree,
   pruneExpiredFailedWorktrees,
-  rebaseOntoBase,
   runGit
 } from "./git.js";
 import { HeartbeatController } from "./heartbeat.js";
@@ -84,7 +88,6 @@ import { PoolSemaphore } from "./pool-semaphore.js";
 import { checkFreeDiskSpaceGb } from "./preflight.js";
 import { QuotaManager } from "./quota-manager.js";
 import { classifyQuotaError } from "./quota-patterns.js";
-import { regenerateSharedMergeFiles } from "./shared-merge.js";
 
 const reviewFindingSchema = z.union([
   z.string(),
@@ -399,6 +402,85 @@ export class HarnessRunner {
     return sections.join("\n\n");
   }
 
+  createShipConflictResolver(params: {
+    worktreePath: string;
+    signal?: AbortSignal;
+    onSpawn?: (pgid: number) => void;
+    onClearSpawn?: () => void;
+  }): ShipConflictResolver {
+    return {
+      maxFixAttempts: this.config.runner.max_fix_attempts,
+      runImplement: async ({ prompt }) => {
+        while (true) {
+          const sel = this.router.selectForRole({
+            role: "implement",
+            tier: "complex",
+            localEligible: false,
+            healthMap: this.quotaManager.getHealthMap()
+          });
+          if (sel.kind === "blocked") {
+            return {
+              kind: "aborted_outcome",
+              outcome: "blocked",
+              reason: sel.reason
+            };
+          }
+          if (sel.kind === "wait_quota") {
+            return {
+              kind: "aborted_outcome",
+              outcome: "wait_quota",
+              reason: sel.reason
+            };
+          }
+
+          const candidate = sel.candidate;
+          const adapter = this.resolveAdapterForPool(candidate.pool);
+          const out = await this.poolSemaphore.withPermit(
+            candidate.pool.id,
+            () =>
+              adapter.run({
+                role: "implement",
+                model: candidate.model,
+                familyOverride: candidate.family,
+                cwd: params.worktreePath,
+                prompt,
+                readOnly: false,
+                signal: params.signal,
+                agentHomeBaseDir: this.config.runner.agent_home,
+                sandboxUser: this.config.runner.sandbox_user,
+                extraEnv: this.getPoolEnv(candidate.pool),
+                onSpawn: params.onSpawn
+              }),
+            params.signal,
+            candidate.pool.max_concurrency
+          );
+          params.onClearSpawn?.();
+
+          if (out.exitCode !== 0) {
+            const combinedErr = `${out.stderr}\n${out.stdout}`;
+            const quotaErr = classifyQuotaError(combinedErr, out.exitCode);
+            if (quotaErr.kind === "rate_limit" || quotaErr.kind === "exhausted") {
+              if (quotaErr.kind === "exhausted") {
+                await this.quotaManager.markExhausted(candidate.pool, combinedErr);
+              } else {
+                await this.quotaManager.markRateLimited(candidate.pool, quotaErr, combinedErr);
+              }
+              continue;
+            }
+          }
+
+          return {
+            kind: "ran",
+            exitCode: out.exitCode,
+            stderr: `${out.stderr}\n${out.stdout}`.trim(),
+            model: candidate.model,
+            family: candidate.family
+          };
+        }
+      }
+    };
+  }
+
   async executeClaimedRun(claimed: ClaimedWorkResponse): Promise<HarnessRunOutcome> {
     const projectCfg = this.config.projects[claimed.project.slug];
     if (!projectCfg) {
@@ -614,9 +696,14 @@ export class HarnessRunner {
     const waitQuota = async (
       reason: string,
       earliestResumeAt: string | null,
-      allCloudExhausted: boolean
+      allCloudExhausted: boolean,
+      options?: { skipWipCommit?: boolean }
     ): Promise<HarnessRunOutcome> => {
-      if (worktreePath && (await hasUncommittedChanges(worktreePath))) {
+      if (
+        !options?.skipWipCommit &&
+        worktreePath &&
+        (await hasUncommittedChanges(worktreePath))
+      ) {
         headCommitSha = await commitAll(
           worktreePath,
           "wip(shipqueue): checkpoint before quota wait"
@@ -660,25 +747,45 @@ export class HarnessRunner {
 
     const runImplementWithFailover = async (
       cwd: string,
-      prompt: string
+      prompt: string,
+      options?: {
+        tierOverride?: "standard" | "complex";
+        localEligibleOverride?: boolean;
+        skipWipCommitOnQuota?: boolean;
+        suppressHeadTracking?: boolean;
+        onBeforeWaitQuota?: () => Promise<void>;
+      }
     ): Promise<
       | { kind: "ran"; out: AgentInvocationResult; candidate: ResolvedPoolCandidate }
       | { kind: "outcome"; outcome: HarnessRunOutcome }
     > => {
+      const effectiveTier = options?.tierOverride ?? currentTier;
+      const effectiveLocalEligible = options?.localEligibleOverride ?? localEligible;
       while (true) {
         const sel = this.router.selectForRole({
           role: "implement",
-          tier: currentTier,
-          localEligible,
+          tier: effectiveTier,
+          localEligible: effectiveLocalEligible,
           healthMap: this.quotaManager.getHealthMap()
         });
         if (sel.kind === "blocked") {
+          if (options?.onBeforeWaitQuota) {
+            await options.onBeforeWaitQuota();
+          }
           return { kind: "outcome", outcome: await blockRun(sel.reason) };
         }
         if (sel.kind === "wait_quota") {
+          if (options?.onBeforeWaitQuota) {
+            await options.onBeforeWaitQuota();
+          }
           return {
             kind: "outcome",
-            outcome: await waitQuota(sel.reason, sel.earliestResumeAt, sel.allCloudExhausted)
+            outcome: await waitQuota(
+              sel.reason,
+              sel.earliestResumeAt,
+              sel.allCloudExhausted,
+              { skipWipCommit: options?.skipWipCommitOnQuota }
+            )
           };
         }
 
@@ -714,7 +821,7 @@ export class HarnessRunner {
         if (dirty || committedByAgent || out.exitCode === 0) {
           executorFamilies.add(candidate.family);
         }
-        if (committedByAgent) {
+        if (committedByAgent && !options?.suppressHeadTracking) {
           headCommitSha = headAfter;
         }
 
@@ -737,7 +844,7 @@ export class HarnessRunner {
           const combinedErr = `${out.stderr}\n${out.stdout}`;
           const quotaErr = classifyQuotaError(combinedErr, out.exitCode);
           if (quotaErr.kind === "rate_limit" || quotaErr.kind === "exhausted") {
-            if (dirty) {
+            if (dirty && !options?.skipWipCommitOnQuota) {
               headCommitSha = await commitAll(
                 cwd,
                 "wip(shipqueue): checkpoint before quota wait"
@@ -1276,147 +1383,318 @@ export class HarnessRunner {
         }
       }
 
+      const runPhaseVerifyCmds = async (
+        cwd: string,
+        cmds: readonly string[]
+      ): Promise<
+        | { ok: true }
+        | { ok: false; cmd: string; cmdIndex: number; exitCode: number | null; output: string }
+      > => {
+        if (cmds.length === 0) return { ok: true };
+        return this.buildSemaphore.withPermit(async () => {
+          for (let idx = 0; idx < cmds.length; idx += 1) {
+            const cmd = cmds[idx]!;
+            const res = await runInSandbox({
+              command: "/bin/sh",
+              args: ["-c", cmd],
+              cwd,
+              agentHomeBaseDir: this.config.runner.agent_home,
+              sandboxUser: this.config.runner.sandbox_user,
+              signal: heartbeat.signal,
+              onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
+            });
+            heartbeat.setActivePgid(null);
+            if (res.exitCode !== 0) {
+              return {
+                ok: false as const,
+                cmd,
+                cmdIndex: idx,
+                exitCode: res.exitCode,
+                output: `${res.stdout}\n${res.stderr}`.trim()
+              };
+            }
+          }
+          return { ok: true as const };
+        }, heartbeat.signal);
+      };
+
+      const checkAndDeferScopeBreach = async (
+        cwd: string,
+        rollbackHeadSha: string,
+        rollbackBaseTrunkSha: string
+      ): Promise<HarnessRunOutcome | null> => {
+        if (!this.apiClient.checkScope || auditScopeFiles.length === 0) {
+          return null;
+        }
+        const [diffFiles, wtFiles] = await Promise.all([
+          getDiffFiles(cwd, projectCfg.base_ref),
+          getWorkingTreeChangedFiles(cwd)
+        ]);
+        const sharedSet = new Set(
+          (projectCfg.shared_merge_files ?? [])
+            .map((f) => normalizeRelPath(f).normalized)
+            .filter(Boolean)
+        );
+        const reservedSet = new Set(
+          auditScopeFiles.map((f) => normalizeRelPath(f).normalized).filter(Boolean)
+        );
+        const allChangedSet = new Set<string>();
+        let hasOutOfScope = false;
+        for (const raw of [...diffFiles, ...wtFiles]) {
+          const norm = normalizeRelPath(raw).normalized;
+          if (!norm) continue;
+          allChangedSet.add(norm);
+          if (!sharedSet.has(norm) && !reservedSet.has(norm)) {
+            hasOutOfScope = true;
+          }
+        }
+        if (!hasOutOfScope) return null;
+
+        const checkRes = await this.apiClient.checkScope({
+          run_id: claimed.run.id,
+          changed_files: Array.from(allChangedSet).sort(),
+          shared_merge_files: projectCfg.shared_merge_files
+        });
+        if (!checkRes.conflict) {
+          const mergedScope =
+            checkRes.merged_scope_files.length > 0
+              ? checkRes.merged_scope_files
+              : Array.from(
+                  new Set([
+                    ...reservedSet,
+                    ...Array.from(allChangedSet).filter((f) => !sharedSet.has(f))
+                  ])
+                ).sort();
+          auditScopeFiles = mergedScope;
+          await this.apiClient.transition({
+            run_id: claimed.run.id,
+            to_status: currentStatus,
+            head_commit_sha: headCommitSha,
+            base_trunk_sha: baseTrunkSha,
+            scope_files_json: mergedScope,
+            executor_families_json: Array.from(executorFamilies),
+            tier: currentTier,
+            local_eligible: localEligible
+          });
+          return null;
+        }
+
+        // Fail-closed: revert uncommitted & committed conflicting phase step back to consistent (rollbackHeadSha, rollbackBaseTrunkSha)
+        await runGit(cwd, ["reset", "--hard", rollbackHeadSha]);
+        await runGit(cwd, ["clean", "-fd"]);
+        headCommitSha = rollbackHeadSha;
+        baseTrunkSha = rollbackBaseTrunkSha;
+
+        const mergedScope =
+          checkRes.merged_scope_files.length > 0
+            ? checkRes.merged_scope_files
+            : Array.from(new Set([...reservedSet, ...checkRes.conflicting_files])).sort();
+        auditScopeFiles = mergedScope;
+
+        const reason = `SCOPE_BREACH_DEFERRED: out-of-scope file(s) ${checkRes.conflicting_files.join(", ")} conflict with active peer run(s)`;
+        await this.emitEvent(claimed, "scope.breach.deferred", reason, "warn", {
+          conflicting_files: checkRes.conflicting_files,
+          conflicting_run_ids: checkRes.conflicting_run_ids,
+          out_of_scope_files: checkRes.out_of_scope_files,
+          merged_scope_files: mergedScope,
+          reverted_to_sha: rollbackHeadSha,
+          reverted_base_trunk_sha: rollbackBaseTrunkSha
+        });
+        await this.apiClient.transition({
+          run_id: claimed.run.id,
+          to_status: "WAITING_SCOPE",
+          head_commit_sha: rollbackHeadSha,
+          base_trunk_sha: rollbackBaseTrunkSha,
+          scope_files_json: mergedScope,
+          executor_families_json: Array.from(executorFamilies),
+          tier: currentTier,
+          local_eligible: localEligible,
+          reason
+        });
+        return {
+          claimed: true,
+          runId: claimed.run.id,
+          status: "WAITING_SCOPE",
+          reason,
+          headCommitSha: rollbackHeadSha,
+          baseTrunkSha: rollbackBaseTrunkSha
+        };
+      };
+
+      const syncRebaseIfBaseMoved = async (): Promise<
+        { ok: true; rebased: boolean } | { ok: false; outcome: HarnessRunOutcome }
+      > => {
+        const preSyncBaseTrunkSha = baseTrunkSha;
+        const preSyncHeadSha = await getHeadSha(worktreePath!);
+        const conflictStart = Date.now();
+        const verifyCmdsForConflict =
+          projectCfg.phase_verify_cmds.length > 0
+            ? projectCfg.phase_verify_cmds
+            : projectCfg.verify_cmds;
+
+        const syncRes = await syncOrResolveOntoBase<HarnessRunOutcome>({
+          worktreePath: worktreePath!,
+          repoPath: projectCfg.repo_path,
+          baseRef: projectCfg.base_ref,
+          hasRemote: projectCfg.has_remote,
+          currentBaseTrunkSha: baseTrunkSha,
+          sharedMergeFiles: projectCfg.shared_merge_files ?? [],
+          sharedMergeRegenerateCmds: projectCfg.shared_merge_regenerate_cmds ?? [],
+          verifyCmds: verifyCmdsForConflict,
+          maxFixAttempts: this.config.runner.max_fix_attempts,
+          autoResolveConflicts: projectCfg.auto_resolve_conflicts ?? true,
+          packageKey: claimed.package.key,
+          packageTitle: claimed.package.title,
+          agentHomeBaseDir: this.config.runner.agent_home,
+          sandboxUser: this.config.runner.sandbox_user,
+          buildSemaphore: this.buildSemaphore,
+          redactor: this.redactor,
+          signal: heartbeat.signal,
+          onSpawn: (pgid) => heartbeat.setActivePgid(pgid),
+          onClearSpawn: () => heartbeat.setActivePgid(null),
+          eventPrefix: "git",
+          emitEvent: async (eventType, message, level, payload) => {
+            await this.emitEvent(claimed, eventType, message, level, payload);
+          },
+          runImplement: async ({ prompt }) => {
+            const budgetHit = isBudgetExceeded(conflictStart);
+            if (budgetHit) {
+              await abortMergeIfInProgress(worktreePath!);
+              await runGit(worktreePath!, ["reset", "--hard", preSyncHeadSha]);
+              await runGit(worktreePath!, ["clean", "-fd"]);
+              headCommitSha = preSyncHeadSha;
+              return {
+                kind: "aborted_outcome",
+                outcome: await pauseBudget(budgetHit)
+              };
+            }
+            const fullPrompt = [
+              prompt,
+              workflowContext
+                ? `Repository context:\n${this.redactor.redactString(workflowContext)}`
+                : "",
+              ownerDecisionsContext
+            ]
+              .filter(Boolean)
+              .join("\n\n");
+
+            const execRun = await runImplementWithFailover(worktreePath!, fullPrompt, {
+              tierOverride: "complex",
+              localEligibleOverride: false,
+              skipWipCommitOnQuota: true,
+              suppressHeadTracking: true,
+              onBeforeWaitQuota: async () => {
+                await abortMergeIfInProgress(worktreePath!);
+                await runGit(worktreePath!, ["reset", "--hard", preSyncHeadSha]);
+                await runGit(worktreePath!, ["clean", "-fd"]);
+                headCommitSha = preSyncHeadSha;
+              }
+            });
+            if (execRun.kind === "outcome") {
+              return { kind: "aborted_outcome", outcome: execRun.outcome };
+            }
+            return {
+              kind: "ran",
+              exitCode: execRun.out.exitCode,
+              stderr: `${execRun.out.stderr}\n${execRun.out.stdout}`.trim(),
+              model: execRun.candidate.model,
+              family: execRun.candidate.family
+            };
+          },
+          validateResolvedTree: async ({
+            worktreePath: resolvedWt,
+            preMergeHeadSha
+          }): Promise<ConflictTreeValidationResult<HarnessRunOutcome>> => {
+            const allowlistErr = await enforceSelfImproveAllowlist(resolvedWt, {
+              allowEmpty: false
+            });
+            if (allowlistErr) {
+              return { ok: false, kind: "aborted_outcome", outcome: allowlistErr };
+            }
+            const scopeErr = await checkAndDeferScopeBreach(
+              resolvedWt,
+              preMergeHeadSha,
+              preSyncBaseTrunkSha ?? ""
+            );
+            if (scopeErr) {
+              return { ok: false, kind: "aborted_outcome", outcome: scopeErr };
+            }
+            const curHead = await getHeadSha(resolvedWt);
+            const changed = await getDiffFiles(resolvedWt, projectCfg.base_ref);
+            const touchedProtected = matchProtectedPaths(changed, projectCfg.protected_paths);
+            if (
+              touchedProtected.length > 0 &&
+              claimed.approved_protected_commit_sha !== curHead
+            ) {
+              return {
+                ok: false,
+                kind: "conflict_blocked",
+                code: "PROTECTED_PATHS_MODIFIED",
+                reason: `PROTECTED_PATHS_MODIFIED during conflict resolution: ${touchedProtected.join(", ")}`
+              };
+            }
+            return { ok: true };
+          }
+        });
+
+        if (!syncRes.ok) {
+          if (syncRes.kind === "aborted_outcome") {
+            return { ok: false, outcome: syncRes.outcome };
+          }
+          if (syncRes.kind === "regen_failed") {
+            return { ok: false, outcome: await blockRun(syncRes.reason) };
+          }
+          headCommitSha = syncRes.headCommitSha;
+          await this.apiClient.transition({
+            run_id: claimed.run.id,
+            to_status: "CONFLICT_BLOCKED",
+            head_commit_sha: headCommitSha,
+            base_trunk_sha: baseTrunkSha,
+            conflict_base_sha: syncRes.latestBaseSha,
+            executor_families_json: Array.from(executorFamilies),
+            reason: syncRes.failureReason
+          });
+          return {
+            ok: false,
+            outcome: {
+              claimed: true,
+              runId: claimed.run.id,
+              status: "CONFLICT_BLOCKED",
+              reason: syncRes.failureReason
+            }
+          };
+        }
+
+        baseTrunkSha = syncRes.baseTrunkSha;
+        headCommitSha = syncRes.headCommitSha;
+        for (const fam of syncRes.addedExecutorFamilies) {
+          executorFamilies.add(fam);
+        }
+        if (syncRes.method === "ai_merge") {
+          currentTier = "complex";
+          localEligible = false;
+        }
+        if (syncRes.synced) {
+          await this.apiClient.transition({
+            run_id: claimed.run.id,
+            to_status: currentStatus,
+            head_commit_sha: headCommitSha,
+            base_trunk_sha: baseTrunkSha,
+            executor_families_json: Array.from(executorFamilies),
+            tier: currentTier,
+            local_eligible: localEligible
+          });
+        }
+        return {
+          ok: true,
+          rebased: syncRes.method !== "none"
+        };
+      };
+
       // ================================================================
       // STAGE 2: EXECUTING (plan mode OR revision mode)
       // ================================================================
       if (currentStatus === "EXECUTING") {
-        const runPhaseVerifyCmds = async (
-          cwd: string,
-          cmds: readonly string[]
-        ): Promise<
-          | { ok: true }
-          | { ok: false; cmd: string; cmdIndex: number; exitCode: number | null; output: string }
-        > => {
-          if (cmds.length === 0) return { ok: true };
-          return this.buildSemaphore.withPermit(async () => {
-            for (let idx = 0; idx < cmds.length; idx += 1) {
-              const cmd = cmds[idx]!;
-              const res = await runInSandbox({
-                command: "/bin/sh",
-                args: ["-c", cmd],
-                cwd,
-                agentHomeBaseDir: this.config.runner.agent_home,
-                sandboxUser: this.config.runner.sandbox_user,
-                signal: heartbeat.signal,
-                onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
-              });
-              heartbeat.setActivePgid(null);
-              if (res.exitCode !== 0) {
-                return {
-                  ok: false as const,
-                  cmd,
-                  cmdIndex: idx,
-                  exitCode: res.exitCode,
-                  output: `${res.stdout}\n${res.stderr}`.trim()
-                };
-              }
-            }
-            return { ok: true as const };
-          }, heartbeat.signal);
-        };
-
-        const checkAndDeferScopeBreach = async (
-          cwd: string,
-          rollbackHeadSha: string,
-          rollbackBaseTrunkSha: string
-        ): Promise<HarnessRunOutcome | null> => {
-          if (!this.apiClient.checkScope || auditScopeFiles.length === 0) {
-            return null;
-          }
-          const [diffFiles, wtFiles] = await Promise.all([
-            getDiffFiles(cwd, projectCfg.base_ref),
-            getWorkingTreeChangedFiles(cwd)
-          ]);
-          const sharedSet = new Set(
-            (projectCfg.shared_merge_files ?? [])
-              .map((f) => normalizeRelPath(f).normalized)
-              .filter(Boolean)
-          );
-          const reservedSet = new Set(
-            auditScopeFiles.map((f) => normalizeRelPath(f).normalized).filter(Boolean)
-          );
-          const allChangedSet = new Set<string>();
-          let hasOutOfScope = false;
-          for (const raw of [...diffFiles, ...wtFiles]) {
-            const norm = normalizeRelPath(raw).normalized;
-            if (!norm) continue;
-            allChangedSet.add(norm);
-            if (!sharedSet.has(norm) && !reservedSet.has(norm)) {
-              hasOutOfScope = true;
-            }
-          }
-          if (!hasOutOfScope) return null;
-
-          const checkRes = await this.apiClient.checkScope({
-            run_id: claimed.run.id,
-            changed_files: Array.from(allChangedSet).sort(),
-            shared_merge_files: projectCfg.shared_merge_files
-          });
-          if (!checkRes.conflict) {
-            const mergedScope =
-              checkRes.merged_scope_files.length > 0
-                ? checkRes.merged_scope_files
-                : Array.from(
-                    new Set([
-                      ...reservedSet,
-                      ...Array.from(allChangedSet).filter((f) => !sharedSet.has(f))
-                    ])
-                  ).sort();
-            auditScopeFiles = mergedScope;
-            await this.apiClient.transition({
-              run_id: claimed.run.id,
-              to_status: currentStatus,
-              head_commit_sha: headCommitSha,
-              base_trunk_sha: baseTrunkSha,
-              scope_files_json: mergedScope,
-              executor_families_json: Array.from(executorFamilies),
-              tier: currentTier,
-              local_eligible: localEligible
-            });
-            return null;
-          }
-
-          // Fail-closed: revert uncommitted & committed conflicting phase step back to consistent (rollbackHeadSha, rollbackBaseTrunkSha)
-          await runGit(cwd, ["reset", "--hard", rollbackHeadSha]);
-          await runGit(cwd, ["clean", "-fd"]);
-          headCommitSha = rollbackHeadSha;
-          baseTrunkSha = rollbackBaseTrunkSha;
-
-          const mergedScope =
-            checkRes.merged_scope_files.length > 0
-              ? checkRes.merged_scope_files
-              : Array.from(new Set([...reservedSet, ...checkRes.conflicting_files])).sort();
-          auditScopeFiles = mergedScope;
-
-          const reason = `SCOPE_BREACH_DEFERRED: out-of-scope file(s) ${checkRes.conflicting_files.join(", ")} conflict with active peer run(s)`;
-          await this.emitEvent(claimed, "scope.breach.deferred", reason, "warn", {
-            conflicting_files: checkRes.conflicting_files,
-            conflicting_run_ids: checkRes.conflicting_run_ids,
-            out_of_scope_files: checkRes.out_of_scope_files,
-            merged_scope_files: mergedScope,
-            reverted_to_sha: rollbackHeadSha,
-            reverted_base_trunk_sha: rollbackBaseTrunkSha
-          });
-          await this.apiClient.transition({
-            run_id: claimed.run.id,
-            to_status: "WAITING_SCOPE",
-            head_commit_sha: rollbackHeadSha,
-            base_trunk_sha: rollbackBaseTrunkSha,
-            scope_files_json: mergedScope,
-            executor_families_json: Array.from(executorFamilies),
-            tier: currentTier,
-            local_eligible: localEligible,
-            reason
-          });
-          return {
-            claimed: true,
-            runId: claimed.run.id,
-            status: "WAITING_SCOPE",
-            reason,
-            headCommitSha: rollbackHeadSha,
-            baseTrunkSha: rollbackBaseTrunkSha
-          };
-        };
 
         const runReadOnlyReview = async (
           wtDir: string,
@@ -1486,91 +1764,7 @@ export class HarnessRunner {
           };
         };
 
-        const syncRebaseIfBaseMoved = async (): Promise<
-          { ok: true; rebased: boolean } | { ok: false; outcome: HarnessRunOutcome }
-        > => {
-          const latestBaseSha = await getRefSha(projectCfg.repo_path, projectCfg.base_ref);
-          const baseNotAncestor = !(await isAncestor(worktreePath!, latestBaseSha, "HEAD"));
-          if (latestBaseSha !== baseTrunkSha || baseNotAncestor) {
-            // Only auto-resolve shared_merge_files via --ours when regenerate cmds are configured;
-            // otherwise fail-closed to CONFLICT_BLOCKED so branch edits are never silently dropped.
-            const autoResolveSharedFiles =
-              (projectCfg.shared_merge_regenerate_cmds?.length ?? 0) > 0
-                ? projectCfg.shared_merge_files
-                : undefined;
-            const rebased = await rebaseOntoBase(worktreePath!, projectCfg.base_ref, {
-              sharedMergeFiles: autoResolveSharedFiles
-            });
-            if (!rebased.ok) {
-              await this.emitEvent(
-                claimed,
-                "git.rebase.conflict",
-                `Rebase conflict onto ${projectCfg.base_ref}`,
-                "error",
-                { stderr: rebased.stderr }
-              );
-              await this.apiClient.transition({
-                run_id: claimed.run.id,
-                to_status: "CONFLICT_BLOCKED",
-                head_commit_sha: headCommitSha,
-                base_trunk_sha: baseTrunkSha,
-                executor_families_json: Array.from(executorFamilies),
-                reason: "REBASE_CONFLICT"
-              });
-              return {
-                ok: false,
-                outcome: {
-                  claimed: true,
-                  runId: claimed.run.id,
-                  status: "CONFLICT_BLOCKED",
-                  reason: "REBASE_CONFLICT"
-                }
-              };
-            }
-            baseTrunkSha = latestBaseSha;
-            headCommitSha = rebased.headSha;
-
-            if (
-              rebased.resolvedSharedMergeFiles.length > 0 &&
-              (projectCfg.shared_merge_regenerate_cmds?.length ?? 0) > 0
-            ) {
-              const regen = await regenerateSharedMergeFiles({
-                worktreePath: worktreePath!,
-                cmds: projectCfg.shared_merge_regenerate_cmds ?? [],
-                resolvedSharedMergeFiles: rebased.resolvedSharedMergeFiles,
-                agentHomeBaseDir: this.config.runner.agent_home,
-                sandboxUser: this.config.runner.sandbox_user,
-                buildSemaphore: this.buildSemaphore,
-                redactor: this.redactor,
-                signal: heartbeat.signal,
-                onSpawn: (pgid) => heartbeat.setActivePgid(pgid),
-                onClearSpawn: () => heartbeat.setActivePgid(null),
-                extraEnv: {
-                  SHIPQUEUE_PACKAGE_KEY: claimed.package.key,
-                  SHIPQUEUE_PACKAGE_TITLE: claimed.package.title
-                }
-              });
-              if (!regen.ok) {
-                return { ok: false, outcome: await blockRun(regen.reason) };
-              }
-              headCommitSha = regen.headSha;
-              await this.emitEvent(
-                claimed,
-                "git.shared_merge.regenerated",
-                `Regenerated shared merge file(s) after rebase: ${rebased.resolvedSharedMergeFiles.join(", ")}`,
-                "info",
-                {
-                  resolved_shared_merge_files: rebased.resolvedSharedMergeFiles,
-                  head_commit_sha: headCommitSha
-                }
-              );
-            }
-            return { ok: true, rebased: true };
-          }
-          return { ok: true, rebased: false };
-        };
-
-        // Check scope_files drift against base_ref since AUDITING before starting work
+        // Record scope_files drift against base_ref since AUDITING and let syncRebaseIfBaseMoved auto-rebase/merge
         if (auditTrunkShaForDrift && auditScopeFiles.length > 0) {
           const latestBaseSha = await getRefSha(projectCfg.repo_path, projectCfg.base_ref);
           let driftBaseSha: string | null = auditTrunkShaForDrift;
@@ -1602,31 +1796,22 @@ export class HarnessRunner {
               normalizedScope.has(normalizeRelPath(f).normalized)
             );
             if (drifted.length > 0) {
-              const reason = `SCOPE_FILES_DRIFT: ${drifted.join(", ")} changed on ${projectCfg.base_ref} after audit`;
-              await this.emitEvent(claimed, "git.scope_drift.conflict", reason, "error", {
-                drifted_files: drifted,
-                audit_trunk_sha: driftBaseSha,
-                latest_base_sha: latestBaseSha
-              });
-              await this.apiClient.transition({
-                run_id: claimed.run.id,
-                to_status: "CONFLICT_BLOCKED",
-                head_commit_sha: headCommitSha,
-                base_trunk_sha: baseTrunkSha,
-                executor_families_json: Array.from(executorFamilies),
-                reason
-              });
-              return {
-                claimed: true,
-                runId: claimed.run.id,
-                status: "CONFLICT_BLOCKED",
-                reason
-              };
+              await this.emitEvent(
+                claimed,
+                "git.scope_drift.detected",
+                `Detected ${drifted.length} scoped file(s) updated on ${projectCfg.base_ref} since audit; syncing automatically`,
+                "info",
+                {
+                  drifted_files: drifted,
+                  audit_trunk_sha: driftBaseSha,
+                  latest_base_sha: latestBaseSha
+                }
+              );
             }
           }
         }
 
-        // Check rebase before starting work
+        // Sync or auto-resolve branch onto latest base_ref before starting work
         const preRebase = await syncRebaseIfBaseMoved();
         if (!preRebase.ok) return preRebase.outcome;
 
@@ -2065,6 +2250,9 @@ export class HarnessRunner {
       // STAGE 3: VERIFYING (self-improve allowlist + protected_paths gate BEFORE verify_cmds/STAGING + sandboxed verify_cmds)
       // ================================================================
       if (currentStatus === "VERIFYING") {
+        const verifySync = await syncRebaseIfBaseMoved();
+        if (!verifySync.ok) return verifySync.outcome;
+
         const allowlistAtVerify = await enforceSelfImproveAllowlist(worktreePath, {
           allowEmpty: false
         });

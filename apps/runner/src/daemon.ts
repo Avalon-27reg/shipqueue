@@ -1388,6 +1388,7 @@ export class ShipQueueDaemon {
         return setupFailedOutcome;
       }
 
+      const shipSignal = linkSignals(signal, heartbeat.signal);
       const shipRes = await executeShipFlow({
         apiClient: this.apiClient,
         prodAdapter: this.prodAdapter,
@@ -1403,12 +1404,18 @@ export class ShipQueueDaemon {
         sandboxUser: this.config.runner.sandbox_user,
         redactor: this.redactor,
         drainingTimeoutMin: this.config.self_improve?.draining_timeout_min,
-        signal: linkSignals(signal, heartbeat.signal),
+        signal: shipSignal,
         postShipSignal: signal,
         onSpawn: (pgid) => heartbeat.setActivePgid(pgid),
         beforeLeaseRelease: () => heartbeat.stopAndWait(),
         runnerBootId: this.bootId,
-        apiBaseUrl: this.config.api.base_url
+        apiBaseUrl: this.config.api.base_url,
+        conflictResolver: this.harness.createShipConflictResolver({
+          worktreePath,
+          signal: shipSignal,
+          onSpawn: (pgid) => heartbeat.setActivePgid(pgid),
+          onClearSpawn: () => heartbeat.setActivePgid(null)
+        })
       });
 
       await this.notifyShipOutcome(claimed, shipRes);

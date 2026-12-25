@@ -172,6 +172,7 @@ export interface TransitionRequest {
   tier?: "standard" | "complex";
   local_eligible?: boolean;
   release_lease?: boolean;
+  conflict_base_sha?: string | null;
   phase?: {
     phase_index: number;
     title: string;

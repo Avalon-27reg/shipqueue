@@ -1,7 +1,9 @@
 import os from "node:os";
 import path from "node:path";
 import {
+  checkSelfImproveAllowlist,
   classifySqlMigrations,
+  isSelfImprovePackage,
   type MultiMigrationClassification,
   type PublicPackageDto,
   type PublicProjectDto,
@@ -11,14 +13,16 @@ import type { ProjectConfig } from "../config.js";
 import type { RunnerApiClient } from "../engine/api-client.js";
 import type { BuildSemaphore } from "../engine/build-semaphore.js";
 import {
+  syncOrResolveOntoBase,
+  type ConflictTreeValidationResult
+} from "../engine/conflict-resolver.js";
+import {
   getRefSha,
   isAncestor,
   parseGitDiffRawZ,
-  rebaseOntoBase,
   runGit
 } from "../engine/git.js";
-import { regenerateSharedMergeFiles } from "../engine/shared-merge.js";
-import { resolveSafeRepoFile } from "../security/protected-paths.js";
+import { matchProtectedPaths, resolveSafeRepoFile } from "../security/protected-paths.js";
 import { SecretRedactor } from "../security/redactor.js";
 import {
   createStepOutputFile,
@@ -615,6 +619,28 @@ export interface ExecuteShipFlowInput {
   beforePostShipHook?: () => Promise<void>;
   runnerBootId?: string | null;
   apiBaseUrl?: string;
+  conflictResolver?: ShipConflictResolver;
+}
+
+export interface ShipConflictResolver {
+  maxFixAttempts: number;
+  runImplement: (input: {
+    prompt: string;
+    attempt: number;
+  }) => Promise<
+    | {
+        kind: "ran";
+        exitCode: number | null;
+        stderr: string;
+        model: string;
+        family: string;
+      }
+    | {
+        kind: "aborted_outcome";
+        outcome: "wait_quota" | "blocked";
+        reason: string;
+      }
+  >;
 }
 
 export type ExecuteShipFlowResult =
@@ -697,64 +723,134 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
   const baseNotAncestor = !(await isAncestor(input.worktreePath, latestBaseSha, "HEAD"));
 
   if (baseMoved || baseNotAncestor) {
-    // Only auto-resolve shared_merge_files via --ours when regenerate cmds are configured;
-    // otherwise fail-closed to CONFLICT_BLOCKED so branch edits are never silently dropped.
-    const autoResolveSharedFiles =
-      (input.projectConfig.shared_merge_regenerate_cmds?.length ?? 0) > 0
-        ? input.projectConfig.shared_merge_files
-        : undefined;
-    const rebased = await rebaseOntoBase(input.worktreePath, input.projectConfig.base_ref, {
-      sharedMergeFiles: autoResolveSharedFiles
-    });
-    if (!rebased.ok) {
-      const safeStderr = redactor.redactString(rebased.stderr);
-      await input.apiClient.appendEvent({
-        run_id: input.run.id,
-        project_id: input.project.id,
-        event_type: "ship.rebase.conflict",
-        level: "error",
-        message: `Rebase conflict onto ${input.projectConfig.base_ref} during ship`,
-        payload_json: { latest_base_sha: latestBaseSha, stderr: safeStderr }
-      });
-      await input.beforeLeaseRelease?.();
-      await input.apiClient.transition({
-        run_id: input.run.id,
-        to_status: "CONFLICT_BLOCKED",
-        head_commit_sha: input.run.head_commit_sha,
-        base_trunk_sha: input.run.base_trunk_sha,
-        reason: "REBASE_CONFLICT_ON_SHIP"
-      });
-      return {
-        outcome: "conflict_blocked",
-        status: "CONFLICT_BLOCKED",
-        latestBaseSha,
-        headCommitSha: input.run.head_commit_sha,
-        stderr: safeStderr
-      };
-    }
+    const isSelfImprove = isSelfImprovePackage(input.project.slug, input.pkg.key);
+    const verifyCmdsForConflict =
+      input.projectConfig.phase_verify_cmds.length > 0
+        ? input.projectConfig.phase_verify_cmds
+        : input.projectConfig.verify_cmds;
 
-    let finalRebasedSha = rebased.headSha;
-    if (
-      rebased.resolvedSharedMergeFiles.length > 0 &&
-      (input.projectConfig.shared_merge_regenerate_cmds?.length ?? 0) > 0
-    ) {
-      const regen = await regenerateSharedMergeFiles({
-        worktreePath: input.worktreePath,
-        cmds: input.projectConfig.shared_merge_regenerate_cmds ?? [],
-        resolvedSharedMergeFiles: rebased.resolvedSharedMergeFiles,
-        agentHomeBaseDir: input.agentHomeBaseDir ?? os.tmpdir(),
-        sandboxUser: input.sandboxUser,
-        buildSemaphore: input.buildSemaphore,
-        redactor,
-        signal: input.signal,
-        onSpawn: input.onSpawn,
-        extraEnv: {
-          SHIPQUEUE_PACKAGE_KEY: input.pkg.key,
-          SHIPQUEUE_PACKAGE_TITLE: input.pkg.title
+    const syncRes = await syncOrResolveOntoBase<{
+      outcome: "wait_quota" | "blocked";
+      reason: string;
+    }>({
+      worktreePath: input.worktreePath,
+      repoPath: input.projectConfig.repo_path,
+      baseRef: input.projectConfig.base_ref,
+      hasRemote: false,
+      currentBaseTrunkSha: input.run.base_trunk_sha,
+      sharedMergeFiles: input.projectConfig.shared_merge_files ?? [],
+      sharedMergeRegenerateCmds: input.projectConfig.shared_merge_regenerate_cmds ?? [],
+      verifyCmds: verifyCmdsForConflict,
+      maxFixAttempts: input.conflictResolver?.maxFixAttempts ?? 3,
+      autoResolveConflicts: Boolean(
+        input.conflictResolver && (input.projectConfig.auto_resolve_conflicts ?? true)
+      ),
+      packageKey: input.pkg.key,
+      packageTitle: input.pkg.title,
+      agentHomeBaseDir: input.agentHomeBaseDir ?? os.tmpdir(),
+      sandboxUser: input.sandboxUser,
+      buildSemaphore: input.buildSemaphore,
+      redactor,
+      signal: input.signal,
+      onSpawn: input.onSpawn,
+      eventPrefix: "ship",
+      emitEvent: async (eventType, message, level, payload) => {
+        await input.apiClient.appendEvent({
+          run_id: input.run.id,
+          project_id: input.project.id,
+          event_type: eventType,
+          level,
+          message,
+          payload_json: payload ? redactor.redactValue(payload) : null
+        });
+      },
+      runImplement: input.conflictResolver
+        ? async ({ prompt, attempt }) => {
+            const res = await input.conflictResolver!.runImplement({ prompt, attempt });
+            if (res.kind === "aborted_outcome") {
+              return {
+                kind: "aborted_outcome",
+                outcome: { outcome: res.outcome, reason: res.reason }
+              };
+            }
+            return res;
+          }
+        : undefined,
+      validateResolvedTree: async ({
+        worktreePath
+      }): Promise<
+        ConflictTreeValidationResult<{ outcome: "wait_quota" | "blocked"; reason: string }>
+      > => {
+        const diffRes = await runGit(worktreePath, [
+          "diff",
+          "-z",
+          "--raw",
+          "--no-abbrev",
+          "--no-renames",
+          `${input.projectConfig.base_ref}...HEAD`,
+          "--"
+        ]);
+        const entries = parseGitDiffRawZ(diffRes.stdout).map((rec) => ({
+          status: rec.status,
+          path: rec.path,
+          mode: rec.status === "D" ? rec.oldMode : rec.newMode
+        }));
+        if (isSelfImprove) {
+          const check = checkSelfImproveAllowlist(entries);
+          if (!check.ok) {
+            return {
+              ok: false,
+              kind: "conflict_blocked",
+              code: "SELF_IMPROVE_OUT_OF_ALLOWLIST",
+              reason: `SELF_IMPROVE_OUT_OF_ALLOWLIST: ${check.violations.join(", ")}`
+            };
+          }
         }
-      });
-      if (!regen.ok) {
-        const safeReason = redactor.redactString(regen.reason);
+        const changedPaths = entries.map((e) => e.path);
+        const touchedProtected = matchProtectedPaths(
+          changedPaths,
+          input.projectConfig.protected_paths
+        );
+        if (touchedProtected.length > 0) {
+          return {
+            ok: false,
+            kind: "conflict_blocked",
+            code: "PROTECTED_PATHS_MODIFIED",
+            reason: `PROTECTED_PATHS_MODIFIED during ship conflict resolution: ${touchedProtected.join(", ")}`
+          };
+        }
+        return { ok: true };
+      }
+    });
+
+    if (!syncRes.ok) {
+      if (syncRes.kind === "aborted_outcome" && syncRes.outcome.outcome === "wait_quota") {
+        // Release shipping lock into VERIFYING so HarnessRunner handles quota wait & post-recovery merge
+        await input.apiClient.appendEvent({
+          run_id: input.run.id,
+          project_id: input.project.id,
+          event_type: "ship.conflict.deferred_to_verifying",
+          level: "warn",
+          message: `Deferred ship conflict resolution to VERIFYING due to provider quota wait: ${redactor.redactString(syncRes.outcome.reason)}`
+        });
+        await input.beforeLeaseRelease?.();
+        await input.apiClient.transition({
+          run_id: input.run.id,
+          to_status: "VERIFYING",
+          head_commit_sha: input.run.head_commit_sha,
+          base_trunk_sha: input.run.base_trunk_sha,
+          reason: "SHIP_CONFLICT_QUOTA_DEFERRED"
+        });
+        return {
+          outcome: "rebased_needs_reverify",
+          status: "VERIFYING",
+          newHeadCommitSha: input.run.head_commit_sha ?? "",
+          newBaseTrunkSha: input.run.base_trunk_sha ?? latestBaseSha
+        };
+      }
+
+      if (syncRes.kind === "regen_failed") {
+        const safeReason = redactor.redactString(syncRes.reason);
         await input.apiClient.appendEvent({
           run_id: input.run.id,
           project_id: input.project.id,
@@ -766,39 +862,60 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
         await input.apiClient.transition({
           run_id: input.run.id,
           to_status: "CONFLICT_BLOCKED",
-          head_commit_sha: finalRebasedSha,
-          base_trunk_sha: latestBaseSha,
+          head_commit_sha: syncRes.headCommitSha,
+          base_trunk_sha: syncRes.latestBaseSha,
+          conflict_base_sha: syncRes.latestBaseSha,
           reason: safeReason
         });
         return {
           outcome: "conflict_blocked",
           status: "CONFLICT_BLOCKED",
-          latestBaseSha,
-          headCommitSha: finalRebasedSha,
+          latestBaseSha: syncRes.latestBaseSha,
+          headCommitSha: syncRes.headCommitSha,
           stderr: safeReason
         };
       }
-      finalRebasedSha = regen.headSha;
-      await input.apiClient.appendEvent({
+
+      const safeStderr =
+        syncRes.kind === "conflict_blocked"
+          ? redactor.redactString(syncRes.stderr)
+          : redactor.redactString(syncRes.outcome.reason);
+      const conflictHead =
+        syncRes.kind === "conflict_blocked" ? syncRes.headCommitSha : input.run.head_commit_sha;
+      await input.beforeLeaseRelease?.();
+      await input.apiClient.transition({
         run_id: input.run.id,
-        project_id: input.project.id,
-        event_type: "ship.shared_merge.regenerated",
-        level: "info",
-        message: `Regenerated shared merge file(s) after ship rebase: ${rebased.resolvedSharedMergeFiles.join(", ")}`,
-        payload_json: {
-          resolved_shared_merge_files: rebased.resolvedSharedMergeFiles,
-          new_head_sha: finalRebasedSha
-        }
+        to_status: "CONFLICT_BLOCKED",
+        head_commit_sha: conflictHead,
+        base_trunk_sha: input.run.base_trunk_sha,
+        conflict_base_sha: latestBaseSha,
+        reason: "REBASE_CONFLICT_ON_SHIP"
       });
+      return {
+        outcome: "conflict_blocked",
+        status: "CONFLICT_BLOCKED",
+        latestBaseSha,
+        headCommitSha: conflictHead,
+        stderr: safeStderr
+      };
     }
+
+    const finalRebasedSha = syncRes.headCommitSha;
+    const mergedExecutorFamilies = Array.from(
+      new Set([
+        ...(input.run.executor_families_json ?? []),
+        ...syncRes.addedExecutorFamilies
+      ])
+    );
 
     await input.apiClient.appendEvent({
       run_id: input.run.id,
       project_id: input.project.id,
       event_type: "ship.rebased.reverify_required",
       level: "warn",
-      message: `Trunk ${input.projectConfig.base_ref} moved; clean rebase requires re-running VERIFYING/PREMERGE/STAGING`,
+      message: `Trunk ${input.projectConfig.base_ref} moved; synced (${syncRes.method}) and returning to VERIFYING/PREMERGE/STAGING`,
       payload_json: {
+        method: syncRes.method,
         previous_base_sha: input.run.base_trunk_sha,
         new_base_sha: latestBaseSha,
         new_head_sha: finalRebasedSha
@@ -810,6 +927,9 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
       to_status: "VERIFYING",
       head_commit_sha: finalRebasedSha,
       base_trunk_sha: latestBaseSha,
+      ...(mergedExecutorFamilies.length > 0
+        ? { executor_families_json: mergedExecutorFamilies }
+        : {}),
       reason: "REBASED_NEEDS_REVERIFY"
     });
     return {

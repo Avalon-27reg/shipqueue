@@ -179,6 +179,7 @@ export const projectConfigSchema = z
     verify_cmds: z.array(z.string().trim().min(1)).default([]),
     shared_merge_files: z.array(z.string().trim().min(1)).default([]),
     shared_merge_regenerate_cmds: z.array(z.string().trim().min(1)).default([]),
+    auto_resolve_conflicts: z.boolean().optional(),
     trusted_scripts: trustedScriptsSchema.optional()
   })
   .strict();

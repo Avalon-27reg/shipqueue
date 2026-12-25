@@ -153,6 +153,7 @@ projects:
       - "docs/release-notes.md"
     shared_merge_regenerate_cmds:
       - "pnpm install --lockfile-only"
+    auto_resolve_conflicts: true
     trusted_scripts:
       stage_cmd: "$HOME/.config/shipqueue/adapters/acme-stage.sh"
       stage_cmd_sha256: "replace-with-64-char-hex-sha256-of-trusted-script"

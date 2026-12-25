@@ -675,3 +675,167 @@ export async function rebaseOntoBase(
     stderr: `rebase exceeded maxSteps (${maxSteps}): ${lastStderr}`
   };
 }
+
+export async function getUnmergedFiles(cwd: string): Promise<string[]> {
+  const res = await runGit(cwd, ["diff", "-z", "--name-only", "--diff-filter=U"], {
+    allowFailure: true
+  });
+  if (res.exitCode !== 0) return [];
+  return res.stdout.split("\0").filter((p) => p.length > 0);
+}
+
+export async function hasMergesInRange(
+  cwd: string,
+  fromRef: string,
+  toRef = "HEAD"
+): Promise<boolean> {
+  const res = await runGit(cwd, ["rev-list", "--merges", "-n", "1", `${fromRef}..${toRef}`], {
+    allowFailure: true
+  });
+  return res.exitCode === 0 && res.stdout.trim().length > 0;
+}
+
+export async function isMergeInProgress(cwd: string): Promise<boolean> {
+  const res = await runGit(cwd, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], {
+    allowFailure: true
+  });
+  return res.exitCode === 0 && res.stdout.trim().length > 0;
+}
+
+export async function abortMergeIfInProgress(cwd: string): Promise<void> {
+  if (await isMergeInProgress(cwd)) {
+    await runGit(cwd, ["merge", "--abort"], { allowFailure: true });
+  }
+}
+
+const CONFLICT_MARKER_LINE_RE = /^(<{7}(?: .*)?|={7}|>{7}(?: .*)?)$/m;
+
+export async function findConflictMarkersInFiles(
+  cwd: string,
+  relPaths: readonly string[]
+): Promise<string[]> {
+  const resolvedRoot = await fs.realpath(cwd).catch(() => path.resolve(cwd));
+  const uniquePaths = Array.from(new Set(relPaths.map(normalizeGitRelPath).filter(Boolean))).sort();
+  const flagged: string[] = [];
+
+  for (const rel of uniquePaths) {
+    const candidate = path.resolve(resolvedRoot, rel);
+    if (candidate !== resolvedRoot && !candidate.startsWith(`${resolvedRoot}${path.sep}`)) {
+      continue;
+    }
+    let st;
+    try {
+      st = await fs.lstat(candidate);
+    } catch {
+      continue;
+    }
+    if (!st.isFile() || st.isSymbolicLink() || st.size > 10 * 1024 * 1024) {
+      continue;
+    }
+    let content: string;
+    try {
+      content = await fs.readFile(candidate, "utf8");
+    } catch {
+      continue;
+    }
+    if (CONFLICT_MARKER_LINE_RE.test(content)) {
+      flagged.push(rel);
+    }
+  }
+
+  return flagged;
+}
+
+export async function mergeOntoBaseFast(
+  cwd: string,
+  baseRef: string,
+  options?: { sharedMergeFiles?: readonly string[] }
+): Promise<
+  | { ok: true; headSha: string; resolvedSharedMergeFiles: string[] }
+  | { ok: false; conflicted: true; stderr: string }
+> {
+  const mergeRes = await runGit(
+    cwd,
+    [
+      "-c",
+      "user.name=ShipQueue Runner",
+      "-c",
+      "user.email=runner@shipqueue.local",
+      "merge",
+      "--no-ff",
+      "--no-edit",
+      baseRef
+    ],
+    { allowFailure: true }
+  );
+  if (mergeRes.exitCode === 0) {
+    return { ok: true, headSha: await getHeadSha(cwd), resolvedSharedMergeFiles: [] };
+  }
+
+  const sharedMergeSet = new Set(
+    (options?.sharedMergeFiles ?? []).map(normalizeGitRelPath).filter(Boolean)
+  );
+  const unmerged = await getUnmergedFiles(cwd);
+  if (
+    sharedMergeSet.size === 0 ||
+    unmerged.length === 0 ||
+    !unmerged.every((f) => sharedMergeSet.has(normalizeGitRelPath(f)))
+  ) {
+    await abortMergeIfInProgress(cwd);
+    return { ok: false, conflicted: true, stderr: mergeRes.stderr || mergeRes.stdout };
+  }
+
+  const resolvedSet = new Set<string>();
+  for (const file of unmerged) {
+    const checkoutRes = await runGit(cwd, ["checkout", "--ours", "--", file], {
+      allowFailure: true
+    });
+    if (checkoutRes.exitCode !== 0) {
+      await abortMergeIfInProgress(cwd);
+      return {
+        ok: false,
+        conflicted: true,
+        stderr: checkoutRes.stderr || checkoutRes.stdout || mergeRes.stderr
+      };
+    }
+    const addRes = await runGit(cwd, ["add", "--", file], { allowFailure: true });
+    if (addRes.exitCode !== 0) {
+      await abortMergeIfInProgress(cwd);
+      return {
+        ok: false,
+        conflicted: true,
+        stderr: addRes.stderr || addRes.stdout || mergeRes.stderr
+      };
+    }
+    resolvedSet.add(normalizeGitRelPath(file));
+  }
+
+  const commitRes = await runGit(
+    cwd,
+    [
+      "-c",
+      "user.name=ShipQueue Runner",
+      "-c",
+      "user.email=runner@shipqueue.local",
+      "commit",
+      "--no-edit",
+      "-m",
+      `chore(shipqueue): merge ${baseRef} resolving shared merge files`
+    ],
+    { allowFailure: true }
+  );
+  if (commitRes.exitCode !== 0) {
+    await abortMergeIfInProgress(cwd);
+    return {
+      ok: false,
+      conflicted: true,
+      stderr: commitRes.stderr || commitRes.stdout || mergeRes.stderr
+    };
+  }
+
+  return {
+    ok: true,
+    headSha: await getHeadSha(cwd),
+    resolvedSharedMergeFiles: Array.from(resolvedSet).sort()
+  };
+}

@@ -363,7 +363,7 @@ describe("Harness engine, CLI, heartbeat, crash recovery, and git edge cases", (
     expect(api.state.transitions).toEqual(["AUDITING", "EXECUTING", "VERIFYING", "PREMERGE", "READY_FOR_STAGING"]);
   });
 
-  it("10. detects rebase conflict when base_ref advances with conflicting edit and transitions to CONFLICT_BLOCKED", async () => {
+  it("10. detects rebase conflict when base_ref advances with conflicting edit and auto-resolve fails verification -> transitions to CONFLICT_BLOCKED", async () => {
     const repo = await createTempGitRepoWithPlan({
       planMarkdown: "# Plan\n\n## Фаза 1. Edit shared file - `[ ]`\n",
       extraFiles: { "shared.txt": "line 1\n" }
@@ -375,16 +375,21 @@ describe("Harness engine, CLI, heartbeat, crash recovery, and git edge cases", (
       planPath: repo.planRelPath
     });
 
+    let trunkAdvanced = false;
     const adapters = repo.makeMockAdapters({
       planPath: repo.planRelPath,
       onImplement: async (worktreeDir) => {
-        // Modify shared.txt in feature worktree
-        await fs.writeFile(path.join(worktreeDir, "shared.txt"), "feature branch change\n");
+        if (!trunkAdvanced) {
+          trunkAdvanced = true;
+          // Modify shared.txt in feature worktree
+          await fs.writeFile(path.join(worktreeDir, "shared.txt"), "feature branch change\n");
 
-        // Advance base_ref ("main") concurrently with a conflicting change on shared.txt
-        await fs.writeFile(path.join(repo.repoDir, "shared.txt"), "trunk concurrent change\n");
-        await runGit(repo.repoDir, ["add", "shared.txt"]);
-        await runGit(repo.repoDir, ["commit", "-m", "trunk conflicting edit"]);
+          // Advance base_ref ("main") concurrently with a conflicting change on shared.txt
+          await fs.writeFile(path.join(repo.repoDir, "shared.txt"), "trunk concurrent change\n");
+          await runGit(repo.repoDir, ["add", "shared.txt"]);
+          await runGit(repo.repoDir, ["commit", "-m", "trunk conflicting edit"]);
+        }
+        // Leave git conflict markers untouched on conflict resolution attempts so fail-closed guard triggers
       }
     });
 
@@ -549,7 +554,7 @@ describe("Harness engine, CLI, heartbeat, crash recovery, and git edge cases", (
     expect(api3.state.transitions).toContain("VERIFYING");
   });
 
-  it("14. detects scope_files drift on base_ref after AUDITING and transitions to CONFLICT_BLOCKED", async () => {
+  it("14. detects scope_files drift on base_ref after AUDITING and syncs automatically without false CONFLICT_BLOCKED", async () => {
     const repo = await createTempGitRepoWithPlan({
       planMarkdown: "# Plan\n\n## Фаза 1. Edit scoped file - `[ ]`\n",
       extraFiles: { "src/scoped.ts": "export const v = 1;\n" }
@@ -592,8 +597,8 @@ describe("Harness engine, CLI, heartbeat, crash recovery, and git edge cases", (
       adapters
     });
     const outcome = await harness.runOnce();
-    expect(outcome.status).toBe("CONFLICT_BLOCKED");
-    expect(outcome.reason).toMatch(/SCOPE_FILES_DRIFT/i);
+    expect(outcome.status).toBe("READY_FOR_STAGING");
+    expect(api.state.events.some((e) => e.event_type === "git.scope_drift.detected")).toBe(true);
   });
 
   it("15. parseOpenPhases keeps stable ordinal phase index across closed [x] phases so resume on Phase 2 writes phase:2 without overwriting phase:1", async () => {

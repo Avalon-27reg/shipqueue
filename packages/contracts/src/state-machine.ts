@@ -66,6 +66,8 @@ export const ALLOWED_TRANSITIONS: Record<PackageRunStatus, readonly PackageRunSt
     "PREMERGE",
     "EXECUTING",
     "WAITING_QUOTA",
+    "WAITING_SCOPE",
+    "CONFLICT_BLOCKED",
     "PAUSED",
     "PAUSED_BUDGET",
     "PAUSED_RECOVERY",
