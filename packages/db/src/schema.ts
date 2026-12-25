@@ -106,6 +106,7 @@ export const externalGates = pgTable(
     status: text("status").$type<"pending" | "satisfied">().notNull().default("pending"),
     satisfiedBy: text("satisfied_by"),
     satisfiedAt: timestamp("satisfied_at", { withTimezone: true }),
+    resolutionNote: text("resolution_note"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
   },
   () => [check("external_gates_status_check", sql`status IN ('pending', 'satisfied')`)]

@@ -122,7 +122,9 @@ function usageText(): string {
     "  shipqueue admin hash-password [--password <val>]",
     "  shipqueue project register --slug <slug> --name <name> [--stage-url-template <url>]",
     "  shipqueue import-packages <file.json>",
-    "  shipqueue gate satisfy <gate_id> [--by <actor>]",
+    "  shipqueue gate satisfy <gate_id> [--by <actor>] [--note <text>]",
+    "  shipqueue queue pause [--reason <text>] [--by <actor>]",
+    "  shipqueue queue resume [--by <actor>]",
     "  shipqueue decide <run_id> <action> [--commit-sha <sha>] [--confirm-nonce <nonce>] [--idempotency-key <key>] [--target-status <status>] [--comment <text>] [--actor <actor>]",
     "",
     "Common flags / env:",
@@ -300,7 +302,10 @@ export async function runCli(
   }
 
   const apiUrl = flags["api-url"] ?? env.SHIPQUEUE_API_URL ?? "http://127.0.0.1:3200";
-  const allowBridgeFallback = cmd === "decide" || (cmd === "gate" && positional[1] === "satisfy");
+  const allowBridgeFallback =
+    cmd === "decide" ||
+    (cmd === "gate" && positional[1] === "satisfy") ||
+    (cmd === "queue" && (positional[1] === "pause" || positional[1] === "resume"));
   const token =
     flags.token ??
     env.SHIPQUEUE_CLI_TOKEN ??
@@ -355,7 +360,24 @@ export async function runCli(
         gate_id: gateId,
         satisfied_by: flags.by ?? "owner"
       };
+      if (flags.note !== undefined) {
+        payload.resolution_note = flags.note;
+      }
       const res = await postCliJson(fetchImpl, apiUrl, token, "/api/cli/gates/satisfy", payload);
+      writeStdout(`${JSON.stringify(res.data, null, 2)}\n`);
+      return res.status >= 200 && res.status < 300 ? 0 : 1;
+    }
+
+    if (cmd === "queue" && (positional[1] === "pause" || positional[1] === "resume")) {
+      const paused = positional[1] === "pause";
+      const payload: Record<string, unknown> = { paused };
+      if (flags.reason !== undefined) {
+        payload.reason = flags.reason;
+      }
+      if (flags.by !== undefined) {
+        payload.actor = flags.by;
+      }
+      const res = await postCliJson(fetchImpl, apiUrl, token, "/api/cli/queue/pause", payload);
       writeStdout(`${JSON.stringify(res.data, null, 2)}\n`);
       return res.status >= 200 && res.status < 300 ? 0 : 1;
     }

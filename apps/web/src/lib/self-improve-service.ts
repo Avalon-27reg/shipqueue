@@ -14,6 +14,7 @@ import {
   type PendingSelfUpdateState,
   type PublicPackageDto,
   type PublicSystemIncidentDto,
+  type QueuePausedStateSnapshot,
   type SystemIncidentCategory
 } from "@shipqueue/contracts";
 import { resolveRuntimeGitSha } from "@shipqueue/contracts/runtime-git-sha";
@@ -32,6 +33,8 @@ import { getWebSecretRedactor } from "./auth";
 
 export const SYSTEM_STATE_DRAINING_KEY = "draining";
 export const SYSTEM_STATE_PENDING_SELF_UPDATE_KEY = "pending_self_update";
+export const SYSTEM_STATE_QUEUE_PAUSED_KEY = "queue_paused";
+export type { QueuePausedStateSnapshot };
 const SELF_IMPROVE_COOLDOWN_HOURS = 72;
 
 const ACTIVE_CONCURRENCY_STATUSES: readonly PackageRunStatus[] = [
@@ -69,6 +72,14 @@ export const setDrainingBodySchema = z
     draining: z.boolean(),
     timeout_minutes: z.number().int().min(1).max(60).default(15),
     reason: z.string().trim().max(500).optional()
+  })
+  .strict();
+
+export const setQueuePausedBodySchema = z
+  .object({
+    paused: z.boolean(),
+    reason: z.string().trim().max(500).nullable().optional(),
+    actor: z.string().trim().min(1).max(200).optional()
   })
   .strict();
 
@@ -253,6 +264,94 @@ export async function setSystemDraining(
       target: systemState.key,
       set: {
         valueJson: payload,
+        updatedAt: now
+      }
+    });
+
+  return payload;
+}
+
+export async function getQueuePausedState(
+  dbOrTx: DbOrTx
+): Promise<QueuePausedStateSnapshot> {
+  const [row] = await dbOrTx
+    .select()
+    .from(systemState)
+    .where(eq(systemState.key, SYSTEM_STATE_QUEUE_PAUSED_KEY))
+    .limit(1);
+
+  if (!row || !row.valueJson || typeof row.valueJson !== "object") {
+    return {
+      paused: false,
+      paused_by: null,
+      paused_at: null,
+      reason: null
+    };
+  }
+
+  const redactor = getWebSecretRedactor();
+  const val = row.valueJson as Record<string, unknown>;
+  const paused = Boolean(val.paused);
+  if (!paused) {
+    return {
+      paused: false,
+      paused_by: null,
+      paused_at: null,
+      reason: null
+    };
+  }
+
+  return {
+    paused: true,
+    paused_by:
+      typeof val.paused_by === "string" ? redactor.redactString(val.paused_by) : null,
+    paused_at: typeof val.paused_at === "string" ? val.paused_at : row.updatedAt.toISOString(),
+    reason: typeof val.reason === "string" ? redactor.redactString(val.reason) : null
+  };
+}
+
+export async function setQueuePausedState(
+  db: ShipQueueDb,
+  input: { paused: boolean; actor: string; reason?: string | null },
+  now: Date = new Date()
+): Promise<QueuePausedStateSnapshot> {
+  const redactor = getWebSecretRedactor();
+  const trimmedReason = typeof input.reason === "string" ? input.reason.trim() : "";
+  const safeReason =
+    input.paused && trimmedReason.length > 0
+      ? redactor.redactString(trimmedReason).slice(0, 500)
+      : null;
+  const safeActor = input.paused
+    ? redactor.redactString(input.actor.trim() || "owner").slice(0, 200)
+    : null;
+
+  const payload: QueuePausedStateSnapshot = input.paused
+    ? {
+        paused: true,
+        paused_by: safeActor,
+        paused_at: now.toISOString(),
+        reason: safeReason
+      }
+    : {
+        paused: false,
+        paused_by: null,
+        paused_at: null,
+        reason: null
+      };
+
+  const payloadRecord = payload as unknown as Record<string, unknown>;
+
+  await db
+    .insert(systemState)
+    .values({
+      key: SYSTEM_STATE_QUEUE_PAUSED_KEY,
+      valueJson: payloadRecord,
+      updatedAt: now
+    })
+    .onConflictDoUpdate({
+      target: systemState.key,
+      set: {
+        valueJson: payloadRecord,
         updatedAt: now
       }
     });
@@ -602,25 +701,27 @@ export async function getRunnerSystemStatus(
   runnerId: string,
   now: Date = new Date()
 ) {
-  const [[runnerRow], draining, pendingSelfUpdate, sqProjectRows] = await Promise.all([
-    db
-      .select({
-        id: runners.id,
-        gitSha: runners.gitSha,
-        bootId: runners.bootId,
-        lastReconcileOkAt: runners.lastReconcileOkAt
-      })
-      .from(runners)
-      .where(eq(runners.id, runnerId))
-      .limit(1),
-    getEffectiveDrainingState(db, now),
-    getPendingSelfUpdateState(db),
-    db
-      .select({ id: projects.id })
-      .from(projects)
-      .where(eq(projects.slug, SELF_IMPROVE_PROJECT_SLUG))
-      .limit(1)
-  ]);
+  const [[runnerRow], draining, queuePaused, pendingSelfUpdate, sqProjectRows] =
+    await Promise.all([
+      db
+        .select({
+          id: runners.id,
+          gitSha: runners.gitSha,
+          bootId: runners.bootId,
+          lastReconcileOkAt: runners.lastReconcileOkAt
+        })
+        .from(runners)
+        .where(eq(runners.id, runnerId))
+        .limit(1),
+      getEffectiveDrainingState(db, now),
+      getQueuePausedState(db),
+      getPendingSelfUpdateState(db),
+      db
+        .select({ id: projects.id })
+        .from(projects)
+        .where(eq(projects.slug, SELF_IMPROVE_PROJECT_SLUG))
+        .limit(1)
+    ]);
 
   const sqProjectId = sqProjectRows[0]?.id ?? null;
 
@@ -660,6 +761,7 @@ export async function getRunnerSystemStatus(
     web_git_sha: resolveRuntimeGitSha({ startDirs: [process.cwd(), moduleDir] }),
     draining: draining.draining,
     draining_expires_at: draining.expires_at,
+    queue_paused: queuePaused,
     pending_self_update: pendingSelfUpdate,
     runner_id: runnerRow?.id ?? runnerId,
     runner_git_sha: runnerRow?.gitSha ?? null,

@@ -7,13 +7,15 @@ import {
   packageRunStatusSchema,
   premergeVerdictSchema,
   SELF_IMPROVE_PROJECT_SLUG,
+  toPublicExternalGateDto as serializePublicExternalGateDto,
   toPublicPackageDto,
   toPublicProjectDto,
   toPublicProviderHealthDto,
   toPublicRunDto,
   WORKING_STATES_FOR_RECOVERY,
   type PackageRunStatus,
-  type PendingSelfUpdateState
+  type PendingSelfUpdateState,
+  type PublicExternalGateDto
 } from "@shipqueue/contracts";
 import {
   appendRunEventTx,
@@ -36,6 +38,7 @@ import { getWebSecretRedactor } from "./auth";
 import {
   getEffectiveDrainingState,
   getPendingSelfUpdateState,
+  getQueuePausedState,
   pendingSelfUpdateInputSchema,
   syncIncidentStatusOnRunTransitionTx,
   SYSTEM_STATE_PENDING_SELF_UPDATE_KEY
@@ -522,42 +525,55 @@ export async function reconcileRunnerRuns(
   };
 }
 
-async function fetchClaimExtras(db: ShipQueueDb, runId: string) {
-  const [draft] = await db
-    .select()
-    .from(revisionDrafts)
-    .where(eq(revisionDrafts.runId, runId))
-    .limit(1);
+async function fetchClaimExtras(db: ShipQueueDb, runId: string, packageId?: string) {
+  let resolvedPackageId = packageId;
+  if (!resolvedPackageId) {
+    const [runRow] = await db
+      .select({ packageId: runs.packageId })
+      .from(runs)
+      .where(eq(runs.id, runId))
+      .limit(1);
+    resolvedPackageId = runRow?.packageId;
+  }
 
-  const checkpoints = await db
-    .select()
-    .from(stepCheckpoints)
-    .where(eq(stepCheckpoints.runId, runId))
-    .orderBy(asc(stepCheckpoints.createdAt));
-
-  const [approvedProtected] = await db
-    .select()
-    .from(ownerDecisions)
-    .where(
-      and(
-        eq(ownerDecisions.runId, runId),
-        eq(ownerDecisions.decisionType, "approve_protected_paths")
-      )
-    )
-    .orderBy(desc(ownerDecisions.createdAt))
-    .limit(1);
-
-  const [latestShipOrExpandDecision] = await db
-    .select({ decisionType: ownerDecisions.decisionType })
-    .from(ownerDecisions)
-    .where(
-      and(
-        eq(ownerDecisions.runId, runId),
-        inArray(ownerDecisions.decisionType, ["ship", "apply_expand_migrations"])
-      )
-    )
-    .orderBy(desc(ownerDecisions.createdAt))
-    .limit(1);
+  const [[draft], checkpoints, [approvedProtected], [latestShipOrExpandDecision], gates] =
+    await Promise.all([
+      db.select().from(revisionDrafts).where(eq(revisionDrafts.runId, runId)).limit(1),
+      db
+        .select()
+        .from(stepCheckpoints)
+        .where(eq(stepCheckpoints.runId, runId))
+        .orderBy(asc(stepCheckpoints.createdAt)),
+      db
+        .select()
+        .from(ownerDecisions)
+        .where(
+          and(
+            eq(ownerDecisions.runId, runId),
+            eq(ownerDecisions.decisionType, "approve_protected_paths")
+          )
+        )
+        .orderBy(desc(ownerDecisions.createdAt))
+        .limit(1),
+      db
+        .select({ decisionType: ownerDecisions.decisionType })
+        .from(ownerDecisions)
+        .where(
+          and(
+            eq(ownerDecisions.runId, runId),
+            inArray(ownerDecisions.decisionType, ["ship", "apply_expand_migrations"])
+          )
+        )
+        .orderBy(desc(ownerDecisions.createdAt))
+        .limit(1),
+      resolvedPackageId
+        ? db
+            .select()
+            .from(externalGates)
+            .where(eq(externalGates.packageId, resolvedPackageId))
+            .orderBy(asc(externalGates.createdAt))
+        : Promise.resolve([])
+    ]);
 
   return {
     revision_draft: Array.isArray(draft?.itemsJson) ? draft.itemsJson : [],
@@ -566,6 +582,7 @@ async function fetchClaimExtras(db: ShipQueueDb, runId: string) {
       commit_sha: c.commitSha,
       payload_json: c.payloadJson
     })),
+    external_gates: gates.map(toPublicExternalGateDto),
     approved_protected_commit_sha: approvedProtected?.expectedCommitSha ?? null,
     owner_approved_expand_migrations:
       latestShipOrExpandDecision?.decisionType === "apply_expand_migrations"
@@ -652,9 +669,12 @@ export async function claimNextRun(
   const maxConcurrentRuns = input.max_concurrent_runs ?? 1;
 
   const claimed = await db.transaction(async (tx) => {
-    // Respect global draining flag (e.g. during Self-Improve atomic switchover)
-    const drainingState = await getEffectiveDrainingState(tx, now);
-    if (drainingState.draining) {
+    // Respect global draining flag (Self-Improve switchover) and durable owner queue_paused flag
+    const [drainingState, queuePausedState] = await Promise.all([
+      getEffectiveDrainingState(tx, now),
+      getQueuePausedState(tx)
+    ]);
+    if (drainingState.draining || queuePausedState.paused) {
       return null;
     }
 
@@ -1218,7 +1238,7 @@ export async function claimNextRun(
     return { claimed: false as const, reaped };
   }
 
-  const extras = await fetchClaimExtras(db, claimed.run.id);
+  const extras = await fetchClaimExtras(db, claimed.run.id, claimed.run.packageId);
 
   return {
     claimed: true as const,
@@ -2340,15 +2360,7 @@ export async function deleteRevisionDraft(
   };
 }
 
-export interface PublicExternalGateDto {
-  id: string;
-  package_id: string;
-  label: string;
-  status: "pending" | "satisfied";
-  satisfied_by: string | null;
-  satisfied_at: string | null;
-  created_at: string;
-}
+export type { PublicExternalGateDto };
 
 export interface PublicRunEventSummaryDto {
   id: number;
@@ -2366,16 +2378,13 @@ export interface PendingGateCardDto {
   project: ReturnType<typeof toPublicProjectDto>;
 }
 
-function toPublicExternalGateDto(row: typeof externalGates.$inferSelect): PublicExternalGateDto {
-  return {
-    id: row.id,
-    package_id: row.packageId,
-    label: row.label,
-    status: row.status,
-    satisfied_by: row.satisfiedBy ?? null,
-    satisfied_at: row.satisfiedAt ? row.satisfiedAt.toISOString() : null,
-    created_at: row.createdAt.toISOString()
-  };
+export function toPublicExternalGateDto(
+  row: typeof externalGates.$inferSelect
+): PublicExternalGateDto {
+  return serializePublicExternalGateDto(
+    row as unknown as Record<string, unknown>,
+    getWebSecretRedactor()
+  );
 }
 
 export async function getRunnerRunContext(
@@ -2414,15 +2423,10 @@ export async function getRunnerRunContext(
     };
   }
 
-  const [[pkg], [project], extras, gateRows] = await Promise.all([
+  const [[pkg], [project], extras] = await Promise.all([
     db.select().from(packages).where(eq(packages.id, run.packageId)).limit(1),
     db.select().from(projects).where(eq(projects.id, run.projectId)).limit(1),
-    fetchClaimExtras(db, run.id),
-    db
-      .select()
-      .from(externalGates)
-      .where(eq(externalGates.packageId, run.packageId))
-      .orderBy(asc(externalGates.createdAt))
+    fetchClaimExtras(db, run.id, run.packageId)
   ]);
 
   if (!pkg || !project) {
@@ -2437,7 +2441,7 @@ export async function getRunnerRunContext(
       project: toPublicProjectDto(project as unknown as Record<string, unknown>),
       checkpoints: extras.checkpoints,
       approved_protected_commit_sha: extras.approved_protected_commit_sha,
-      external_gates: gateRows.map(toPublicExternalGateDto),
+      external_gates: extras.external_gates,
       revision_draft: extras.revision_draft
     }
   };

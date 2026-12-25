@@ -8,6 +8,7 @@ import {
   isStagingLockReleasedOnTransition,
   packageRunStatusSchema,
   SELF_IMPROVE_PROJECT_SLUG,
+  toPublicExternalGateDto,
   toPublicPackageDto,
   toPublicProjectDto,
   toPublicRunDto,
@@ -129,7 +130,8 @@ export const registerProjectBodySchema = z
 export const satisfyGateBodySchema = z
   .object({
     gate_id: z.string().uuid(),
-    satisfied_by: z.string().trim().min(1).default("owner")
+    satisfied_by: z.string().trim().min(1).default("owner"),
+    resolution_note: z.string().trim().max(4000).nullable().optional()
   })
   .strict();
 
@@ -448,13 +450,20 @@ export async function satisfyExternalGate(
   input: z.infer<typeof satisfyGateBodySchema>
 ) {
   const now = new Date();
+  const redactor = getWebSecretRedactor();
+  const updateSet: Partial<typeof externalGates.$inferInsert> = {
+    status: "satisfied",
+    satisfiedBy: redactor.redactString(input.satisfied_by),
+    satisfiedAt: now
+  };
+  if (input.resolution_note !== undefined) {
+    const trimmed = typeof input.resolution_note === "string" ? input.resolution_note.trim() : "";
+    updateSet.resolutionNote = trimmed.length > 0 ? redactor.redactString(trimmed) : null;
+  }
+
   const [updated] = await db
     .update(externalGates)
-    .set({
-      status: "satisfied",
-      satisfiedBy: input.satisfied_by,
-      satisfiedAt: now
-    })
+    .set(updateSet)
     .where(eq(externalGates.id, input.gate_id))
     .returning();
 
@@ -468,14 +477,7 @@ export async function satisfyExternalGate(
 
   return {
     ok: true as const,
-    gate: {
-      id: updated.id,
-      package_id: updated.packageId,
-      label: updated.label,
-      status: updated.status,
-      satisfied_by: updated.satisfiedBy,
-      satisfied_at: updated.satisfiedAt?.toISOString() ?? null
-    }
+    gate: toPublicExternalGateDto(updated as unknown as Record<string, unknown>, redactor)
   };
 }
 

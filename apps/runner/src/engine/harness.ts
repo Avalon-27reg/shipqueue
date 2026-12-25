@@ -367,6 +367,38 @@ export class HarnessRunner {
     });
   }
 
+  private buildOwnerDecisionsPromptContext(claimed: ClaimedWorkResponse): string {
+    const sections: string[] = [];
+
+    const satisfiedGates = (claimed.external_gates ?? []).filter(
+      (gate) => gate.status === "satisfied"
+    );
+    if (satisfiedGates.length > 0) {
+      const gateLines = satisfiedGates.map((gate) => {
+        const safeLabel = this.redactor.redactString(gate.label.trim());
+        const rawNote =
+          typeof gate.resolution_note === "string" ? gate.resolution_note.trim() : "";
+        const safeResolution =
+          rawNote.length > 0 ? this.redactor.redactString(rawNote) : "confirmed";
+        return `- ${safeLabel}: ${safeResolution}`;
+      });
+      sections.push(`## Owner External Gate Decisions\n${gateLines.join("\n")}`);
+    }
+
+    const ownerInputCheckpoint = claimed.checkpoints.find((c) => c.step_key === "owner_input");
+    const rawOwnerInput =
+      typeof ownerInputCheckpoint?.payload_json?.response === "string"
+        ? ownerInputCheckpoint.payload_json.response.trim()
+        : "";
+    if (rawOwnerInput.length > 0) {
+      sections.push(
+        `## Owner Clarification (owner_input)\n${this.redactor.redactString(rawOwnerInput)}`
+      );
+    }
+
+    return sections.join("\n\n");
+  }
+
   async executeClaimedRun(claimed: ClaimedWorkResponse): Promise<HarnessRunOutcome> {
     const projectCfg = this.config.projects[claimed.project.slug];
     if (!projectCfg) {
@@ -473,6 +505,7 @@ export class HarnessRunner {
     const workflowContext = rawWorkflowContext
       ? this.redactor.redactString(rawWorkflowContext)
       : null;
+    const ownerDecisionsContext = this.buildOwnerDecisionsPromptContext(claimed);
     const isSelfImprove = isSelfImprovePackage(claimed.project.slug, claimed.package.key);
     const inlinePlanMd =
       typeof claimed.package.inline_plan_md === "string" &&
@@ -948,13 +981,6 @@ export class HarnessRunner {
           }
 
           const auditPromptTemplate = await loadBuiltinAuditPrompt();
-          const ownerInputCheckpoint = claimed.checkpoints.find(
-            (c) => c.step_key === "owner_input"
-          );
-          const ownerInputResponse =
-            typeof ownerInputCheckpoint?.payload_json?.response === "string"
-              ? this.redactor.redactString(ownerInputCheckpoint.payload_json.response.trim())
-              : "";
           const prompt = [
             auditPromptTemplate,
             workflowContext
@@ -963,7 +989,7 @@ export class HarnessRunner {
             auditNotesForPrompt
               ? `\n## Package Audit Notes (${claimed.package.audit_path})\n${auditNotesForPrompt}`
               : "",
-            ownerInputResponse ? `\n## Owner Clarification (owner_input)\n${ownerInputResponse}` : "",
+            ownerDecisionsContext ? `\n${ownerDecisionsContext}` : "",
             `\n## Target Plan (${claimed.package.plan_path})\n${planTextForAudit}`
           ]
             .filter(Boolean)
@@ -1639,6 +1665,7 @@ export class HarnessRunner {
               workflowContext
                 ? `Repository context:\n${this.redactor.redactString(workflowContext)}`
                 : "",
+              ownerDecisionsContext,
               `Owner feedback items:\n${this.redactor.redactString(JSON.stringify(claimed.revision_draft, null, 2))}`,
               lastFeedback ? `Previous attempt feedback to fix:\n${lastFeedback}` : ""
             ]
@@ -1703,10 +1730,14 @@ export class HarnessRunner {
             const diffText = await getDiffText(worktreePath, projectCfg.base_ref);
             const revDiffFiles = await getDiffFiles(worktreePath, projectCfg.base_ref);
             const boundedRevDiff = formatBoundedDiffForPrompt(diffText, revDiffFiles);
-            const reviewRes = await runReadOnlyReview(
-              worktreePath,
-              `Review revision #${revisionNo}. Output strict JSON ONLY with no extra keys: {"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...","findings":[]}.\n\nDiff:\n${this.redactor.redactString(boundedRevDiff)}`
-            );
+            const revReviewPrompt = [
+              `Review revision #${revisionNo}. Output strict JSON ONLY with no extra keys: {"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...","findings":[]}.`,
+              ownerDecisionsContext,
+              `Diff:\n${this.redactor.redactString(boundedRevDiff)}`
+            ]
+              .filter(Boolean)
+              .join("\n\n");
+            const reviewRes = await runReadOnlyReview(worktreePath, revReviewPrompt);
             if (reviewRes.kind === "outcome") return reviewRes.outcome;
 
             if (reviewRes.approved) {
@@ -1810,6 +1841,7 @@ export class HarnessRunner {
                   workflowContext
                     ? `Repository context:\n${this.redactor.redactString(workflowContext)}`
                     : "",
+                  ownerDecisionsContext,
                   `Plan content:\n${this.redactor.redactString(planContent)}`,
                   lastFeedback ? `Previous attempt feedback to fix:\n${lastFeedback}` : ""
                 ]
@@ -1931,10 +1963,14 @@ export class HarnessRunner {
                 }
 
                 const boundedPhaseDiff = formatBoundedDiffForPrompt(diffText, phaseDiffFiles);
-                const reviewRes = await runReadOnlyReview(
-                  worktreePath,
-                  `Independently review phase "${phase.title}". Output strict JSON ONLY with no extra keys: {"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...","findings":[]}.\n\nDiff:\n${this.redactor.redactString(boundedPhaseDiff)}`
-                );
+                const phaseReviewPrompt = [
+                  `Independently review phase "${phase.title}". Output strict JSON ONLY with no extra keys: {"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...","findings":[]}.`,
+                  ownerDecisionsContext,
+                  `Diff:\n${this.redactor.redactString(boundedPhaseDiff)}`
+                ]
+                  .filter(Boolean)
+                  .join("\n\n");
+                const reviewRes = await runReadOnlyReview(worktreePath, phaseReviewPrompt);
                 if (reviewRes.kind === "outcome") return reviewRes.outcome;
                 lastReviewerModels = reviewRes.reviewerModels;
 
@@ -2124,8 +2160,11 @@ export class HarnessRunner {
               worktreePath,
               [
                 `Fix verification failure on step verify_cmds[${failedCmd.cmdIndex}] (exit ${failedCmd.exitCode}).`,
+                ownerDecisionsContext,
                 `Output:\n${this.redactor.redactString(formatCommandFailureOutput(failedCmd.output, 4000))}`
-              ].join("\n\n")
+              ]
+                .filter(Boolean)
+                .join("\n\n")
             );
             if (fixRun.kind === "outcome") return fixRun.outcome;
             const allowlistAfterVerifyFix = await enforceSelfImproveAllowlist(worktreePath, {
@@ -2194,8 +2233,11 @@ export class HarnessRunner {
             null,
             2
           ),
+          ownerDecisionsContext,
           `Diff (${projectCfg.base_ref}...HEAD):\n${this.redactor.redactString(boundedPremergeDiff)}`
-        ].join("\n\n");
+        ]
+          .filter(Boolean)
+          .join("\n\n");
 
         const premergeRun = await runReviewersWithFailover({
           role: "premerge",

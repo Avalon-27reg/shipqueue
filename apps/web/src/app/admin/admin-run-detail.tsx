@@ -31,6 +31,8 @@ interface AdminRunDetailProps {
   projectName?: string;
   projectSlug: string;
   csrfToken: string;
+  initialActionError?: string | null;
+  initialActionSuccess?: string | null;
   onActionCompleted: () => Promise<void>;
   onAuthExpired: () => void;
 }
@@ -61,6 +63,8 @@ export function AdminRunDetail({
   projectName,
   projectSlug,
   csrfToken,
+  initialActionError = null,
+  initialActionSuccess = null,
   onActionCompleted,
   onAuthExpired
 }: AdminRunDetailProps) {
@@ -72,12 +76,14 @@ export function AdminRunDetail({
   );
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(initialActionError);
+  const [actionSuccess, setActionSuccess] = useState<string | null>(initialActionSuccess);
   const [stepStates, setStepStates] = useState<Record<number, ChecklistItemState>>({});
   const [stepNotes, setStepNotes] = useState<Record<number, string>>({});
   const [generalRevisionNote, setGeneralRevisionNote] = useState("");
   const [ownerInputReply, setOwnerInputReply] = useState("");
+  const [detailGateNotes, setDetailGateNotes] = useState<Record<string, string>>({});
+  const [busyDetailGateId, setBusyDetailGateId] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingDestructiveConfirm | null>(null);
   const [lightboxArtifact, setLightboxArtifact] = useState<PublicRunArtifactDto | null>(null);
 
@@ -89,6 +95,57 @@ export function AdminRunDetail({
     setStepNotes({});
     setGeneralRevisionNote("");
   }, [pkg.id, run?.id, run?.head_commit_sha]);
+
+  useEffect(() => {
+    setOwnerInputReply("");
+  }, [pkg.id, run?.id]);
+
+  const openQuestions = useMemo(() => run?.open_questions ?? [], [run?.open_questions]);
+  const savedOwnerInput = useMemo(() => {
+    const cp = run?.checkpoints.find((c) => c.step_key === "owner_input");
+    return typeof cp?.payload_json?.response === "string" ? cp.payload_json.response.trim() : "";
+  }, [run?.checkpoints]);
+
+  async function handleSatisfyPackageGate(gateId: string) {
+    if (busyDetailGateId) return;
+    setBusyDetailGateId(gateId);
+    setActionError(null);
+    setActionSuccess(null);
+    const note = (detailGateNotes[gateId] ?? "").trim();
+    try {
+      const res = await fetch("/api/admin/gates/satisfy", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-csrf-token": csrfToken
+        },
+        body: JSON.stringify({
+          gate_id: gateId,
+          ...(note.length > 0 ? { resolution_note: note } : {})
+        })
+      });
+      if (res.status === 401) {
+        onAuthExpired();
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setActionError(data.error ?? `Не удалось закрыть гейт (${res.status})`);
+        return;
+      }
+      setDetailGateNotes((prev) => {
+        const copy = { ...prev };
+        delete copy[gateId];
+        return copy;
+      });
+      setActionSuccess("Решение по внешнему гейту сохранено");
+      await onActionCompleted();
+    } catch {
+      setActionError("Ошибка сети при закрытии внешнего гейта");
+    } finally {
+      setBusyDetailGateId(null);
+    }
+  }
 
   const checklistReviewItems: ChecklistReviewItem[] = useMemo(
     () =>
@@ -213,7 +270,7 @@ export function AdminRunDetail({
     <section
       id="owner-package-desk"
       aria-label="Детали выбранного пакета"
-      className="rounded-xl border border-[#E5E2DC] bg-[#FFFFFF] p-6"
+      className="rounded-xl border border-[#E5E2DC] bg-[#FFFFFF] p-4 sm:p-6"
     >
       {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#E5E2DC] pb-4">
@@ -267,30 +324,95 @@ export function AdminRunDetail({
         </div>
       </div>
 
+      {pkg.external_gates.length > 0 ? (
+        <div
+          data-package-external-gates
+          className="mt-4 space-y-2.5 rounded-lg border border-[#E5E2DC] bg-[#FAF9F7]/70 p-3.5"
+        >
+          <h4 className="text-xs font-medium text-[#1A1918]">
+            Внешние гейты пакета ({pkg.external_gates.length})
+          </h4>
+          <div className="space-y-2">
+            {pkg.external_gates.map((gate) => (
+              <div
+                key={gate.id}
+                className="rounded-md border border-[#E5E2DC] bg-[#FFFFFF] p-3 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-[#1A1918]">{gate.label}</span>
+                  <span
+                    className={`rounded border px-2 py-0.5 text-[11px] font-medium ${
+                      gate.status === "satisfied"
+                        ? "border-[#CFE1CD] bg-[#EDF3EC] text-[#2E5A32]"
+                        : "border-[#EDE0B5] bg-[#FBF3DB] text-[#8A5A00]"
+                    }`}
+                  >
+                    {gate.status === "satisfied" ? "Закрыт" : "Ждёт решения"}
+                  </span>
+                </div>
+                {gate.status === "satisfied" ? (
+                  <p className="mt-1.5 text-xs text-[#6B6862]">
+                    Решение:{" "}
+                    <span className="text-[#1A1918]">
+                      {gate.resolution_note && gate.resolution_note.trim().length > 0
+                        ? gate.resolution_note
+                        : "Подтверждено без комментария"}
+                    </span>
+                  </p>
+                ) : (
+                  <div className="mt-2.5 flex flex-col gap-2 sm:flex-row sm:items-center">
+                    <input
+                      type="text"
+                      aria-label="Решение / параметры для агента (необязательно)"
+                      placeholder="Решение / параметры для агента (необязательно)"
+                      value={detailGateNotes[gate.id] ?? ""}
+                      onChange={(e) =>
+                        setDetailGateNotes((prev) => ({ ...prev, [gate.id]: e.target.value }))
+                      }
+                      className="w-full flex-1 rounded-md border border-[#E5E2DC] bg-[#FAF9F7] px-3 py-2 text-base sm:text-xs text-[#1A1918] outline-none focus:border-[#1A1918]"
+                    />
+                    <button
+                      type="button"
+                      disabled={busyDetailGateId === gate.id}
+                      onClick={() => void handleSatisfyPackageGate(gate.id)}
+                      className="shrink-0 rounded-md bg-[#1A1918] px-3.5 py-2 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#33312E] disabled:opacity-50"
+                    >
+                      {busyDetailGateId === gate.id
+                        ? "Сохранение..."
+                        : "Сохранить и закрыть гейт"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {/* Action feedback banners (shown for both active runs and QUEUED packages without run) */}
+      {actionError ? (
+        <div
+          role="alert"
+          className="mt-4 rounded-lg border border-[#F0C8CA] bg-[#FDEBEC] px-4 py-3 text-xs text-[#9F2F2D]"
+        >
+          {actionError}
+        </div>
+      ) : null}
+      {actionSuccess ? (
+        <div
+          role="status"
+          className="mt-4 rounded-lg border border-[#CFE1CD] bg-[#EDF3EC] px-4 py-3 text-xs text-[#2E5A32]"
+        >
+          {actionSuccess}
+        </div>
+      ) : null}
+
       {!run ? (
         <p className="mt-4 text-sm text-[#6B6862]">
           Запуск по этому пакету ещё не стартовал. Пакет ожидает в очереди.
         </p>
       ) : (
         <div className="mt-5 space-y-6">
-          {/* Action feedback banners */}
-          {actionError ? (
-            <div
-              role="alert"
-              className="rounded-lg border border-[#F0C8CA] bg-[#FDEBEC] px-4 py-3 text-xs text-[#9F2F2D]"
-            >
-              {actionError}
-            </div>
-          ) : null}
-          {actionSuccess ? (
-            <div
-              role="status"
-              className="rounded-lg border border-[#CFE1CD] bg-[#EDF3EC] px-4 py-3 text-xs text-[#2E5A32]"
-            >
-              {actionSuccess}
-            </div>
-          ) : null}
-
           {/* 1. Interactive Acceptance Checklist & Human Summary */}
           {verdict?.human_summary || checklistSteps.length > 0 ? (
             <div className="space-y-4">
@@ -405,7 +527,7 @@ export function AdminRunDetail({
                                   setStepNotes((prev) => ({ ...prev, [idx]: e.target.value }))
                                 }
                                 placeholder="Опишите, что работает не так - этот пункт автоматически уйдёт агенту в правки"
-                                className="w-full rounded-md border border-[#F0C8CA] bg-[#FAF9F7] px-3 py-2 text-xs text-[#1A1918] outline-none focus:border-[#9F2F2D]"
+                                className="w-full rounded-md border border-[#F0C8CA] bg-[#FAF9F7] px-3 py-2 text-base sm:text-xs text-[#1A1918] outline-none focus:border-[#9F2F2D]"
                               />
                             </div>
                           ) : null}
@@ -465,6 +587,22 @@ export function AdminRunDetail({
             {/* Owner input box */}
             {canSubmitOwnerInput ? (
               <div className="mt-3 rounded-lg border border-[#EDE0B5] bg-[#FBF3DB]/60 p-3.5">
+                {openQuestions.length > 0 ? (
+                  <div className="mb-3" data-audit-open-questions>
+                    <p className="text-xs font-medium text-[#1A1918]">Вопросы аудита:</p>
+                    <ol className="mt-1.5 list-decimal space-y-1 pl-5 text-xs leading-relaxed text-[#1A1918]">
+                      {openQuestions.map((q, qIdx) => (
+                        <li key={`${qIdx}-${q.slice(0, 24)}`}>{q}</li>
+                      ))}
+                    </ol>
+                  </div>
+                ) : null}
+                {savedOwnerInput ? (
+                  <div className="mb-3 rounded border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-2 text-xs">
+                    <span className="font-medium text-[#6B6862]">Предыдущий ответ владельца: </span>
+                    <span className="text-[#1A1918]">{savedOwnerInput}</span>
+                  </div>
+                ) : null}
                 <label
                   htmlFor="owner-input-textarea"
                   className="block text-xs font-medium text-[#1A1918]"
@@ -477,7 +615,7 @@ export function AdminRunDetail({
                   value={ownerInputReply}
                   onChange={(e) => setOwnerInputReply(e.target.value)}
                   placeholder="Укажите решение или уточнение для продолжения аудита"
-                  className="mt-1.5 w-full rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-2 text-xs text-[#1A1918] outline-none focus:border-[#1A1918]"
+                  className="mt-1.5 w-full rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-2 text-base sm:text-xs text-[#1A1918] outline-none focus:border-[#1A1918]"
                 />
                 <button
                   type="button"
@@ -493,6 +631,14 @@ export function AdminRunDetail({
                 >
                   Ответить
                 </button>
+              </div>
+            ) : savedOwnerInput ? (
+              <div
+                data-saved-owner-input
+                className="mt-3 rounded-lg border border-[#E5E2DC] bg-[#FFFFFF] px-3.5 py-2.5 text-xs"
+              >
+                <span className="font-medium text-[#6B6862]">Сохранённый ответ владельца: </span>
+                <span className="text-[#1A1918]">{savedOwnerInput}</span>
               </div>
             ) : null}
 
@@ -511,7 +657,7 @@ export function AdminRunDetail({
                   value={generalRevisionNote}
                   onChange={(e) => setGeneralRevisionNote(e.target.value)}
                   placeholder="Если нашли что поправить помимо пунктов выше, напишите сюда"
-                  className="mt-1.5 w-full rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-2 text-xs text-[#1A1918] outline-none focus:border-[#1A1918]"
+                  className="mt-1.5 w-full rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-2 text-base sm:text-xs text-[#1A1918] outline-none focus:border-[#1A1918]"
                 />
               </div>
             ) : null}

@@ -63,6 +63,9 @@ import {
   TelegramAcceptanceBridge,
   type DecideRunRequest,
   type DecideRunResult,
+  type MobileOpenGate,
+  type MobilePendingCard,
+  type MobileStatusSummary,
   type RevisionDraftItem,
   type RevisionDraftRecord,
   type TelegramBridgeApi,
@@ -593,8 +596,100 @@ export class ShipQueueDaemon {
     }, combinedSignal);
   }
 
+  private async buildMobilePendingCard(item: PendingCardItem): Promise<MobilePendingCard> {
+    const reason = item.latest_event?.message ?? `Статус запуска: ${item.run.status}`;
+    const ctx: TelegramRunContext = {
+      run: item.run,
+      package: item.package,
+      project: item.project,
+      openQuestions: extractStringArray(item.latest_event?.payload_json?.open_questions),
+      migrationFiles: extractMigrationFilesFromCheckpoints(
+        item.checkpoints,
+        item.latest_event?.payload_json
+      ),
+      protectedPaths: extractProtectedPathsFromReason(item.latest_event?.message)
+    };
+
+    if (
+      item.run.status === "AWAITING_ACCEPTANCE" &&
+      item.run.premerge_verdict_json &&
+      (item.run.stage_verified_sha || item.run.head_commit_sha)
+    ) {
+      const stageCp = item.checkpoints.find((c) => c.step_key === "staging");
+      const [desktopPath, mobilePath] = await Promise.all([
+        this.sanitizeAllowedScreenshotPath(stageCp?.payload_json?.screenshots_desktop),
+        this.sanitizeAllowedScreenshotPath(stageCp?.payload_json?.screenshots_mobile)
+      ]);
+      const brief = buildAcceptanceBrief(
+        {
+          projectName: item.project.name,
+          packageKey: item.package.key,
+          packageTitle: item.package.title,
+          summary: item.package.title,
+          stageUrl: item.run.stage_url,
+          adminPublicUrl: this.config.telegram?.admin_public_url ?? null,
+          stageVerifiedSha: item.run.stage_verified_sha ?? item.run.head_commit_sha!,
+          premergeVerdict: item.run.premerge_verdict_json,
+          destructiveGate: item.package.destructive_gate || item.run.has_contract_migration,
+          hasContractMigration: item.run.has_contract_migration,
+          migrationFiles: ctx.migrationFiles,
+          screenshots: {
+            desktopPath,
+            mobilePath,
+            warnings: []
+          }
+        },
+        this.redactor
+      );
+      return { ctx, reason, brief };
+    }
+
+    return { ctx, reason };
+  }
+
   private createTelegramBridgeApi(): TelegramBridgeApi {
     const projectSlugs = Object.keys(this.config.projects);
+
+    const loadPendingCardsAndGates = async (): Promise<{
+      cards: MobilePendingCard[];
+      openGates: MobileOpenGate[];
+    }> => {
+      if (!this.apiClient.getPendingCards) {
+        return { cards: [], openGates: [] };
+      }
+      const { cards: rawCards, pending_gates: pendingGates = [] } =
+        await this.apiClient.getPendingCards({
+          project_slugs: projectSlugs
+        });
+      const cards = await Promise.all(rawCards.map((item) => this.buildMobilePendingCard(item)));
+      const seenGateIds = new Set<string>();
+      const openGates: MobileOpenGate[] = [];
+
+      for (const item of rawCards) {
+        for (const gate of item.external_gates ?? []) {
+          if (gate.status !== "pending" || seenGateIds.has(gate.id)) continue;
+          seenGateIds.add(gate.id);
+          openGates.push({
+            gateId: gate.id,
+            projectName: item.project.name,
+            packageKey: item.package.key,
+            label: gate.label
+          });
+        }
+      }
+      for (const gateItem of pendingGates) {
+        if (gateItem.gate.status !== "pending" || seenGateIds.has(gateItem.gate.id)) continue;
+        seenGateIds.add(gateItem.gate.id);
+        openGates.push({
+          gateId: gateItem.gate.id,
+          projectName: gateItem.project.name,
+          packageKey: gateItem.package.key,
+          label: gateItem.gate.label
+        });
+      }
+
+      return { cards, openGates };
+    };
 
     return {
       getRunContext: async (runId: string): Promise<TelegramRunContext | null> => {
@@ -676,13 +771,20 @@ export class ShipQueueDaemon {
       satisfyGate: async (input: {
         gate_id: string;
         satisfied_by: string;
+        resolution_note?: string | null;
       }): Promise<{ ok: boolean; error?: string }> => {
         const satisfyFn = this.bridgeApiClient
-          ? (payload: { gate_id: string; satisfied_by?: string }) =>
-              this.bridgeApiClient!.satisfyGate(payload)
+          ? (payload: {
+              gate_id: string;
+              satisfied_by?: string;
+              resolution_note?: string | null;
+            }) => this.bridgeApiClient!.satisfyGate(payload)
           : this.apiClient.satisfyGate
-            ? (payload: { gate_id: string; satisfied_by?: string }) =>
-                this.apiClient.satisfyGate!(payload)
+            ? (payload: {
+                gate_id: string;
+                satisfied_by?: string;
+                resolution_note?: string | null;
+              }) => this.apiClient.satisfyGate!(payload)
             : null;
         if (!satisfyFn) {
           return { ok: false, error: "BridgeApiClient/RunnerApiClient.satisfyGate is not available" };
@@ -702,6 +804,79 @@ export class ShipQueueDaemon {
             };
           }
           return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      },
+
+      listPendingCardsAndGates: loadPendingCardsAndGates,
+
+      getMobileStatusSummary: async (): Promise<MobileStatusSummary> => {
+        const [runnerStatus, pending, providersRes] = await Promise.all([
+          this.apiClient.getRunnerStatus
+            ? this.apiClient.getRunnerStatus().catch(() => null)
+            : Promise.resolve(null),
+          loadPendingCardsAndGates(),
+          this.apiClient.listProviders
+            ? this.apiClient.listProviders().catch(() => null)
+            : Promise.resolve(null)
+        ]);
+
+        const queuePaused = runnerStatus?.queue_paused ?? {
+          paused: false,
+          paused_by: null,
+          paused_at: null,
+          reason: null
+        };
+        const providers =
+          providersRes?.providers ?? Array.from(this.quotaManager.getHealthMap().values());
+
+        return {
+          queuePaused,
+          draining: Boolean(runnerStatus?.draining),
+          activeRunsCount: runnerStatus?.active_other_runs_count ?? this.activeRuns.size,
+          pendingDecisionRunsCount: pending.cards.filter(
+            (c) => c.ctx.run.status !== "WAITING_QUOTA"
+          ).length,
+          openGatesCount: pending.openGates.length,
+          providers
+        };
+      },
+
+      setQueuePaused: async (input: {
+        paused: boolean;
+        actor: string;
+        reason?: string | null;
+      }) => {
+        const pauseFn = this.bridgeApiClient
+          ? (payload: { paused: boolean; actor?: string; reason?: string | null }) =>
+              this.bridgeApiClient!.setQueuePaused(payload)
+          : this.apiClient.setQueuePaused
+            ? (payload: { paused: boolean; actor?: string; reason?: string | null }) =>
+                this.apiClient.setQueuePaused!(payload)
+            : null;
+        if (!pauseFn) {
+          return {
+            ok: false as const,
+            error: "BridgeApiClient/RunnerApiClient.setQueuePaused is not available"
+          };
+        }
+        try {
+          const res = await pauseFn(input);
+          return { ok: true as const, queue_paused: res.queue_paused };
+        } catch (err) {
+          if (err instanceof HttpApiError) {
+            const body =
+              err.body && typeof err.body === "object"
+                ? (err.body as Record<string, unknown>)
+                : {};
+            return {
+              ok: false as const,
+              error: typeof body.error === "string" ? body.error : err.message
+            };
+          }
+          return {
+            ok: false as const,
+            error: err instanceof Error ? err.message : String(err)
+          };
         }
       },
 
@@ -1723,6 +1898,21 @@ export class ShipQueueDaemon {
       await this.reconcile();
 
       if (this.telegramClient && this.telegramBridge && !signal.aborted) {
+        await this.telegramClient
+          .setMyCommands(
+            [
+              { command: "status", description: "Статус очереди, запусков и квот" },
+              { command: "pending", description: "Пакеты, ожидающие решения владельца" },
+              { command: "gates", description: "Открытые внешние гейты" },
+              { command: "pause", description: "Поставить очередь на глобальную паузу" },
+              { command: "resume", description: "Снять очередь с глобальной паузы" },
+              { command: "cancel", description: "Сбросить режим ввода или черновик правок" },
+              { command: "help", description: "Список команд управления" }
+            ],
+            signal
+          )
+          .catch(() => undefined);
+
         pollingPromise = this.telegramClient.startPolling({
           onUpdate: async (update) => {
             try {

@@ -11,11 +11,17 @@ const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 export interface InlineKeyboardButton {
   text: string;
-  callback_data: string;
+  callback_data?: string;
+  url?: string;
 }
 
 export interface InlineKeyboardMarkup {
   inline_keyboard: InlineKeyboardButton[][];
+}
+
+export interface TelegramBotCommand {
+  command: string;
+  description: string;
 }
 
 export interface TelegramBotClientOptions {
@@ -136,6 +142,13 @@ export class TelegramBotClient {
 
   getMe(signal?: AbortSignal): Promise<{ id: number; username?: string; first_name?: string }> {
     return this.callJson("getMe", {}, signal);
+  }
+
+  setMyCommands(
+    commands: readonly TelegramBotCommand[],
+    signal?: AbortSignal
+  ): Promise<boolean> {
+    return this.callJson<boolean>("setMyCommands", { commands }, signal);
   }
 
   getUpdates(options: {

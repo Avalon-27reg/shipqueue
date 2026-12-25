@@ -1,7 +1,10 @@
+import net from "node:net";
 import type {
   PublicPackageDto,
   PublicProjectDto,
-  PublicRunDto
+  PublicProviderHealthDto,
+  PublicRunDto,
+  QueuePausedStateSnapshot
 } from "@shipqueue/contracts";
 import type { AcceptanceBrief } from "../deploy/stage-adapter.js";
 import { SecretRedactor } from "../security/redactor.js";
@@ -22,9 +25,10 @@ import {
   buildOwnerInputCard,
   buildOwnerMigrationCard,
   buildRevisionDraftCard,
-  decodeCallbackData
+  decodeCallbackData,
+  encodeCallbackData
 } from "./cards.js";
-import type { TelegramBotClient } from "./client.js";
+import type { InlineKeyboardButton, TelegramBotClient } from "./client.js";
 import { NonceStore } from "./nonce-store.js";
 
 export interface RevisionDraftItem {
@@ -99,6 +103,36 @@ export type DecideRunResult =
       expires_at?: string;
     };
 
+export interface MobilePendingCard {
+  ctx: TelegramRunContext;
+  reason: string;
+  brief?: AcceptanceBrief;
+}
+
+export interface MobileOpenGate {
+  gateId: string;
+  projectName?: string;
+  packageKey: string;
+  label: string;
+}
+
+export type MobileProviderHealthSummary = Omit<PublicProviderHealthDto, "updated_at"> & {
+  updated_at?: string;
+};
+
+export interface MobileStatusSummary {
+  queuePaused: QueuePausedStateSnapshot;
+  draining: boolean;
+  activeRunsCount: number;
+  pendingDecisionRunsCount: number;
+  openGatesCount: number;
+  providers: MobileProviderHealthSummary[];
+}
+
+export type ActiveChatReplyTarget =
+  | { kind: "gate_reply"; gateId: string; packageKey?: string; label?: string }
+  | { kind: "owner_input"; runId: string; packageKey?: string };
+
 export interface TelegramBridgeApi {
   getRunContext(runId: string): Promise<TelegramRunContext | null>;
   findAwaitingOwnerInputRun?(): Promise<TelegramRunContext | null>;
@@ -106,6 +140,7 @@ export interface TelegramBridgeApi {
   satisfyGate(input: {
     gate_id: string;
     satisfied_by: string;
+    resolution_note?: string | null;
   }): Promise<{ ok: boolean; error?: string }>;
   getRevisionDraft(runId: string): Promise<RevisionDraftRecord | null>;
   findActiveRevisionDraftByChat(chatId: string): Promise<RevisionDraftRecord | null>;
@@ -116,6 +151,16 @@ export interface TelegramBridgeApi {
     append?: boolean;
   }): Promise<RevisionDraftRecord>;
   deleteRevisionDraft(runId: string): Promise<void>;
+  getMobileStatusSummary?(): Promise<MobileStatusSummary>;
+  listPendingCardsAndGates?(): Promise<{
+    cards: MobilePendingCard[];
+    openGates: MobileOpenGate[];
+  }>;
+  setQueuePaused?(input: {
+    paused: boolean;
+    actor: string;
+    reason?: string | null;
+  }): Promise<{ ok: true; queue_paused: QueuePausedStateSnapshot } | { ok: false; error: string }>;
   checkProdStatus?(runId: string): Promise<{ summary: string }>;
   verifyRollbackCompatible?(runId: string): Promise<boolean>;
   executeRollback?(runId: string): Promise<{ ok: boolean; summary: string }>;
@@ -146,6 +191,7 @@ export class TelegramAcceptanceBridge {
   private readonly maxRevisionRounds: number;
   private readonly adminPublicUrl: string | null;
   private readonly redactor: SecretRedactor;
+  private readonly activeReplyTargets = new Map<string, ActiveChatReplyTarget>();
 
   constructor(options: TelegramAcceptanceBridgeOptions) {
     this.tg = options.telegramClient;
@@ -302,14 +348,395 @@ export class TelegramAcceptanceBridge {
     return { handled: false, reason: "ignored" };
   }
 
+  private resolveAdminLink(): string | null {
+    if (!this.adminPublicUrl) return null;
+    const cleaned = this.adminPublicUrl.trim().replace(/\/+$/, "");
+    if (!/^https?:\/\//i.test(cleaned)) return null;
+    return cleaned.endsWith("/admin") ? cleaned : `${cleaned}/admin`;
+  }
+
+  private isTelegramInlineButtonPublicUrl(rawUrl: string): boolean {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    if (!host || net.isIP(host) !== 0) return false;
+    if (
+      host === "localhost" ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal")
+    ) {
+      return false;
+    }
+    return host.includes(".");
+  }
+
+  private clearRunReplyTarget(chatId: string, runId: string): void {
+    const cur = this.activeReplyTargets.get(chatId);
+    if (cur?.kind === "owner_input" && cur.runId === runId) {
+      this.activeReplyTargets.delete(chatId);
+    }
+  }
+
+  private async handleCancelCommand(chatId: string): Promise<BridgeHandleResult> {
+    const hadTarget = this.activeReplyTargets.delete(chatId);
+    const activeDraft = await this.api.findActiveRevisionDraftByChat(chatId);
+    if (activeDraft) {
+      await this.api.deleteRevisionDraft(activeDraft.run_id);
+    }
+    const text =
+      hadTarget || activeDraft
+        ? "Активный режим ввода и черновик правок сброшены. Сам запуск остаётся без изменений."
+        : "Сейчас нет активного режима ввода или черновика правок.";
+    await this.tg.sendMessage({ chatId, text });
+    return { handled: true, reason: "input_cancelled" };
+  }
+
+  private async sendHelpMessage(chatId: string): Promise<BridgeHandleResult> {
+    const adminLink = this.resolveAdminLink();
+    const lines = [
+      "[ShipQueue] Мобильный пульт конвейера",
+      "",
+      "Команды:",
+      "/status - сводка очереди, активных потоков и квот",
+      "/pending - показать все пакеты, ожидающие вашего решения",
+      "/gates - показать все открытые внешние гейты",
+      "/pause [причина] - поставить конвейер на глобальную паузу",
+      "/resume - снять конвейер с глобальной паузы",
+      "/cancel - сбросить режим ввода ответа или черновик правок",
+      "/help - список команд"
+    ];
+    if (adminLink) {
+      lines.push("", `Веб-доска: ${adminLink}`);
+    }
+    const rows: InlineKeyboardButton[][] = [
+      [{ text: "Статус очереди", callback_data: encodeCallbackData({ op: "st" }) }]
+    ];
+    if (adminLink && this.isTelegramInlineButtonPublicUrl(adminLink)) {
+      rows.push([{ text: "Открыть /admin", url: adminLink }]);
+    }
+    await this.tg.sendMessage({
+      chatId,
+      text: this.redactor.redactString(lines.join("\n")),
+      replyMarkup: { inline_keyboard: rows }
+    });
+    return { handled: true, reason: "help_sent" };
+  }
+
+  private async sendStatusSummary(chatId: string): Promise<BridgeHandleResult> {
+    if (!this.api.getMobileStatusSummary) {
+      await this.tg.sendMessage({
+        chatId,
+        text: "Сводка статуса очереди недоступна в текущей конфигурации раннера."
+      });
+      return { handled: true, reason: "status_not_configured" };
+    }
+
+    const summary = await this.api.getMobileStatusSummary();
+    const adminLink = this.resolveAdminLink();
+    const queueLabel = summary.queuePaused.paused
+      ? `на паузе${summary.queuePaused.reason ? ` (${summary.queuePaused.reason})` : ""}`
+      : summary.draining
+        ? "дренируется перед обновлением"
+        : "работает";
+
+    const lines = [
+      "[ShipQueue] Статус конвейера",
+      `Очередь: ${queueLabel}`,
+      `В работе: ${summary.activeRunsCount}`,
+      `Ждут решения: ${summary.pendingDecisionRunsCount}`,
+      `Открытых гейтов: ${summary.openGatesCount}`
+    ];
+
+    if (summary.providers.length > 0) {
+      lines.push("", "Пулы моделей:");
+      for (const pool of summary.providers) {
+        const quotas: string[] = [];
+        if (pool.remaining_5h_pct != null) quotas.push(`5ч ${pool.remaining_5h_pct}%`);
+        if (pool.remaining_weekly_pct != null) quotas.push(`нед ${pool.remaining_weekly_pct}%`);
+        const quotaSuffix = quotas.length > 0 ? ` (${quotas.join(", ")})` : "";
+        lines.push(`- ${pool.pool_id}: ${pool.status}${quotaSuffix}`);
+      }
+    }
+
+    if (adminLink) {
+      lines.push("", `Панель: ${adminLink}`);
+    }
+
+    const rows: InlineKeyboardButton[][] = [
+      [
+        summary.queuePaused.paused
+          ? { text: "Возобновить очередь", callback_data: encodeCallbackData({ op: "qr" }) }
+          : { text: "Пауза очереди", callback_data: encodeCallbackData({ op: "qp" }) }
+      ],
+      [
+        {
+          text: `Открытые гейты (${summary.openGatesCount})`,
+          callback_data: encodeCallbackData({ op: "gl" })
+        },
+        {
+          text: `Ждут решения (${summary.pendingDecisionRunsCount})`,
+          callback_data: encodeCallbackData({ op: "pl" })
+        }
+      ]
+    ];
+    if (adminLink && this.isTelegramInlineButtonPublicUrl(adminLink)) {
+      rows.push([{ text: "Открыть /admin", url: adminLink }]);
+    }
+
+    await this.tg.sendMessage({
+      chatId,
+      text: this.redactor.redactString(lines.join("\n")),
+      replyMarkup: { inline_keyboard: rows }
+    });
+    return { handled: true, reason: "status_sent" };
+  }
+
+  private async sendOpenGatesList(chatId: string): Promise<BridgeHandleResult> {
+    if (!this.api.listPendingCardsAndGates) {
+      await this.tg.sendMessage({
+        chatId,
+        text: "Чтение внешних гейтов недоступно в текущей конфигурации раннера."
+      });
+      return { handled: true, reason: "gates_not_configured" };
+    }
+
+    const { openGates } = await this.api.listPendingCardsAndGates();
+    if (openGates.length === 0) {
+      await this.tg.sendMessage({
+        chatId,
+        text: "Открытых внешних гейтов сейчас нет."
+      });
+      return { handled: true, reason: "gates_empty" };
+    }
+
+    for (const gate of openGates) {
+      await this.sendExternalGateCard(chatId, gate);
+    }
+    return { handled: true, reason: "gates_sent" };
+  }
+
+  private async sendPendingDecisionsList(chatId: string): Promise<BridgeHandleResult> {
+    if (!this.api.listPendingCardsAndGates) {
+      await this.tg.sendMessage({
+        chatId,
+        text: "Список ожидающих пакетов недоступен в текущей конфигурации раннера."
+      });
+      return { handled: true, reason: "pending_not_configured" };
+    }
+
+    const { cards } = await this.api.listPendingCardsAndGates();
+    const actionable = cards.filter((c) => c.ctx.run.status !== "WAITING_QUOTA");
+    if (actionable.length === 0) {
+      await this.tg.sendMessage({
+        chatId,
+        text: "Сейчас ни один пакет не ждёт решения."
+      });
+      return { handled: true, reason: "pending_empty" };
+    }
+
+    for (const item of actionable) {
+      const { ctx, reason, brief } = item;
+      switch (ctx.run.status) {
+        case "AWAITING_OWNER_INPUT":
+          await this.sendOwnerInputCard(chatId, ctx);
+          break;
+        case "AWAITING_ACCEPTANCE":
+          if (brief) {
+            await this.sendAcceptanceCard(chatId, ctx, brief);
+          } else {
+            await this.sendAttentionCard(chatId, ctx, reason);
+          }
+          break;
+        case "AWAITING_OWNER_MIGRATION":
+          await this.sendOwnerMigrationCard(chatId, ctx);
+          break;
+        case "NEEDS_RESCOPE":
+          await this.sendNeedsRescopeCard(chatId, ctx, reason);
+          break;
+        case "DEPLOY_UNKNOWN":
+          await this.sendDeployUnknownCard(chatId, ctx, reason);
+          break;
+        default:
+          await this.sendAttentionCard(chatId, ctx, reason);
+          break;
+      }
+    }
+    return { handled: true, reason: "pending_sent" };
+  }
+
+  private async handleSetQueuePaused(
+    chatId: string,
+    userId: string,
+    paused: boolean,
+    reason?: string
+  ): Promise<BridgeHandleResult> {
+    if (!this.api.setQueuePaused) {
+      await this.tg.sendMessage({
+        chatId,
+        text: "Управление глобальной паузой недоступно в текущей конфигурации раннера."
+      });
+      return { handled: true, reason: "queue_pause_not_configured" };
+    }
+
+    const trimmedReason = reason?.trim() || null;
+    const res = await this.api.setQueuePaused({
+      paused,
+      actor: `telegram:${userId}`,
+      reason: trimmedReason
+    });
+
+    if (!res.ok) {
+      await this.tg.sendMessage({
+        chatId,
+        text: this.redactor.redactString(`Не удалось обновить статус очереди: ${res.error}`)
+      });
+      return { handled: true, reason: "queue_pause_error" };
+    }
+
+    if (paused) {
+      const suffix = res.queue_paused.reason ? ` Причина: ${res.queue_paused.reason}.` : "";
+      await this.tg.sendMessage({
+        chatId,
+        text: this.redactor.redactString(
+          `Конвейер поставлен на глобальную паузу - новые пакеты не берутся в работу.${suffix}`
+        ),
+        replyMarkup: {
+          inline_keyboard: [
+            [{ text: "Возобновить очередь", callback_data: encodeCallbackData({ op: "qr" }) }]
+          ]
+        }
+      });
+      return { handled: true, reason: "queue_paused" };
+    }
+
+    await this.tg.sendMessage({
+      chatId,
+      text: "Глобальная пауза снята - очередь снова берёт пакеты в работу.",
+      replyMarkup: {
+        inline_keyboard: [
+          [{ text: "Статус очереди", callback_data: encodeCallbackData({ op: "st" }) }]
+        ]
+      }
+    });
+    return { handled: true, reason: "queue_resumed" };
+  }
+
+  private async resolveAwaitingOwnerInputRuns(): Promise<TelegramRunContext[]> {
+    if (this.api.listPendingCardsAndGates) {
+      const { cards } = await this.api.listPendingCardsAndGates();
+      const awaiting = cards
+        .filter((c) => c.ctx.run.status === "AWAITING_OWNER_INPUT")
+        .map((c) => c.ctx);
+      if (awaiting.length > 0) {
+        return awaiting;
+      }
+    }
+    if (this.api.findAwaitingOwnerInputRun) {
+      const single = await this.api.findAwaitingOwnerInputRun();
+      if (single && single.run.status === "AWAITING_OWNER_INPUT") {
+        return [single];
+      }
+    }
+    return [];
+  }
+
   private async handleMessage(
     msg: TelegramMessage,
     chatId: string,
     userId: string
   ): Promise<BridgeHandleResult> {
     const nowIso = new Date().toISOString();
+    const rawText = msg.text?.trim() ?? "";
 
-    // 1. Check persistent revision_drafts in DB for this chat (survives runner restarts)
+    // 0. Bot slash commands (supports both /status and /status@BotName)
+    if (rawText.startsWith("/")) {
+      const cmdMatch = /^\/([a-z_]+)(?:@[a-z0-9_]+)?(?:\s+([\s\S]*))?$/i.exec(rawText);
+      const command = cmdMatch?.[1]?.toLowerCase() ?? "";
+      const cmdArgs = cmdMatch?.[2]?.trim() ?? "";
+
+      switch (command) {
+        case "status":
+          return this.sendStatusSummary(chatId);
+        case "gates":
+          return this.sendOpenGatesList(chatId);
+        case "pending":
+          return this.sendPendingDecisionsList(chatId);
+        case "pause":
+          return this.handleSetQueuePaused(chatId, userId, true, cmdArgs || undefined);
+        case "resume":
+          return this.handleSetQueuePaused(chatId, userId, false);
+        case "cancel":
+          return this.handleCancelCommand(chatId);
+        case "help":
+        case "start":
+          return this.sendHelpMessage(chatId);
+        default:
+          await this.tg.sendMessage({
+            chatId,
+            text: "Неизвестная команда. Отправьте /help для списка доступных команд."
+          });
+          return { handled: true, reason: "unknown_command" };
+      }
+    }
+
+    const activeTarget = this.activeReplyTargets.get(chatId);
+
+    // 1a. Explicit gate textual reply mode ("gr") - strictly higher priority than revision_draft
+    if (activeTarget?.kind === "gate_reply" && rawText.length > 0 && !rawText.startsWith("/")) {
+      const res = await this.api.satisfyGate({
+        gate_id: activeTarget.gateId,
+        satisfied_by: `telegram:${userId}`,
+        resolution_note: this.redactor.redactString(rawText)
+      });
+      if (res.ok) {
+        this.activeReplyTargets.delete(chatId);
+        await this.tg.sendMessage({
+          chatId,
+          text: "Решение сохранено, гейт закрыт."
+        });
+        return { handled: true, reason: "gate_reply_satisfied" };
+      }
+      await this.tg.sendMessage({
+        chatId,
+        text: this.redactor.redactString(
+          `Не удалось закрыть гейт: ${res.error ?? "ошибка сервера"}`
+        )
+      });
+      return { handled: true, reason: "gate_reply_error" };
+    }
+
+    // 1b. Explicit targeted AWAITING_OWNER_INPUT mode ("oi") - strictly higher priority than revision_draft
+    if (activeTarget?.kind === "owner_input" && rawText.length > 0 && !rawText.startsWith("/")) {
+      const targetedCtx = await this.api.getRunContext(activeTarget.runId);
+      const targetLabel =
+        targetedCtx?.package.key ?? activeTarget.packageKey ?? activeTarget.runId.slice(0, 8);
+      const res = await this.api.decideRun({
+        run_id: activeTarget.runId,
+        action: "submit_owner_input",
+        idempotency_key: `tg:owner_input:${activeTarget.runId}:${msg.message_id}`,
+        actor: `telegram:${userId}`,
+        source: "telegram",
+        comment: this.redactor.redactString(rawText)
+      });
+      if (res.ok) {
+        this.activeReplyTargets.delete(chatId);
+        await this.tg.sendMessage({
+          chatId,
+          text: `Ответ принят для ${targetLabel}. Повторный аудит поставлен в очередь.`
+        });
+        return { handled: true, reason: "owner_input_submitted" };
+      }
+      await this.tg.sendMessage({ chatId, text: `Ошибка принятия ответа: ${res.error}` });
+      return { handled: true, reason: "owner_input_error" };
+    }
+
+    // 2. Check persistent revision_drafts in DB for this chat (survives runner restarts)
     const activeDraft = await this.api.findActiveRevisionDraftByChat(chatId);
     if (activeDraft) {
       const incomingItems: RevisionDraftItem[] = [];
@@ -321,10 +748,10 @@ export class TelegramAcceptanceBridge {
           caption: msg.caption ? this.redactor.redactString(msg.caption) : undefined,
           at: nowIso
         });
-      } else if (msg.text && msg.text.trim().length > 0) {
+      } else if (rawText.length > 0 && !rawText.startsWith("/")) {
         incomingItems.push({
           type: "text",
-          text: this.redactor.redactString(msg.text.trim()),
+          text: this.redactor.redactString(rawText),
           at: nowIso
         });
       }
@@ -350,17 +777,18 @@ export class TelegramAcceptanceBridge {
       return { handled: true, reason: "revision_draft_appended" };
     }
 
-    // 2. Otherwise check if a run is waiting for owner audit input (AWAITING_OWNER_INPUT)
-    if (msg.text && msg.text.trim().length > 0 && this.api.findAwaitingOwnerInputRun) {
-      const awaitingCtx = await this.api.findAwaitingOwnerInputRun();
-      if (awaitingCtx && awaitingCtx.run.status === "AWAITING_OWNER_INPUT") {
+    // 3. Implicit single AWAITING_OWNER_INPUT run (or ambiguity hint when multiple await)
+    if (rawText.length > 0 && !rawText.startsWith("/")) {
+      const awaitingRuns = await this.resolveAwaitingOwnerInputRuns();
+      if (awaitingRuns.length === 1) {
+        const awaitingCtx = awaitingRuns[0]!;
         const res = await this.api.decideRun({
           run_id: awaitingCtx.run.id,
           action: "submit_owner_input",
           idempotency_key: `tg:owner_input:${awaitingCtx.run.id}:${msg.message_id}`,
           actor: `telegram:${userId}`,
           source: "telegram",
-          comment: this.redactor.redactString(msg.text.trim())
+          comment: this.redactor.redactString(rawText)
         });
         if (res.ok) {
           await this.tg.sendMessage({
@@ -371,6 +799,24 @@ export class TelegramAcceptanceBridge {
         }
         await this.tg.sendMessage({ chatId, text: `Ошибка принятия ответа: ${res.error}` });
         return { handled: true, reason: "owner_input_error" };
+      }
+
+      if (awaitingRuns.length > 1) {
+        const listLines = awaitingRuns.map(
+          (item) => `- [${item.project.name}] ${item.package.key}: ${item.package.title}`
+        );
+        await this.tg.sendMessage({
+          chatId,
+          text: this.redactor.redactString(
+            [
+              "Сейчас ответа владельца ждут несколько пакетов:",
+              ...listLines,
+              "",
+              "Нажмите «Ответить на вопросы» на нужной карточке (или вызовите /pending), чтобы привязать ответ к конкретному запуску."
+            ].join("\n")
+          )
+        });
+        return { handled: true, reason: "owner_input_ambiguous" };
       }
     }
 
@@ -395,10 +841,14 @@ export class TelegramAcceptanceBridge {
     const msgTag = cb.message?.message_id ? String(cb.message.message_id) : cb.id;
     const actor = `telegram:${userId}`;
 
-    // External gate closure
+    // External gate closure without text
     if (parsed.op === "gt") {
       const res = await this.api.satisfyGate({ gate_id: parsed.id, satisfied_by: actor });
       if (res.ok) {
+        const curTarget = this.activeReplyTargets.get(chatId);
+        if (curTarget?.kind === "gate_reply" && curTarget.gateId === parsed.id) {
+          this.activeReplyTargets.delete(chatId);
+        }
         await this.tg.answerCallbackQuery({ callbackQueryId: cb.id, text: "Гейт закрыт" });
         await this.tg.sendMessage({ chatId, text: `Ручной гейт ${parsed.id.slice(0, 8)} закрыт.` });
         return { handled: true, reason: "gate_satisfied" };
@@ -411,6 +861,71 @@ export class TelegramAcceptanceBridge {
       return { handled: true, reason: "gate_error" };
     }
 
+    // External gate textual reply mode
+    if (parsed.op === "gr") {
+      let packageKey: string | undefined;
+      let label: string | undefined;
+      if (this.api.listPendingCardsAndGates) {
+        const pending = await this.api.listPendingCardsAndGates().catch(() => null);
+        const found = pending?.openGates.find((g) => g.gateId === parsed.id);
+        packageKey = found?.packageKey;
+        label = found?.label;
+      }
+      this.activeReplyTargets.set(chatId, {
+        kind: "gate_reply",
+        gateId: parsed.id,
+        packageKey,
+        label
+      });
+      await this.tg.answerCallbackQuery({ callbackQueryId: cb.id, text: "Жду текст решения" });
+      const header =
+        packageKey || label
+          ? `Гейт${packageKey ? ` (${packageKey})` : ""}${label ? `: ${label}` : ""}\n`
+          : "";
+      await this.tg.sendMessage({
+        chatId,
+        text: this.redactor.redactString(
+          `${header}Напишите решение для гейта одним сообщением - я передам его агенту и закрою гейт.`
+        ),
+        replyMarkup: {
+          inline_keyboard: [
+            [{ text: "Отменить ввод", callback_data: encodeCallbackData({ op: "cx" }) }]
+          ]
+        }
+      });
+      return { handled: true, reason: "gate_reply_prompted" };
+    }
+
+    // Cancel active text reply mode
+    if (parsed.op === "cx") {
+      this.activeReplyTargets.delete(chatId);
+      await this.tg.answerCallbackQuery({ callbackQueryId: cb.id, text: "Ввод отменён" });
+      await this.tg.sendMessage({ chatId, text: "Режим ожидания ответа отменён." });
+      return { handled: true, reason: "reply_cancelled" };
+    }
+
+    // Mobile dashboard quick actions
+    if (parsed.op === "qp") {
+      await this.tg.answerCallbackQuery({ callbackQueryId: cb.id, text: "Ставлю на паузу" });
+      return this.handleSetQueuePaused(chatId, userId, true);
+    }
+    if (parsed.op === "qr") {
+      await this.tg.answerCallbackQuery({ callbackQueryId: cb.id, text: "Возобновляю очередь" });
+      return this.handleSetQueuePaused(chatId, userId, false);
+    }
+    if (parsed.op === "gl") {
+      await this.tg.answerCallbackQuery({ callbackQueryId: cb.id });
+      return this.sendOpenGatesList(chatId);
+    }
+    if (parsed.op === "pl") {
+      await this.tg.answerCallbackQuery({ callbackQueryId: cb.id });
+      return this.sendPendingDecisionsList(chatId);
+    }
+    if (parsed.op === "st") {
+      await this.tg.answerCallbackQuery({ callbackQueryId: cb.id });
+      return this.sendStatusSummary(chatId);
+    }
+
     const ctx = await this.api.getRunContext(parsed.id);
     if (!ctx) {
       await this.tg.answerCallbackQuery({
@@ -421,8 +936,38 @@ export class TelegramAcceptanceBridge {
       return { handled: true, reason: "run_not_found" };
     }
 
+    if (parsed.op === "oi") {
+      if (ctx.run.status !== "AWAITING_OWNER_INPUT") {
+        await this.tg.answerCallbackQuery({
+          callbackQueryId: cb.id,
+          text: `Запуск уже не ждёт ответа (статус: ${ctx.run.status})`,
+          showAlert: true
+        });
+        return { handled: true, reason: "owner_input_not_awaiting" };
+      }
+      this.activeReplyTargets.set(chatId, {
+        kind: "owner_input",
+        runId: ctx.run.id,
+        packageKey: ctx.package.key
+      });
+      await this.tg.answerCallbackQuery({ callbackQueryId: cb.id, text: "Жду ваш ответ" });
+      await this.tg.sendMessage({
+        chatId,
+        text: this.redactor.redactString(
+          `Напишите ответ на вопросы аудита для пакета ${ctx.package.key} одним сообщением - я передам его в аудит.`
+        ),
+        replyMarkup: {
+          inline_keyboard: [
+            [{ text: "Отменить ввод", callback_data: encodeCallbackData({ op: "cx" }) }]
+          ]
+        }
+      });
+      return { handled: true, reason: "owner_input_prompted" };
+    }
+
     switch (parsed.op) {
       case "sh": {
+        this.clearRunReplyTarget(chatId, ctx.run.id);
         const currentSha = ctx.run.head_commit_sha ?? "";
         if (!currentSha || !parsed.sha || !currentSha.toLowerCase().startsWith(parsed.sha)) {
           await this.tg.answerCallbackQuery({
@@ -513,6 +1058,7 @@ export class TelegramAcceptanceBridge {
       }
 
       case "cs": {
+        this.clearRunReplyTarget(chatId, ctx.run.id);
         const currentSha = ctx.run.head_commit_sha ?? "";
         const consumed = this.nonceStore.consumeNonce({
           nonce: parsed.nonce ?? "",
@@ -552,6 +1098,7 @@ export class TelegramAcceptanceBridge {
       }
 
       case "rv": {
+        this.activeReplyTargets.delete(chatId);
         const existing = await this.api.getRevisionDraft(ctx.run.id);
         const saved = await this.api.saveRevisionDraft({
           run_id: ctx.run.id,
@@ -569,6 +1116,7 @@ export class TelegramAcceptanceBridge {
       }
 
       case "rs": {
+        this.clearRunReplyTarget(chatId, ctx.run.id);
         const draft = await this.api.getRevisionDraft(ctx.run.id);
         if (!draft || draft.items.length === 0) {
           await this.tg.answerCallbackQuery({
@@ -613,6 +1161,7 @@ export class TelegramAcceptanceBridge {
       }
 
       case "ps": {
+        this.clearRunReplyTarget(chatId, ctx.run.id);
         const res = await this.api.decideRun({
           run_id: ctx.run.id,
           action: "pause",
@@ -624,6 +1173,7 @@ export class TelegramAcceptanceBridge {
       }
 
       case "cn": {
+        this.clearRunReplyTarget(chatId, ctx.run.id);
         const res = await this.api.decideRun({
           run_id: ctx.run.id,
           action: "cancel",

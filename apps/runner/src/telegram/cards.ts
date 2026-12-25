@@ -23,13 +23,30 @@ export type CallbackOp =
   | "ck" // check prod status (DEPLOY_UNKNOWN)
   | "rb" // rollback image (DEPLOY_UNKNOWN)
   | "ms" // mark_shipped (DEPLOY_UNKNOWN)
-  | "gt"; // satisfy external gate
+  | "gt" // satisfy external gate without text
+  | "gr" // prompt text reply & satisfy external gate
+  | "oi" // bind text reply to specific AWAITING_OWNER_INPUT run_id
+  | "cx" // cancel active text reply mode in chat
+  | "qp" // global queue pause
+  | "qr" // global queue resume
+  | "gl" // list open external gates
+  | "pl" // list pending owner decisions
+  | "st"; // show mobile queue status summary
+
+export const NIL_CALLBACK_UUID = "00000000-0000-0000-0000-000000000000";
 
 export interface CallbackPayload {
   op: CallbackOp;
-  id: string; // run_id or gate_id UUID
+  id: string; // run_id or gate_id UUID (or NIL_CALLBACK_UUID for id-less ops)
   sha?: string; // head_commit_sha (encoded as 12-char prefix to fit Telegram's 64-byte limit)
   nonce?: string; // 16-char confirmation nonce for destructive_gate
+}
+
+export interface CallbackPayloadInput {
+  op: CallbackOp;
+  id?: string;
+  sha?: string;
+  nonce?: string;
 }
 
 export interface RenderedTelegramCard {
@@ -52,8 +69,18 @@ const VALID_OPS = new Set<CallbackOp>([
   "ck",
   "rb",
   "ms",
-  "gt"
+  "gt",
+  "gr",
+  "oi",
+  "cx",
+  "qp",
+  "qr",
+  "gl",
+  "pl",
+  "st"
 ]);
+
+const IDLESS_OPS = new Set<CallbackOp>(["cx", "qp", "qr", "gl", "pl", "st"]);
 
 function compactUuid(uuid: string): string {
   const cleaned = uuid.replace(/-/g, "").toLowerCase();
@@ -73,23 +100,27 @@ function expandUuid(hex32: string): string | null {
  * Encodes callback payload strictly within Telegram's 64-byte callback_data limit.
  * Max length: sq:cs:<32-hex>:<16-hex> = 55 bytes.
  */
-export function encodeCallbackData(payload: CallbackPayload): string {
-  const compactId = compactUuid(payload.id);
+export function encodeCallbackData(payload: CallbackPayloadInput): string {
   let encoded: string;
-  if (payload.op === "cs") {
-    const nonce = (payload.nonce ?? "").trim();
-    if (!/^[0-9a-f]{8,20}$/i.test(nonce)) {
-      throw new Error("Invalid nonce for confirm_ship callback_data");
-    }
-    encoded = `sq:cs:${compactId}:${nonce}`;
-  } else if (payload.op === "sh" || payload.op === "ap") {
-    const shaPrefix = (payload.sha ?? "").trim().toLowerCase().slice(0, 12);
-    if (!/^[0-9a-f]{7,12}$/.test(shaPrefix)) {
-      throw new Error(`Valid commit SHA required for ${payload.op} callback_data`);
-    }
-    encoded = `sq:${payload.op}:${compactId}:${shaPrefix}`;
+  if (IDLESS_OPS.has(payload.op) && !payload.id) {
+    encoded = `sq:${payload.op}`;
   } else {
-    encoded = `sq:${payload.op}:${compactId}`;
+    const compactId = compactUuid(payload.id ?? "");
+    if (payload.op === "cs") {
+      const nonce = (payload.nonce ?? "").trim();
+      if (!/^[0-9a-f]{8,20}$/i.test(nonce)) {
+        throw new Error("Invalid nonce for confirm_ship callback_data");
+      }
+      encoded = `sq:cs:${compactId}:${nonce}`;
+    } else if (payload.op === "sh" || payload.op === "ap") {
+      const shaPrefix = (payload.sha ?? "").trim().toLowerCase().slice(0, 12);
+      if (!/^[0-9a-f]{7,12}$/.test(shaPrefix)) {
+        throw new Error(`Valid commit SHA required for ${payload.op} callback_data`);
+      }
+      encoded = `sq:${payload.op}:${compactId}:${shaPrefix}`;
+    } else {
+      encoded = `sq:${payload.op}:${compactId}`;
+    }
   }
 
   if (Buffer.byteLength(encoded, "utf8") > 64) {
@@ -98,14 +129,19 @@ export function encodeCallbackData(payload: CallbackPayload): string {
   return encoded;
 }
 
-export function decodeCallbackData(raw: string): CallbackPayload | null {
+export function decodeCallbackData(raw: string | undefined | null): CallbackPayload | null {
+  if (!raw) return null;
   const parts = raw.trim().split(":");
-  if (parts.length < 3 || parts.length > 4 || parts[0] !== "sq") {
+  if (parts.length < 2 || parts.length > 4 || parts[0] !== "sq") {
     return null;
   }
   const op = parts[1] as CallbackOp;
   if (!VALID_OPS.has(op)) {
     return null;
+  }
+  if (parts.length === 2) {
+    if (!IDLESS_OPS.has(op)) return null;
+    return { op, id: NIL_CALLBACK_UUID };
   }
   const id = expandUuid(parts[2] ?? "");
   if (!id) {
@@ -160,6 +196,12 @@ export function buildOwnerInputCard(
     text,
     replyMarkup: {
       inline_keyboard: [
+        [
+          {
+            text: "Ответить на вопросы",
+            callback_data: encodeCallbackData({ op: "oi", id: input.run.id })
+          }
+        ],
         [
           { text: "Пауза", callback_data: encodeCallbackData({ op: "ps", id: input.run.id }) },
           { text: "Отменить", callback_data: encodeCallbackData({ op: "cn", id: input.run.id }) }
@@ -606,7 +648,11 @@ export function buildExternalGateCard(
       inline_keyboard: [
         [
           {
-            text: "Закрыть гейт",
+            text: "Ответить и закрыть",
+            callback_data: encodeCallbackData({ op: "gr", id: input.gateId })
+          },
+          {
+            text: "Закрыть без текста",
             callback_data: encodeCallbackData({ op: "gt", id: input.gateId })
           }
         ]

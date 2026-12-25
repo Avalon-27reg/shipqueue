@@ -1,6 +1,7 @@
 import { and, asc, desc, eq, gt, inArray, isNull, ne } from "drizzle-orm";
 import {
   MAX_RUN_ARTIFACT_BYTES,
+  toPublicExternalGateDto,
   toPublicPackageDto,
   toPublicProjectDto,
   toPublicProviderHealthDto,
@@ -16,6 +17,7 @@ import {
   type PublicRunDto,
   type PublicRunEventDto,
   type PublicRunPhaseDto,
+  type QueuePausedStateSnapshot,
   type RunArtifactKind
 } from "@shipqueue/contracts";
 import {
@@ -33,6 +35,7 @@ import {
   type ShipQueueDb
 } from "@shipqueue/db";
 import { getWebSecretRedactor } from "./auth";
+import { getQueuePausedState } from "./self-improve-service";
 
 const RUNNER_ONLINE_THRESHOLD_MS = 90_000;
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -69,12 +72,14 @@ export interface AdminExternalGateDto {
   status: "pending" | "satisfied";
   satisfied_by: string | null;
   satisfied_at: string | null;
+  resolution_note: string | null;
   created_at: string;
 }
 
 export interface AdminRunDetailDto extends PublicRunDto {
   phases: PublicRunPhaseDto[];
   artifacts: PublicRunArtifactDto[];
+  open_questions?: string[];
   checkpoints: Array<{
     step_key: string;
     commit_sha: string | null;
@@ -122,6 +127,7 @@ export interface AdminOverviewResponseDto {
   providers: PublicProviderHealthDto[];
   runners: AdminRunnerStatusDto[];
   incidents_count: number;
+  queue_paused: QueuePausedStateSnapshot;
   server_time: string;
 }
 
@@ -136,30 +142,39 @@ export async function getAdminOverview(
 ): Promise<AdminOverviewResponseDto> {
   const redactor = getWebSecretRedactor();
 
-  const [projectRows, packageRows, runRows, gateRows, providerRows, runnerRows, activeIncidentRows] =
-    await Promise.all([
-      db.select().from(projects).orderBy(asc(projects.createdAt), asc(projects.slug)),
-      db
-        .select()
-        .from(packages)
-        .orderBy(desc(packages.priorityScore), asc(packages.createdAt), asc(packages.key)),
-      db.select().from(runs).orderBy(desc(runs.attemptNo), desc(runs.createdAt)),
-      db.select().from(externalGates).orderBy(asc(externalGates.createdAt)),
-      db.select().from(providerHealth).orderBy(asc(providerHealth.poolId)),
-      db
-        .select({
-          id: runners.id,
-          name: runners.name,
-          lastSeenAt: runners.lastSeenAt
-        })
-        .from(runners)
-        .where(isNull(runners.revokedAt))
-        .orderBy(asc(runners.name)),
-      db
-        .select({ id: systemIncidents.id })
-        .from(systemIncidents)
-        .where(inArray(systemIncidents.status, ["open", "fix_in_progress", "ready_for_approval"]))
-    ]);
+  const [
+    projectRows,
+    packageRows,
+    runRows,
+    gateRows,
+    providerRows,
+    runnerRows,
+    activeIncidentRows,
+    queuePaused
+  ] = await Promise.all([
+    db.select().from(projects).orderBy(asc(projects.createdAt), asc(projects.slug)),
+    db
+      .select()
+      .from(packages)
+      .orderBy(desc(packages.priorityScore), asc(packages.createdAt), asc(packages.key)),
+    db.select().from(runs).orderBy(desc(runs.attemptNo), desc(runs.createdAt)),
+    db.select().from(externalGates).orderBy(asc(externalGates.createdAt)),
+    db.select().from(providerHealth).orderBy(asc(providerHealth.poolId)),
+    db
+      .select({
+        id: runners.id,
+        name: runners.name,
+        lastSeenAt: runners.lastSeenAt
+      })
+      .from(runners)
+      .where(isNull(runners.revokedAt))
+      .orderBy(asc(runners.name)),
+    db
+      .select({ id: systemIncidents.id })
+      .from(systemIncidents)
+      .where(inArray(systemIncidents.status, ["open", "fix_in_progress", "ready_for_approval"])),
+    getQueuePausedState(db)
+  ]);
 
   // Latest run per package (runs already ordered by attempt_no DESC, created_at DESC)
   const latestRunByPackage = new Map<string, typeof runs.$inferSelect>();
@@ -171,7 +186,7 @@ export async function getAdminOverview(
 
   const relevantRunIds = Array.from(latestRunByPackage.values()).map((r) => r.id);
 
-  const [phaseRows, artifactRows, checkpointRows] =
+  const [phaseRows, artifactRows, checkpointRows, ownerInputEventRows] =
     relevantRunIds.length > 0
       ? await Promise.all([
           db
@@ -200,9 +215,35 @@ export async function getAdminOverview(
               payloadJson: stepCheckpoints.payloadJson
             })
             .from(stepCheckpoints)
-            .where(inArray(stepCheckpoints.runId, relevantRunIds))
+            .where(inArray(stepCheckpoints.runId, relevantRunIds)),
+          db
+            .select({
+              runId: runEvents.runId,
+              seq: runEvents.seq,
+              payloadJson: runEvents.payloadJson
+            })
+            .from(runEvents)
+            .where(
+              and(
+                inArray(runEvents.runId, relevantRunIds),
+                eq(runEvents.eventType, "audit.needs_owner_input")
+              )
+            )
+            .orderBy(desc(runEvents.seq))
         ])
-      : [[], [], []];
+      : [[], [], [], []];
+
+  const openQuestionsByRun = new Map<string, string[]>();
+  for (const ev of ownerInputEventRows) {
+    if (openQuestionsByRun.has(ev.runId)) continue;
+    const rawQuestions = ev.payloadJson?.open_questions;
+    const questions = Array.isArray(rawQuestions)
+      ? rawQuestions
+          .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+          .map((item) => redactor.redactString(item.trim()))
+      : [];
+    openQuestionsByRun.set(ev.runId, questions);
+  }
 
   const phasesByRun = new Map<string, PublicRunPhaseDto[]>();
   for (const ph of phaseRows) {
@@ -253,15 +294,7 @@ export async function getAdminOverview(
   const gatesByPackage = new Map<string, AdminExternalGateDto[]>();
   for (const g of gateRows) {
     const list = gatesByPackage.get(g.packageId) ?? [];
-    list.push({
-      id: g.id,
-      package_id: g.packageId,
-      label: g.label,
-      status: g.status,
-      satisfied_by: g.satisfiedBy,
-      satisfied_at: g.satisfiedAt?.toISOString() ?? null,
-      created_at: g.createdAt.toISOString()
-    });
+    list.push(toPublicExternalGateDto(g as unknown as Record<string, unknown>, redactor));
     gatesByPackage.set(g.packageId, list);
   }
 
@@ -291,6 +324,7 @@ export async function getAdminOverview(
             : redactor.redactValue(baseRun.premerge_verdict_json),
         phases: phasesByRun.get(latestRunRow.id) ?? [],
         artifacts: artifactsByRun.get(latestRunRow.id) ?? [],
+        open_questions: openQuestionsByRun.get(latestRunRow.id) ?? [],
         checkpoints: checkpointsByRun.get(latestRunRow.id) ?? []
       };
 
@@ -371,6 +405,7 @@ export async function getAdminOverview(
     providers: providersDto,
     runners: runnersDto,
     incidents_count: activeIncidentRows.length,
+    queue_paused: queuePaused,
     server_time: now.toISOString()
   };
 }

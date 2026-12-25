@@ -47,6 +47,8 @@ export function AdminDashboardClient({
   const [busyPoolId, setBusyPoolId] = useState<string | null>(null);
   const [probingAll, setProbingAll] = useState(false);
   const [busyGateId, setBusyGateId] = useState<string | null>(null);
+  const [gateNotes, setGateNotes] = useState<Record<string, string>>({});
+  const [togglingQueuePause, setTogglingQueuePause] = useState(false);
   const [activeTab, setActiveTab] = useState<"board" | "incidents">("board");
   const [showKanban, setShowKanban] = useState(false);
   const [incidents, setIncidents] = useState<AdminIncidentListItemDto[]>([]);
@@ -207,6 +209,49 @@ export function AdminDashboardClient({
     [overview.runners]
   );
 
+  const queuePaused = overview.queue_paused ?? {
+    paused: false,
+    paused_by: null,
+    paused_at: null,
+    reason: null
+  };
+
+  async function handleToggleQueuePause() {
+    const nextPaused = !queuePaused.paused;
+    setTogglingQueuePause(true);
+    setBannerError(null);
+    setBannerInfo(null);
+    try {
+      const res = await fetch("/api/admin/queue/pause", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-csrf-token": csrfToken
+        },
+        body: JSON.stringify({ paused: nextPaused })
+      });
+      if (res.status === 401) {
+        handleAuthExpired();
+        return;
+      }
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        setBannerError(body.error ?? "Не удалось переключить паузу очереди");
+        return;
+      }
+      setBannerInfo(
+        nextPaused
+          ? "Конвейер поставлен на глобальную паузу"
+          : "Глобальная пауза очереди снята"
+      );
+      await refreshOverview();
+    } catch {
+      setBannerError("Ошибка сети при переключении паузы очереди");
+    } finally {
+      setTogglingQueuePause(false);
+    }
+  }
+
   async function handleLogout() {
     await fetch("/api/admin/auth/logout", {
       method: "POST",
@@ -281,6 +326,7 @@ export function AdminDashboardClient({
     setBusyGateId(gateId);
     setBannerError(null);
     setBannerInfo(null);
+    const note = (gateNotes[gateId] ?? "").trim();
     try {
       const res = await fetch("/api/admin/gates/satisfy", {
         method: "POST",
@@ -288,7 +334,10 @@ export function AdminDashboardClient({
           "content-type": "application/json",
           "x-csrf-token": csrfToken
         },
-        body: JSON.stringify({ gate_id: gateId })
+        body: JSON.stringify({
+          gate_id: gateId,
+          ...(note.length > 0 ? { resolution_note: note } : {})
+        })
       });
       if (res.status === 401) {
         handleAuthExpired();
@@ -299,7 +348,12 @@ export function AdminDashboardClient({
         setBannerError(body.error ?? "Не удалось подтвердить гейт");
         return;
       }
-      setBannerInfo("Внешний гейт подтверждён");
+      setGateNotes((prev) => {
+        const copy = { ...prev };
+        delete copy[gateId];
+        return copy;
+      });
+      setBannerInfo("Внешний гейт закрыт");
       await refreshOverview();
     } catch {
       setBannerError("Ошибка сети при подтверждении гейта");
@@ -360,7 +414,7 @@ export function AdminDashboardClient({
     <div className="min-h-screen bg-[#FAF9F7] text-[#1A1918]">
       {/* Top Bar */}
       <header className="border-b border-[#E5E2DC] bg-[#FAF9F7]/95 sm:sticky sm:top-0 sm:z-20 sm:backdrop-blur-sm">
-        <div className="mx-auto flex max-w-[1280px] flex-wrap items-center justify-between gap-4 px-6 py-3.5">
+        <div className="mx-auto flex max-w-[1280px] flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 sm:gap-4">
           <div className="flex items-center gap-3">
             <span className="text-base font-semibold tracking-[-0.02em] text-[#1A1918]">
               ShipQueue
@@ -369,7 +423,7 @@ export function AdminDashboardClient({
             <span className="text-sm text-[#6B6862]">Доска владельца</span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-xs sm:gap-3">
             <div className="flex items-center gap-2 rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-1.5">
               <span
                 className={`inline-block h-2 w-2 rounded-full ${
@@ -381,6 +435,24 @@ export function AdminDashboardClient({
                 {onlineRunnersCount > 0 ? "онлайн" : "офлайн"}
               </span>
             </div>
+
+            <button
+              type="button"
+              data-action="toggle-queue-pause"
+              disabled={togglingQueuePause}
+              onClick={() => void handleToggleQueuePause()}
+              className={`rounded-md border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+                queuePaused.paused
+                  ? "border-[#8A5A00] bg-[#FBF3DB] text-[#8A5A00] hover:border-[#1A1918]"
+                  : "border-[#E5E2DC] bg-[#FFFFFF] text-[#1A1918] hover:border-[#1A1918]"
+              }`}
+            >
+              {togglingQueuePause
+                ? "Сохранение..."
+                : queuePaused.paused
+                  ? "Снять очередь с паузы"
+                  : "Пауза очереди"}
+            </button>
 
             <button
               type="button"
@@ -413,7 +485,22 @@ export function AdminDashboardClient({
         </div>
       </header>
 
-      <main className="mx-auto max-w-[1280px] space-y-6 px-6 py-6">
+      <main className="mx-auto max-w-[1280px] space-y-6 px-4 sm:px-6 py-5 sm:py-6">
+        {queuePaused.paused ? (
+          <div
+            role="status"
+            data-queue-paused-banner
+            className="rounded-lg border border-[#EDE0B5] bg-[#FBF3DB] px-4 py-3 text-sm text-[#8A5A00]"
+          >
+            <p className="font-medium">
+              Конвейер стоит на глобальной паузе - новые пакеты не берутся в работу, пока вы не
+              снимете паузу
+            </p>
+            {queuePaused.reason ? (
+              <p className="mt-1 text-xs text-[#6B6862]">Причина: {queuePaused.reason}</p>
+            ) : null}
+          </div>
+        ) : null}
         {bannerError ? (
           <div
             role="alert"
@@ -637,17 +724,17 @@ export function AdminDashboardClient({
             {selectedProject && selectedProject.open_gates.length > 0 ? (
               <section
                 aria-label="Открытые внешние гейты"
-                className="rounded-xl border border-[#EDE0B5] bg-[#FBF3DB]/55 p-5"
+                className="rounded-xl border border-[#EDE0B5] bg-[#FBF3DB]/55 p-4 sm:p-5"
               >
                 <h2 className="text-sm font-medium text-[#1A1918]">
                   Открытые внешние гейты ({selectedProject.open_gates.length})
                 </h2>
-                <div className="mt-3 space-y-2">
+                <div className="mt-3 space-y-2.5">
                   {selectedProject.open_gates.map((gate) => (
                     <div
                       key={gate.id}
                       data-external-gate-id={gate.id}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#E5E2DC] bg-[#FFFFFF] px-4 py-3"
+                      className="space-y-2.5 rounded-lg border border-[#E5E2DC] bg-[#FFFFFF] px-4 py-3"
                     >
                       <div className="min-w-0">
                         <p className="text-sm font-medium text-[#1A1918]">{gate.label}</p>
@@ -656,14 +743,28 @@ export function AdminDashboardClient({
                           {gate.package_title}
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        disabled={busyGateId === gate.id}
-                        onClick={() => handleSatisfyGate(gate.id)}
-                        className="rounded-md bg-[#1A1918] px-3.5 py-2 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#33312E] disabled:opacity-50"
-                      >
-                        {busyGateId === gate.id ? "Подтверждение..." : "Подтвердить гейт"}
-                      </button>
+                      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                        <input
+                          type="text"
+                          aria-label="Решение / параметры для агента (необязательно)"
+                          placeholder="Решение / параметры для агента (необязательно)"
+                          value={gateNotes[gate.id] ?? ""}
+                          onChange={(e) =>
+                            setGateNotes((prev) => ({ ...prev, [gate.id]: e.target.value }))
+                          }
+                          className="w-full flex-1 rounded-md border border-[#E5E2DC] bg-[#FAF9F7] px-3 py-2 text-base sm:text-xs text-[#1A1918] outline-none focus:border-[#1A1918]"
+                        />
+                        <button
+                          type="button"
+                          disabled={busyGateId === gate.id}
+                          onClick={() => void handleSatisfyGate(gate.id)}
+                          className="shrink-0 rounded-md bg-[#1A1918] px-3.5 py-2 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#33312E] disabled:opacity-50"
+                        >
+                          {busyGateId === gate.id
+                            ? "Сохранение..."
+                            : "Сохранить и закрыть гейт"}
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>

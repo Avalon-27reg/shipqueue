@@ -1,5 +1,6 @@
 import type { PackageRunStatus } from "./state-machine.js";
 import type { PremergeVerdict } from "./premerge-schema.js";
+import { defaultSecretRedactor } from "./secret-redactor.js";
 
 function toIsoString(value: unknown): string {
   if (value instanceof Date) {
@@ -96,6 +97,24 @@ export interface PendingSelfUpdateState {
   new_sha: string;
   release_dir: string;
   prev_boot_id: string | null;
+  created_at: string;
+}
+
+export interface QueuePausedStateSnapshot {
+  paused: boolean;
+  paused_by: string | null;
+  paused_at: string | null;
+  reason: string | null;
+}
+
+export interface PublicExternalGateDto {
+  id: string;
+  package_id: string;
+  label: string;
+  status: "pending" | "satisfied";
+  satisfied_by: string | null;
+  satisfied_at: string | null;
+  resolution_note: string | null;
   created_at: string;
 }
 
@@ -363,6 +382,31 @@ export function toPublicRunEventDto(row: Record<string, unknown>): PublicRunEven
     level: String(row.level),
     message: String(row.message),
     payload_json: (payload ?? null) as Record<string, unknown> | null,
+    created_at: toIsoString(pickField(row, "created_at", "createdAt"))
+  };
+}
+
+export function toPublicExternalGateDto(
+  row: Record<string, unknown>,
+  redactor?: { redactString(input: string): string }
+): PublicExternalGateDto {
+  const activeRedactor =
+    redactor && typeof redactor === "object" && typeof redactor.redactString === "function"
+      ? redactor
+      : defaultSecretRedactor;
+  const satisfiedBy = pickField(row, "satisfied_by", "satisfiedBy");
+  const resolutionNote = pickField(row, "resolution_note", "resolutionNote");
+
+  return {
+    id: String(row.id),
+    package_id: String(pickField(row, "package_id", "packageId")),
+    label: activeRedactor.redactString(String(row.label)),
+    status: String(row.status) as "pending" | "satisfied",
+    satisfied_by:
+      satisfiedBy == null ? null : activeRedactor.redactString(String(satisfiedBy)),
+    satisfied_at: toNullableIsoString(pickField(row, "satisfied_at", "satisfiedAt")),
+    resolution_note:
+      resolutionNote == null ? null : activeRedactor.redactString(String(resolutionNote)),
     created_at: toIsoString(pickField(row, "created_at", "createdAt"))
   };
 }

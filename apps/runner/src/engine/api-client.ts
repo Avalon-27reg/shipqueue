@@ -7,6 +7,7 @@ import type {
   PublicProviderHealthDto,
   PublicRunArtifactDto,
   PublicRunDto,
+  QueuePausedStateSnapshot,
   RunArtifactKind,
   SystemIncidentCategory
 } from "@shipqueue/contracts";
@@ -26,6 +27,7 @@ export interface RunnerSystemStatusResponse {
   web_git_sha: string | null;
   draining: boolean;
   draining_expires_at: string | null;
+  queue_paused?: QueuePausedStateSnapshot;
   pending_self_update: PendingSelfUpdateState | null;
   runner_id: string;
   runner_git_sha: string | null;
@@ -48,6 +50,7 @@ export interface ClaimedWorkResponse {
     commit_sha: string | null;
     payload_json: Record<string, unknown> | null;
   }>;
+  external_gates?: RunnerExternalGateDto[];
   approved_protected_commit_sha: string | null;
   owner_approved_expand_migrations?: boolean;
 }
@@ -59,6 +62,7 @@ export interface RunnerExternalGateDto {
   status: "pending" | "satisfied";
   satisfied_by: string | null;
   satisfied_at: string | null;
+  resolution_note?: string | null;
   created_at: string;
 }
 
@@ -247,7 +251,16 @@ export interface RunnerApiClient {
   }): Promise<RevisionDraftHttpDto>;
   deleteRevisionDraft?(runId: string): Promise<{ deleted: boolean; run_id: string }>;
   decideRun?(input: Record<string, unknown>): Promise<unknown>;
-  satisfyGate?(input: { gate_id: string; satisfied_by?: string }): Promise<unknown>;
+  satisfyGate?(input: {
+    gate_id: string;
+    satisfied_by?: string;
+    resolution_note?: string | null;
+  }): Promise<unknown>;
+  setQueuePaused?(input: {
+    paused: boolean;
+    reason?: string | null;
+    actor?: string;
+  }): Promise<{ ok: boolean; queue_paused: QueuePausedStateSnapshot }>;
   listProviders?(): Promise<{ providers: PublicProviderHealthDto[] }>;
   upsertProviderHealth?(input: {
     pool_id: string;
@@ -289,7 +302,16 @@ export class HttpApiError extends Error {
 
 export interface BridgeApiClient {
   decideRun(input: Record<string, unknown>): Promise<unknown>;
-  satisfyGate(input: { gate_id: string; satisfied_by?: string }): Promise<unknown>;
+  satisfyGate(input: {
+    gate_id: string;
+    satisfied_by?: string;
+    resolution_note?: string | null;
+  }): Promise<unknown>;
+  setQueuePaused(input: {
+    paused: boolean;
+    reason?: string | null;
+    actor?: string;
+  }): Promise<{ ok: boolean; queue_paused: QueuePausedStateSnapshot }>;
 }
 
 export class HttpBridgeApiClient implements BridgeApiClient {
@@ -332,8 +354,20 @@ export class HttpBridgeApiClient implements BridgeApiClient {
     return this.postJson("/api/cli/runs/decide", input);
   }
 
-  satisfyGate(input: { gate_id: string; satisfied_by?: string }): Promise<unknown> {
+  satisfyGate(input: {
+    gate_id: string;
+    satisfied_by?: string;
+    resolution_note?: string | null;
+  }): Promise<unknown> {
     return this.postJson("/api/cli/gates/satisfy", input);
+  }
+
+  setQueuePaused(input: {
+    paused: boolean;
+    reason?: string | null;
+    actor?: string;
+  }): Promise<{ ok: boolean; queue_paused: QueuePausedStateSnapshot }> {
+    return this.postJson("/api/cli/queue/pause", input);
   }
 }
 
@@ -519,8 +553,20 @@ export class HttpRunnerApiClient implements RunnerApiClient {
     return this.postJson("/api/cli/runs/decide", input);
   }
 
-  satisfyGate(input: { gate_id: string; satisfied_by?: string }): Promise<unknown> {
+  satisfyGate(input: {
+    gate_id: string;
+    satisfied_by?: string;
+    resolution_note?: string | null;
+  }): Promise<unknown> {
     return this.postJson("/api/cli/gates/satisfy", input);
+  }
+
+  setQueuePaused(input: {
+    paused: boolean;
+    reason?: string | null;
+    actor?: string;
+  }): Promise<{ ok: boolean; queue_paused: QueuePausedStateSnapshot }> {
+    return this.postJson("/api/cli/queue/pause", input);
   }
 
   listProviders(): Promise<{ providers: PublicProviderHealthDto[] }> {

@@ -68,8 +68,8 @@ export function AdminLoginForm() {
   }
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-md flex-col justify-center px-6 py-16">
-      <div className="rounded-xl border border-[#E5E2DC] bg-[#FFFFFF] p-8">
+    <main className="mx-auto flex min-h-screen max-w-md flex-col justify-center px-4 py-16 sm:px-6">
+      <div className="rounded-xl border border-[#E5E2DC] bg-[#FFFFFF] p-6 sm:p-8">
         <div className="flex items-center gap-2.5">
           <span className="inline-block h-2.5 w-2.5 rounded-full bg-[#1A1918]" />
           <span className="text-sm font-medium text-[#6B6862]">ShipQueue</span>
@@ -100,7 +100,7 @@ export function AdminLoginForm() {
               onChange={(e) => setPassword(e.target.value)}
               disabled={submitting || retryAfterSec > 0}
               placeholder="Введите пароль"
-              className="mt-1.5 block w-full rounded-lg border border-[#E5E2DC] bg-[#FAF9F7] px-3.5 py-2.5 text-sm text-[#1A1918] placeholder-[#8C8880] outline-none transition-colors focus:border-[#1A1918] focus:bg-[#FFFFFF] disabled:opacity-60"
+              className="mt-1.5 block w-full rounded-lg border border-[#E5E2DC] bg-[#FAF9F7] px-3.5 py-2.5 text-base text-[#1A1918] placeholder-[#8C8880] outline-none transition-colors focus:border-[#1A1918] focus:bg-[#FFFFFF] disabled:opacity-60 sm:text-sm"
             />
           </div>
 

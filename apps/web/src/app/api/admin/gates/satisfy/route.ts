@@ -8,6 +8,7 @@ export const dynamic = "force-dynamic";
 const adminSatisfyGateSchema = z
   .object({
     gate_id: z.string().uuid(),
+    resolution_note: z.string().trim().max(4000).nullable().optional(),
     // Ignored if sent by client; server always forces owner:admin
     satisfied_by: z.string().optional()
   })
@@ -36,7 +37,8 @@ export async function POST(request: Request): Promise<Response> {
 
   const result = await satisfyExternalGate(db, {
     gate_id: parsed.data.gate_id,
-    satisfied_by: "owner:admin"
+    satisfied_by: "owner:admin",
+    resolution_note: parsed.data.resolution_note
   });
 
   if (!result.ok) {
