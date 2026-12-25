@@ -650,17 +650,24 @@ export class ShipQueueDaemon {
   private createTelegramBridgeApi(): TelegramBridgeApi {
     const projectSlugs = Object.keys(this.config.projects);
 
-    const loadPendingCardsAndGates = async (): Promise<{
+    const loadPendingCardsAndGates = async (options?: {
+      includeFutureGates?: boolean;
+    }): Promise<{
       cards: MobilePendingCard[];
       openGates: MobileOpenGate[];
+      futureGatesCount?: number;
     }> => {
       if (!this.apiClient.getPendingCards) {
-        return { cards: [], openGates: [] };
+        return { cards: [], openGates: [], futureGatesCount: 0 };
       }
-      const { cards: rawCards, pending_gates: pendingGates = [] } =
-        await this.apiClient.getPendingCards({
-          project_slugs: projectSlugs
-        });
+      const {
+        cards: rawCards,
+        pending_gates: pendingGates = [],
+        future_gates_count: futureGatesCount
+      } = await this.apiClient.getPendingCards({
+        project_slugs: projectSlugs,
+        ...(options?.includeFutureGates ? { include_future_gates: true } : {})
+      });
       const cards = await Promise.all(rawCards.map((item) => this.buildMobilePendingCard(item)));
       const seenGateIds = new Set<string>();
       const openGates: MobileOpenGate[] = [];
@@ -668,27 +675,44 @@ export class ShipQueueDaemon {
       for (const item of rawCards) {
         for (const gate of item.external_gates ?? []) {
           if (gate.status !== "pending" || seenGateIds.has(gate.id)) continue;
+          if (!options?.includeFutureGates && gate.is_blocking_now === false) continue;
           seenGateIds.add(gate.id);
           openGates.push({
             gateId: gate.id,
             projectName: item.project.name,
             packageKey: item.package.key,
-            label: gate.label
+            label: gate.label,
+            description: gate.description ?? null,
+            defaultDecision: gate.default_decision ?? null,
+            options: gate.options ?? [],
+            waitingOnKeys: gate.waiting_on_keys ?? [],
+            isBlockingNow: gate.is_blocking_now ?? ((gate.waiting_on_keys?.length ?? 0) === 0)
           });
         }
       }
       for (const gateItem of pendingGates) {
         if (gateItem.gate.status !== "pending" || seenGateIds.has(gateItem.gate.id)) continue;
+        const waitingOnKeys = gateItem.waiting_on_keys ?? gateItem.gate.waiting_on_keys ?? [];
+        const isBlockingNow =
+          gateItem.is_blocking_now ??
+          gateItem.gate.is_blocking_now ??
+          (waitingOnKeys.length === 0);
+        if (!options?.includeFutureGates && !isBlockingNow) continue;
         seenGateIds.add(gateItem.gate.id);
         openGates.push({
           gateId: gateItem.gate.id,
           projectName: gateItem.project.name,
           packageKey: gateItem.package.key,
-          label: gateItem.gate.label
+          label: gateItem.gate.label,
+          description: gateItem.gate.description ?? null,
+          defaultDecision: gateItem.gate.default_decision ?? null,
+          options: gateItem.gate.options ?? [],
+          waitingOnKeys,
+          isBlockingNow
         });
       }
 
-      return { cards, openGates };
+      return { cards, openGates, futureGatesCount };
     };
 
     return {
@@ -1680,7 +1704,7 @@ export class ShipQueueDaemon {
       if (sent) dispatched += 1;
 
       for (const gate of item.external_gates ?? []) {
-        if (gate.status !== "pending") continue;
+        if (gate.status !== "pending" || gate.is_blocking_now === false) continue;
         const gateKey = `gate:${gate.id}:${gate.status}`;
         if (this.sentCardKeys.has(gateKey)) continue;
         for (const chatId of chatIds) {
@@ -1688,7 +1712,12 @@ export class ShipQueueDaemon {
             gateId: gate.id,
             projectName: item.project.name,
             packageKey: item.package.key,
-            label: gate.label
+            label: gate.label,
+            description: gate.description ?? null,
+            defaultDecision: gate.default_decision ?? null,
+            options: gate.options ?? [],
+            waitingOnKeys: gate.waiting_on_keys ?? [],
+            isBlockingNow: gate.is_blocking_now ?? true
           });
         }
         this.rememberSentCardKey(gateKey);
@@ -1697,7 +1726,12 @@ export class ShipQueueDaemon {
     }
 
     for (const gateItem of pendingGates) {
-      if (gateItem.gate.status !== "pending") continue;
+      const waitingOnKeys = gateItem.waiting_on_keys ?? gateItem.gate.waiting_on_keys ?? [];
+      const isBlockingNow =
+        gateItem.is_blocking_now ??
+        gateItem.gate.is_blocking_now ??
+        (waitingOnKeys.length === 0);
+      if (gateItem.gate.status !== "pending" || !isBlockingNow) continue;
       const gateKey = `gate:${gateItem.gate.id}:${gateItem.gate.status}`;
       if (this.sentCardKeys.has(gateKey)) continue;
       for (const chatId of chatIds) {
@@ -1705,7 +1739,12 @@ export class ShipQueueDaemon {
           gateId: gateItem.gate.id,
           projectName: gateItem.project.name,
           packageKey: gateItem.package.key,
-          label: gateItem.gate.label
+          label: gateItem.gate.label,
+          description: gateItem.gate.description ?? null,
+          defaultDecision: gateItem.gate.default_decision ?? null,
+          options: gateItem.gate.options ?? [],
+          waitingOnKeys,
+          isBlockingNow
         });
       }
       this.rememberSentCardKey(gateKey);

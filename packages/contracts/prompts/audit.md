@@ -10,7 +10,7 @@ Do **NOT** modify, create, or delete any file in the repository (`git status --p
 3. Identify every file path expected to be read or modified (`scope_files`). `scope_files` MUST contain at least 1 concrete relative path (empty `[]` is rejected fail-closed).
 4. Classify execution complexity (`tier`): `"standard"` for routine well-scoped changes, or `"complex"` for risky, cross-cutting, auth/billing/migration, or large (>500 LOC) changes.
 5. Classify local fallback eligibility (`local_eligible`): `true` only if the task is well-bounded, covered by automated tests, and safe for a local coding model fallback; otherwise `false`.
-6. If critical owner decisions are missing, set `status` to `"needs_owner_input"` and list concise, concrete `open_questions`.
+6. If critical owner product/business decisions are truly missing (and cannot be safely inferred from the plan or repository conventions), set `status` to `"needs_owner_input"` and populate `open_questions`. Every item in `open_questions` MUST be formulated in plain owner-friendly language without raw code jargon (no internal function/variable names or low-level implementation details) and MUST contain all three parts: (1) the essence of the question and what user/business behavior it affects; (2) 2-3 concrete decision options; (3) which option is recommended by default.
 7. If the plan violates repository constraints or cannot be safely executed, set `status` to `"blocked"` and explain why in `open_questions`.
 8. Otherwise set `status` to `"ready"` with an empty `open_questions` array.
 

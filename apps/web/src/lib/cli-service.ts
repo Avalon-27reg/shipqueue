@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import {
   canTransition,
   importPackagesPayloadSchema,
@@ -48,6 +48,15 @@ const PAUSE_ORIGIN_STATES = new Set<PackageRunStatus>([
   "PAUSED_BUDGET",
   "PAUSED_RECOVERY",
   "BLOCKED"
+]);
+
+const IMMUTABLE_GATE_STATUSES = new Set<PackageRunStatus>([
+  "SHIPPED",
+  "SHIPPING",
+  "DEPLOY_UNKNOWN",
+  "SHIP_LOCK_BUSY",
+  "CANCELLED",
+  "FAILED"
 ]);
 
 function extractPgUniqueConflict(err: unknown): { code: string; constraint?: string } | null {
@@ -131,7 +140,8 @@ export const satisfyGateBodySchema = z
   .object({
     gate_id: z.string().uuid(),
     satisfied_by: z.string().trim().min(1).default("owner"),
-    resolution_note: z.string().trim().max(4000).nullable().optional()
+    resolution_note: z.string().trim().max(4000).nullable().optional(),
+    use_default: z.boolean().optional()
   })
   .strict();
 
@@ -218,6 +228,7 @@ export async function importPackages(
   | { ok: false; status: number; body: Record<string, unknown> }
 > {
   const now = new Date();
+  const redactor = getWebSecretRedactor();
   return db.transaction(async (tx) => {
     // Serialize concurrent imports per project under FOR UPDATE lock before reading/validating DAG
     const [project] = await tx
@@ -304,10 +315,15 @@ export async function importPackages(
 
     const importedRows: Array<typeof packages.$inferSelect> = [];
     for (const item of input.packages) {
+      const gateTexts = item.external_gates.flatMap((g) =>
+        typeof g === "string"
+          ? [g]
+          : [g.label, g.description ?? "", g.default_decision ?? "", ...g.options]
+      );
       const combinedText = [
         item.title,
         item.plan_path,
-        ...item.external_gates,
+        ...gateTexts,
         ...item.depends_on.filter((d) => !knownKeys.has(d))
       ].join(" ");
       const destructive = item.destructive_gate || DESTRUCTIVE_MARKER_RE.test(combinedText);
@@ -352,6 +368,7 @@ export async function importPackages(
     }
 
     let dependenciesCount = 0;
+    let gateInsertOrderOffsetMs = 0;
     const createdOrExistingGates: Array<{
       id: string;
       package_id: string;
@@ -367,7 +384,51 @@ export async function importPackages(
       // Replace previous package_dependencies so DB state matches the DAG validated above
       await tx.delete(packageDependencies).where(eq(packageDependencies.packageId, pkg.id));
 
-      const textualConditions: string[] = [...item.external_gates];
+      interface NormalizedGateSpec {
+        label: string;
+        isObjectSpec: boolean;
+        description?: string | null;
+        defaultDecision?: string | null;
+        options?: string[];
+      }
+      const gateSpecsByLabel = new Map<string, NormalizedGateSpec>();
+
+      for (const gateItem of item.external_gates) {
+        if (typeof gateItem === "string") {
+          const rawLabel = gateItem.trim();
+          const label = rawLabel ? redactor.redactString(rawLabel) : "";
+          if (label && !gateSpecsByLabel.has(label)) {
+            gateSpecsByLabel.set(label, { label, isObjectSpec: false });
+          }
+        } else {
+          const rawLabel = gateItem.label.trim();
+          const label = rawLabel ? redactor.redactString(rawLabel) : "";
+          if (!label) continue;
+          const description =
+            gateItem.description === undefined
+              ? undefined
+              : gateItem.description && gateItem.description.trim().length > 0
+                ? redactor.redactString(gateItem.description.trim())
+                : null;
+          const defaultDecision =
+            gateItem.default_decision === undefined
+              ? undefined
+              : gateItem.default_decision && gateItem.default_decision.trim().length > 0
+                ? redactor.redactString(gateItem.default_decision.trim())
+                : null;
+          const options = gateItem.options
+            .map((opt) => opt.trim())
+            .filter(Boolean)
+            .map((opt) => redactor.redactString(opt));
+          gateSpecsByLabel.set(label, {
+            label,
+            isObjectSpec: true,
+            description,
+            defaultDecision,
+            options
+          });
+        }
+      }
 
       for (const dep of item.depends_on) {
         const targetPkg = keyToPackage.get(dep);
@@ -382,38 +443,67 @@ export async function importPackages(
           dependenciesCount += 1;
         } else {
           // Unknown dependency key treated fail-closed as a pending external gate
-          textualConditions.push(dep);
+          const rawLabel = dep.trim();
+          const label = rawLabel ? redactor.redactString(rawLabel) : "";
+          if (label && !gateSpecsByLabel.has(label)) {
+            gateSpecsByLabel.set(label, { label, isObjectSpec: false });
+          }
         }
       }
 
-      const uniqueConditions = Array.from(new Set(textualConditions.map((s) => s.trim()))).filter(
-        Boolean
-      );
-
-      if (uniqueConditions.length > 0) {
+      if (gateSpecsByLabel.size > 0) {
         const existingGates = await tx
           .select()
           .from(externalGates)
           .where(eq(externalGates.packageId, pkg.id));
         const byLabel = new Map(existingGates.map((g) => [g.label, g]));
 
-        for (const label of uniqueConditions) {
-          const found = byLabel.get(label);
+        for (const spec of gateSpecsByLabel.values()) {
+          const found = byLabel.get(spec.label);
           if (found) {
+            let currentRow = found;
+            if (spec.isObjectSpec) {
+              const gateUpdate: Partial<typeof externalGates.$inferInsert> = {};
+              if (spec.description !== undefined) {
+                gateUpdate.description = spec.description;
+              }
+              if (spec.defaultDecision !== undefined) {
+                gateUpdate.defaultDecision = spec.defaultDecision;
+              }
+              if (spec.options !== undefined) {
+                gateUpdate.optionsJson = spec.options;
+              }
+              if (Object.keys(gateUpdate).length > 0) {
+                const [updatedGate] = await tx
+                  .update(externalGates)
+                  .set(gateUpdate)
+                  .where(eq(externalGates.id, found.id))
+                  .returning();
+                if (updatedGate) {
+                  currentRow = updatedGate;
+                }
+              }
+            }
             createdOrExistingGates.push({
-              id: found.id,
-              package_id: found.packageId,
+              id: currentRow.id,
+              package_id: currentRow.packageId,
               package_key: pkg.key,
-              label: found.label,
-              status: found.status
+              label: currentRow.label,
+              status: currentRow.status
             });
           } else {
+            const gateCreatedAt = new Date(now.getTime() + gateInsertOrderOffsetMs);
+            gateInsertOrderOffsetMs += 1;
             const [gate] = await tx
               .insert(externalGates)
               .values({
                 packageId: pkg.id,
-                label,
-                status: "pending"
+                label: spec.label,
+                description: spec.description ?? null,
+                defaultDecision: spec.defaultDecision ?? null,
+                optionsJson: spec.options ?? [],
+                status: "pending",
+                createdAt: gateCreatedAt
               })
               .returning();
             if (gate) {
@@ -451,34 +541,112 @@ export async function satisfyExternalGate(
 ) {
   const now = new Date();
   const redactor = getWebSecretRedactor();
-  const updateSet: Partial<typeof externalGates.$inferInsert> = {
-    status: "satisfied",
-    satisfiedBy: redactor.redactString(input.satisfied_by),
-    satisfiedAt: now
-  };
-  if (input.resolution_note !== undefined) {
-    const trimmed = typeof input.resolution_note === "string" ? input.resolution_note.trim() : "";
-    updateSet.resolutionNote = trimmed.length > 0 ? redactor.redactString(trimmed) : null;
-  }
 
-  const [updated] = await db
-    .update(externalGates)
-    .set(updateSet)
-    .where(eq(externalGates.id, input.gate_id))
-    .returning();
+  return db.transaction(async (tx) => {
+    const [gateMeta] = await tx
+      .select({ id: externalGates.id, packageId: externalGates.packageId })
+      .from(externalGates)
+      .where(eq(externalGates.id, input.gate_id))
+      .limit(1);
 
-  if (!updated) {
+    if (!gateMeta) {
+      return {
+        ok: false as const,
+        status: 404,
+        body: { code: "GATE_NOT_FOUND", error: `External gate ${input.gate_id} not found` }
+      };
+    }
+
+    // Canonical parent-first lock order: packages FOR UPDATE before external_gates FOR UPDATE
+    const [pkgRow] = await tx
+      .select({ id: packages.id, status: packages.status })
+      .from(packages)
+      .where(eq(packages.id, gateMeta.packageId))
+      .for("update");
+
+    const [existing] = await tx
+      .select()
+      .from(externalGates)
+      .where(eq(externalGates.id, input.gate_id))
+      .for("update");
+
+    if (!existing) {
+      return {
+        ok: false as const,
+        status: 404,
+        body: { code: "GATE_NOT_FOUND", error: `External gate ${input.gate_id} not found` }
+      };
+    }
+
+    const [latestRunRow] = await tx
+      .select({ id: runs.id, status: runs.status })
+      .from(runs)
+      .where(eq(runs.packageId, existing.packageId))
+      .orderBy(desc(runs.attemptNo), desc(runs.createdAt))
+      .limit(1);
+
+    const blockingImmutableStatus =
+      latestRunRow && IMMUTABLE_GATE_STATUSES.has(latestRunRow.status)
+        ? latestRunRow.status
+        : pkgRow && IMMUTABLE_GATE_STATUSES.has(pkgRow.status)
+          ? pkgRow.status
+          : null;
+
+    if (blockingImmutableStatus) {
+      return {
+        ok: false as const,
+        status: 409,
+        body: {
+          code: "PACKAGE_GATE_IMMUTABLE",
+          error: `External gate cannot be modified in status ${blockingImmutableStatus}`
+        }
+      };
+    }
+
+    const explicitNote =
+      typeof input.resolution_note === "string" ? input.resolution_note.trim() : "";
+    const storedDefault =
+      typeof existing.defaultDecision === "string" ? existing.defaultDecision.trim() : "";
+
+    let nextResolutionNote: string | null;
+    if (explicitNote.length > 0) {
+      nextResolutionNote = redactor.redactString(explicitNote);
+    } else if (input.use_default === true && storedDefault.length > 0) {
+      nextResolutionNote = redactor.redactString(storedDefault);
+    } else if (input.resolution_note !== undefined) {
+      nextResolutionNote = null;
+    } else if (existing.status === "satisfied") {
+      nextResolutionNote = existing.resolutionNote;
+    } else if (input.use_default !== false && storedDefault.length > 0) {
+      nextResolutionNote = redactor.redactString(storedDefault);
+    } else {
+      nextResolutionNote = existing.resolutionNote;
+    }
+
+    const [updated] = await tx
+      .update(externalGates)
+      .set({
+        status: "satisfied",
+        satisfiedBy: redactor.redactString(input.satisfied_by),
+        satisfiedAt: now,
+        resolutionNote: nextResolutionNote
+      })
+      .where(eq(externalGates.id, input.gate_id))
+      .returning();
+
+    if (!updated) {
+      return {
+        ok: false as const,
+        status: 404,
+        body: { code: "GATE_NOT_FOUND", error: `External gate ${input.gate_id} not found` }
+      };
+    }
+
     return {
-      ok: false as const,
-      status: 404,
-      body: { code: "GATE_NOT_FOUND", error: `External gate ${input.gate_id} not found` }
+      ok: true as const,
+      gate: toPublicExternalGateDto(updated as unknown as Record<string, unknown>, redactor)
     };
-  }
-
-  return {
-    ok: true as const,
-    gate: toPublicExternalGateDto(updated as unknown as Record<string, unknown>, redactor)
-  };
+  });
 }
 
 class DecideTransactionAbort extends Error {

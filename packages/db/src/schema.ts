@@ -103,6 +103,12 @@ export const externalGates = pgTable(
       .notNull()
       .references(() => packages.id, { onDelete: "cascade" }),
     label: text("label").notNull(),
+    description: text("description"),
+    defaultDecision: text("default_decision"),
+    optionsJson: jsonb("options_json")
+      .$type<string[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
     status: text("status").$type<"pending" | "satisfied">().notNull().default("pending"),
     satisfiedBy: text("satisfied_by"),
     satisfiedAt: timestamp("satisfied_at", { withTimezone: true }),

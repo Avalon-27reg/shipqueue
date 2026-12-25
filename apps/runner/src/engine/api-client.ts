@@ -59,6 +59,11 @@ export interface RunnerExternalGateDto {
   id: string;
   package_id: string;
   label: string;
+  description?: string | null;
+  default_decision?: string | null;
+  options?: string[];
+  waiting_on_keys?: string[];
+  is_blocking_now?: boolean;
   status: "pending" | "satisfied";
   satisfied_by: string | null;
   satisfied_at: string | null;
@@ -105,11 +110,14 @@ export interface PendingGateCardItem {
   gate: RunnerExternalGateDto;
   package: PublicPackageDto;
   project: PublicProjectDto;
+  waiting_on_keys?: string[];
+  is_blocking_now?: boolean;
 }
 
 export interface PendingCardsResponse {
   cards: PendingCardItem[];
   pending_gates?: PendingGateCardItem[];
+  future_gates_count?: number;
 }
 
 export interface RevisionDraftHttpDto {
@@ -241,7 +249,10 @@ export interface RunnerApiClient {
     reason?: string;
   }): Promise<unknown>;
   getRunContext?(runId: string): Promise<RunnerRunContextResponse>;
-  getPendingCards?(input?: { project_slugs?: string[] }): Promise<PendingCardsResponse>;
+  getPendingCards?(input?: {
+    project_slugs?: string[];
+    include_future_gates?: boolean;
+  }): Promise<PendingCardsResponse>;
   getRevisionDraft?(query: { run_id?: string; chat_id?: string }): Promise<RevisionDraftHttpDto>;
   putRevisionDraft?(input: {
     run_id: string;
@@ -255,6 +266,7 @@ export interface RunnerApiClient {
     gate_id: string;
     satisfied_by?: string;
     resolution_note?: string | null;
+    use_default?: boolean;
   }): Promise<unknown>;
   setQueuePaused?(input: {
     paused: boolean;
@@ -306,6 +318,7 @@ export interface BridgeApiClient {
     gate_id: string;
     satisfied_by?: string;
     resolution_note?: string | null;
+    use_default?: boolean;
   }): Promise<unknown>;
   setQueuePaused(input: {
     paused: boolean;
@@ -358,6 +371,7 @@ export class HttpBridgeApiClient implements BridgeApiClient {
     gate_id: string;
     satisfied_by?: string;
     resolution_note?: string | null;
+    use_default?: boolean;
   }): Promise<unknown> {
     return this.postJson("/api/cli/gates/satisfy", input);
   }
@@ -518,10 +532,19 @@ export class HttpRunnerApiClient implements RunnerApiClient {
     return this.requestJson("GET", `/api/runner/runs/${encodeURIComponent(runId)}`);
   }
 
-  getPendingCards(input?: { project_slugs?: string[] }): Promise<PendingCardsResponse> {
+  getPendingCards(input?: {
+    project_slugs?: string[];
+    include_future_gates?: boolean;
+  }): Promise<PendingCardsResponse> {
     const slugs = input?.project_slugs?.filter(Boolean) ?? [];
-    const query =
-      slugs.length > 0 ? `?project_slugs=${encodeURIComponent(slugs.join(","))}` : "";
+    const parts: string[] = [];
+    if (slugs.length > 0) {
+      parts.push(`project_slugs=${encodeURIComponent(slugs.join(","))}`);
+    }
+    if (input?.include_future_gates) {
+      parts.push("include_future_gates=1");
+    }
+    const query = parts.length > 0 ? `?${parts.join("&")}` : "";
     return this.requestJson("GET", `/api/runner/pending-cards${query}`);
   }
 
@@ -557,6 +580,7 @@ export class HttpRunnerApiClient implements RunnerApiClient {
     gate_id: string;
     satisfied_by?: string;
     resolution_note?: string | null;
+    use_default?: boolean;
   }): Promise<unknown> {
     return this.postJson("/api/cli/gates/satisfy", input);
   }

@@ -114,6 +114,11 @@ export interface MobileOpenGate {
   projectName?: string;
   packageKey: string;
   label: string;
+  description?: string | null;
+  defaultDecision?: string | null;
+  options?: string[];
+  waitingOnKeys?: string[];
+  isBlockingNow?: boolean;
 }
 
 export type MobileProviderHealthSummary = Omit<PublicProviderHealthDto, "updated_at"> & {
@@ -130,7 +135,13 @@ export interface MobileStatusSummary {
 }
 
 export type ActiveChatReplyTarget =
-  | { kind: "gate_reply"; gateId: string; packageKey?: string; label?: string }
+  | {
+      kind: "gate_reply";
+      gateId: string;
+      packageKey?: string;
+      label?: string;
+      options?: string[];
+    }
   | { kind: "owner_input"; runId: string; packageKey?: string };
 
 export interface TelegramBridgeApi {
@@ -152,9 +163,10 @@ export interface TelegramBridgeApi {
   }): Promise<RevisionDraftRecord>;
   deleteRevisionDraft(runId: string): Promise<void>;
   getMobileStatusSummary?(): Promise<MobileStatusSummary>;
-  listPendingCardsAndGates?(): Promise<{
+  listPendingCardsAndGates?(options?: { includeFutureGates?: boolean }): Promise<{
     cards: MobilePendingCard[];
     openGates: MobileOpenGate[];
+    futureGatesCount?: number;
   }>;
   setQueuePaused?(input: {
     paused: boolean;
@@ -324,7 +336,7 @@ export class TelegramAcceptanceBridge {
 
   async sendExternalGateCard(
     chatId: string | number,
-    input: { gateId: string; projectName?: string; packageKey: string; label: string }
+    input: MobileOpenGate
   ): Promise<void> {
     const card = buildExternalGateCard(input, this.redactor);
     await this.tg.sendMessage({ chatId, text: card.text, replyMarkup: card.replyMarkup });
@@ -405,7 +417,7 @@ export class TelegramAcceptanceBridge {
       "Команды:",
       "/status - сводка очереди, активных потоков и квот",
       "/pending - показать все пакеты, ожидающие вашего решения",
-      "/gates - показать все открытые внешние гейты",
+      "/gates - актуальные внешние гейты (/gates all - включая будущие)",
       "/pause [причина] - поставить конвейер на глобальную паузу",
       "/resume - снять конвейер с глобальной паузы",
       "/cancel - сбросить режим ввода ответа или черновик правок",
@@ -497,7 +509,10 @@ export class TelegramAcceptanceBridge {
     return { handled: true, reason: "status_sent" };
   }
 
-  private async sendOpenGatesList(chatId: string): Promise<BridgeHandleResult> {
+  private async sendOpenGatesList(
+    chatId: string,
+    includeAll = false
+  ): Promise<BridgeHandleResult> {
     if (!this.api.listPendingCardsAndGates) {
       await this.tg.sendMessage({
         chatId,
@@ -506,8 +521,38 @@ export class TelegramAcceptanceBridge {
       return { handled: true, reason: "gates_not_configured" };
     }
 
-    const { openGates } = await this.api.listPendingCardsAndGates();
-    if (openGates.length === 0) {
+    const res = await this.api.listPendingCardsAndGates({ includeFutureGates: true });
+    const isGateBlocking = (g: MobileOpenGate): boolean =>
+      g.isBlockingNow ?? ((g.waitingOnKeys?.length ?? 0) === 0);
+    const blockingGates = res.openGates.filter(isGateBlocking);
+    const futureGates = res.openGates.filter((g) => !isGateBlocking(g));
+    const futureCount =
+      futureGates.length > 0 ? futureGates.length : (res.futureGatesCount ?? 0);
+
+    if (!includeAll) {
+      if (blockingGates.length === 0) {
+        if (futureCount > 0) {
+          await this.tg.sendMessage({
+            chatId,
+            text: `Сейчас ни один вопрос не держит очередь (в будущих пакетах дальше по очереди есть ${futureCount} развилок - отвечать на них пока не нужно. Отправьте /gates all, если хотите посмотреть или предзаполнить их заранее).`
+          });
+          return { handled: true, reason: "gates_future_only" };
+        }
+        await this.tg.sendMessage({
+          chatId,
+          text: "Открытых внешних гейтов сейчас нет."
+        });
+        return { handled: true, reason: "gates_empty" };
+      }
+
+      for (const gate of blockingGates) {
+        await this.sendExternalGateCard(chatId, gate);
+      }
+      return { handled: true, reason: "gates_sent" };
+    }
+
+    const orderedGates = [...blockingGates, ...futureGates];
+    if (orderedGates.length === 0) {
       await this.tg.sendMessage({
         chatId,
         text: "Открытых внешних гейтов сейчас нет."
@@ -515,7 +560,7 @@ export class TelegramAcceptanceBridge {
       return { handled: true, reason: "gates_empty" };
     }
 
-    for (const gate of openGates) {
+    for (const gate of orderedGates) {
       await this.sendExternalGateCard(chatId, gate);
     }
     return { handled: true, reason: "gates_sent" };
@@ -663,8 +708,10 @@ export class TelegramAcceptanceBridge {
       switch (command) {
         case "status":
           return this.sendStatusSummary(chatId);
-        case "gates":
-          return this.sendOpenGatesList(chatId);
+        case "gates": {
+          const includeAll = cmdArgs.toLowerCase() === "all";
+          return this.sendOpenGatesList(chatId, includeAll);
+        }
         case "pending":
           return this.sendPendingDecisionsList(chatId);
         case "pause":
@@ -689,10 +736,26 @@ export class TelegramAcceptanceBridge {
 
     // 1a. Explicit gate textual reply mode ("gr") - strictly higher priority than revision_draft
     if (activeTarget?.kind === "gate_reply" && rawText.length > 0 && !rawText.startsWith("/")) {
+      let gateOptions = activeTarget.options;
+      if (!gateOptions && this.api.listPendingCardsAndGates && /^[1-9]\d*$/.test(rawText)) {
+        const pending = await this.api
+          .listPendingCardsAndGates({ includeFutureGates: true })
+          .catch(() => null);
+        gateOptions = pending?.openGates.find((g) => g.gateId === activeTarget.gateId)?.options;
+      }
+
+      let resolvedNote = rawText;
+      if (gateOptions && gateOptions.length > 0 && /^[1-9]\d*$/.test(rawText)) {
+        const optionIdx = Number.parseInt(rawText, 10) - 1;
+        if (optionIdx >= 0 && optionIdx < gateOptions.length) {
+          resolvedNote = gateOptions[optionIdx]!;
+        }
+      }
+
       const res = await this.api.satisfyGate({
         gate_id: activeTarget.gateId,
         satisfied_by: `telegram:${userId}`,
-        resolution_note: this.redactor.redactString(rawText)
+        resolution_note: this.redactor.redactString(resolvedNote)
       });
       if (res.ok) {
         this.activeReplyTargets.delete(chatId);
@@ -865,27 +928,38 @@ export class TelegramAcceptanceBridge {
     if (parsed.op === "gr") {
       let packageKey: string | undefined;
       let label: string | undefined;
+      let options: string[] | undefined;
       if (this.api.listPendingCardsAndGates) {
-        const pending = await this.api.listPendingCardsAndGates().catch(() => null);
+        const pending = await this.api
+          .listPendingCardsAndGates({ includeFutureGates: true })
+          .catch(() => null);
         const found = pending?.openGates.find((g) => g.gateId === parsed.id);
         packageKey = found?.packageKey;
         label = found?.label;
+        options = found?.options;
       }
       this.activeReplyTargets.set(chatId, {
         kind: "gate_reply",
         gateId: parsed.id,
         packageKey,
-        label
+        label,
+        options
       });
       await this.tg.answerCallbackQuery({ callbackQueryId: cb.id, text: "Жду текст решения" });
       const header =
         packageKey || label
           ? `Гейт${packageKey ? ` (${packageKey})` : ""}${label ? `: ${label}` : ""}\n`
           : "";
+      const optionsHint =
+        options && options.length > 0
+          ? `\nМожно отправить просто номер готового варианта (1-${options.length}):\n${options
+              .map((opt, idx) => `${idx + 1}) ${opt}`)
+              .join("\n")}`
+          : "";
       await this.tg.sendMessage({
         chatId,
         text: this.redactor.redactString(
-          `${header}Напишите решение для гейта одним сообщением - я передам его агенту и закрою гейт.`
+          `${header}Напишите решение для гейта одним сообщением - я передам его агенту и закрою гейт.${optionsHint}`
         ),
         replyMarkup: {
           inline_keyboard: [

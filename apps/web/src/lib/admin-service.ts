@@ -22,6 +22,7 @@ import {
 } from "@shipqueue/contracts";
 import {
   externalGates,
+  packageDependencies,
   packages,
   projects,
   providerHealth,
@@ -65,10 +66,24 @@ const ALLOWED_ARTIFACT_UPLOAD_STATUSES = new Set<PackageRunStatus>([
   "STAGING"
 ]);
 
+const NON_BLOCKABLE_STATUSES = new Set<PackageRunStatus>([
+  "SHIPPED",
+  "CANCELLED",
+  "FAILED",
+  "SHIPPING",
+  "SHIP_LOCK_BUSY",
+  "DEPLOY_UNKNOWN"
+]);
+
 export interface AdminExternalGateDto {
   id: string;
   package_id: string;
   label: string;
+  description?: string | null;
+  default_decision?: string | null;
+  options?: string[];
+  waiting_on_keys?: string[];
+  is_blocking_now?: boolean;
   status: "pending" | "satisfied";
   satisfied_by: string | null;
   satisfied_at: string | null;
@@ -145,6 +160,7 @@ export async function getAdminOverview(
   const [
     projectRows,
     packageRows,
+    depRows,
     runRows,
     gateRows,
     providerRows,
@@ -157,6 +173,7 @@ export async function getAdminOverview(
       .select()
       .from(packages)
       .orderBy(desc(packages.priorityScore), asc(packages.createdAt), asc(packages.key)),
+    db.select().from(packageDependencies),
     db.select().from(runs).orderBy(desc(runs.attemptNo), desc(runs.createdAt)),
     db.select().from(externalGates).orderBy(asc(externalGates.createdAt)),
     db.select().from(providerHealth).orderBy(asc(providerHealth.poolId)),
@@ -291,10 +308,49 @@ export async function getAdminOverview(
     checkpointsByRun.set(cp.runId, list);
   }
 
+  const packageById = new Map(packageRows.map((p) => [p.id, p]));
+  const unshippedDepsByPkg = new Map<string, Array<typeof packages.$inferSelect>>();
+  for (const dep of depRows) {
+    const depPkg = packageById.get(dep.dependsOnPackageId);
+    if (!depPkg || depPkg.status === "SHIPPED") continue;
+    const list = unshippedDepsByPkg.get(dep.packageId) ?? [];
+    list.push(depPkg);
+    unshippedDepsByPkg.set(dep.packageId, list);
+  }
+
+  const waitingOnKeysByPackage = new Map<string, string[]>();
+  for (const [pkgId, depPkgs] of unshippedDepsByPkg.entries()) {
+    const sortedKeys = Array.from(
+      new Set(
+        [...depPkgs]
+          .sort((a, b) => {
+            const diff = a.createdAt.getTime() - b.createdAt.getTime();
+            return diff !== 0 ? diff : a.key.localeCompare(b.key);
+          })
+          .map((p) => p.key)
+      )
+    );
+    waitingOnKeysByPackage.set(pkgId, sortedKeys);
+  }
+
   const gatesByPackage = new Map<string, AdminExternalGateDto[]>();
   for (const g of gateRows) {
+    const baseDto = toPublicExternalGateDto(g as unknown as Record<string, unknown>, redactor);
+    const waitingOnKeys = waitingOnKeysByPackage.get(g.packageId) ?? [];
+    const ownerPkg = packageById.get(g.packageId);
+    const ownerLatestRun = latestRunByPackage.get(g.packageId);
+    const isNonBlockable =
+      !ownerPkg ||
+      NON_BLOCKABLE_STATUSES.has(ownerPkg.status) ||
+      Boolean(ownerLatestRun && NON_BLOCKABLE_STATUSES.has(ownerLatestRun.status));
+    const isBlockingNow =
+      !isNonBlockable && baseDto.status === "pending" && waitingOnKeys.length === 0;
     const list = gatesByPackage.get(g.packageId) ?? [];
-    list.push(toPublicExternalGateDto(g as unknown as Record<string, unknown>, redactor));
+    list.push({
+      ...baseDto,
+      waiting_on_keys: waitingOnKeys,
+      is_blocking_now: isBlockingNow
+    });
     gatesByPackage.set(g.packageId, list);
   }
 
@@ -357,7 +413,12 @@ export async function getAdminOverview(
     });
     packagesByProject.set(pkg.projectId, projPkgs);
 
-    const openGates = pkgGates.filter((g) => g.status === "pending");
+    const isPkgNonBlockable =
+      NON_BLOCKABLE_STATUSES.has(pkg.status) ||
+      Boolean(latestRunRow && NON_BLOCKABLE_STATUSES.has(latestRunRow.status));
+    const openGates = isPkgNonBlockable
+      ? []
+      : pkgGates.filter((g) => g.status === "pending");
     if (openGates.length > 0) {
       const projGates = openGatesByProject.get(pkg.projectId) ?? [];
       for (const og of openGates) {
@@ -367,6 +428,7 @@ export async function getAdminOverview(
           package_title: pkg.title
         });
       }
+      projGates.sort((a, b) => Number(Boolean(b.is_blocking_now)) - Number(Boolean(a.is_blocking_now)));
       openGatesByProject.set(pkg.projectId, projGates);
     }
   }

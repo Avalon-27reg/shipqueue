@@ -17,11 +17,14 @@ export async function GET(request: Request): Promise<Response> {
     .flatMap((v) => v.split(","))
     .map((s) => s.trim())
     .filter(Boolean);
+  const rawIncludeFuture = url.searchParams.get("include_future_gates");
+  const includeFutureGates = rawIncludeFuture === "1" || rawIncludeFuture === "true";
 
   const result = await listPendingCards(
     db,
     runner.id,
-    projectSlugs.length > 0 ? projectSlugs : undefined
+    projectSlugs.length > 0 ? projectSlugs : undefined,
+    { include_future_gates: includeFutureGates }
   );
 
   return jsonResponse(200, result);

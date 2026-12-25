@@ -9,6 +9,7 @@ const adminSatisfyGateSchema = z
   .object({
     gate_id: z.string().uuid(),
     resolution_note: z.string().trim().max(4000).nullable().optional(),
+    use_default: z.boolean().optional(),
     // Ignored if sent by client; server always forces owner:admin
     satisfied_by: z.string().optional()
   })
@@ -38,7 +39,8 @@ export async function POST(request: Request): Promise<Response> {
   const result = await satisfyExternalGate(db, {
     gate_id: parsed.data.gate_id,
     satisfied_by: "owner:admin",
-    resolution_note: parsed.data.resolution_note
+    resolution_note: parsed.data.resolution_note,
+    use_default: parsed.data.use_default
   });
 
   if (!result.ok) {

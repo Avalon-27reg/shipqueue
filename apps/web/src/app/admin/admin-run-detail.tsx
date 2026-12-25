@@ -2,7 +2,8 @@
 
 import { useEffect, useMemo, useState } from "react";
 import type { PremergeVerdict, PublicRunArtifactDto } from "@shipqueue/contracts";
-import type { AdminPackageItemDto } from "../../lib/admin-service";
+import type { AdminExternalGateDto, AdminPackageItemDto } from "../../lib/admin-service";
+import { AdminGateCard, IMMUTABLE_GATE_STATUSES } from "./admin-gate-card";
 import {
   buildChecklistRevisionComment,
   deriveChecklistSteps,
@@ -83,6 +84,7 @@ export function AdminRunDetail({
   const [generalRevisionNote, setGeneralRevisionNote] = useState("");
   const [ownerInputReply, setOwnerInputReply] = useState("");
   const [detailGateNotes, setDetailGateNotes] = useState<Record<string, string>>({});
+  const [editingGateIds, setEditingGateIds] = useState<Record<string, boolean>>({});
   const [busyDetailGateId, setBusyDetailGateId] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingDestructiveConfirm | null>(null);
   const [lightboxArtifact, setLightboxArtifact] = useState<PublicRunArtifactDto | null>(null);
@@ -100,18 +102,33 @@ export function AdminRunDetail({
     setOwnerInputReply("");
   }, [pkg.id, run?.id]);
 
+  useEffect(() => {
+    setEditingGateIds({});
+    setDetailGateNotes({});
+  }, [pkg.id, run?.id]);
+
   const openQuestions = useMemo(() => run?.open_questions ?? [], [run?.open_questions]);
   const savedOwnerInput = useMemo(() => {
     const cp = run?.checkpoints.find((c) => c.step_key === "owner_input");
     return typeof cp?.payload_json?.response === "string" ? cp.payload_json.response.trim() : "";
   }, [run?.checkpoints]);
 
-  async function handleSatisfyPackageGate(gateId: string) {
+  const canMutateGates =
+    !IMMUTABLE_GATE_STATUSES.has(run?.status ?? pkg.status) &&
+    !IMMUTABLE_GATE_STATUSES.has(pkg.status);
+
+  async function handleSatisfyPackageGate(
+    gate: AdminExternalGateDto,
+    isEditingExisting = false
+  ) {
     if (busyDetailGateId) return;
-    setBusyDetailGateId(gateId);
+    setBusyDetailGateId(gate.id);
     setActionError(null);
     setActionSuccess(null);
-    const note = (detailGateNotes[gateId] ?? "").trim();
+    const note = (detailGateNotes[gate.id] ?? "").trim();
+    const hasDefaultDecision = Boolean(
+      gate.default_decision && gate.default_decision.trim().length > 0
+    );
     try {
       const res = await fetch("/api/admin/gates/satisfy", {
         method: "POST",
@@ -120,8 +137,14 @@ export function AdminRunDetail({
           "x-csrf-token": csrfToken
         },
         body: JSON.stringify({
-          gate_id: gateId,
-          ...(note.length > 0 ? { resolution_note: note } : {})
+          gate_id: gate.id,
+          ...(note.length > 0
+            ? { resolution_note: note }
+            : hasDefaultDecision
+              ? { use_default: true }
+              : isEditingExisting
+                ? { resolution_note: null }
+                : {})
         })
       });
       if (res.status === 401) {
@@ -135,7 +158,12 @@ export function AdminRunDetail({
       }
       setDetailGateNotes((prev) => {
         const copy = { ...prev };
-        delete copy[gateId];
+        delete copy[gate.id];
+        return copy;
+      });
+      setEditingGateIds((prev) => {
+        const copy = { ...prev };
+        delete copy[gate.id];
         return copy;
       });
       setActionSuccess("Решение по внешнему гейту сохранено");
@@ -330,61 +358,48 @@ export function AdminRunDetail({
           className="mt-4 space-y-2.5 rounded-lg border border-[#E5E2DC] bg-[#FAF9F7]/70 p-3.5"
         >
           <h4 className="text-xs font-medium text-[#1A1918]">
-            Внешние гейты пакета ({pkg.external_gates.length})
+            Вопросы и внешние гейты пакета ({pkg.external_gates.length})
           </h4>
           <div className="space-y-2">
-            {pkg.external_gates.map((gate) => (
-              <div
-                key={gate.id}
-                className="rounded-md border border-[#E5E2DC] bg-[#FFFFFF] p-3 text-xs"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-medium text-[#1A1918]">{gate.label}</span>
-                  <span
-                    className={`rounded border px-2 py-0.5 text-[11px] font-medium ${
-                      gate.status === "satisfied"
-                        ? "border-[#CFE1CD] bg-[#EDF3EC] text-[#2E5A32]"
-                        : "border-[#EDE0B5] bg-[#FBF3DB] text-[#8A5A00]"
-                    }`}
-                  >
-                    {gate.status === "satisfied" ? "Закрыт" : "Ждёт решения"}
-                  </span>
-                </div>
-                {gate.status === "satisfied" ? (
-                  <p className="mt-1.5 text-xs text-[#6B6862]">
-                    Решение:{" "}
-                    <span className="text-[#1A1918]">
-                      {gate.resolution_note && gate.resolution_note.trim().length > 0
-                        ? gate.resolution_note
-                        : "Подтверждено без комментария"}
-                    </span>
-                  </p>
-                ) : (
-                  <div className="mt-2.5 flex flex-col gap-2 sm:flex-row sm:items-center">
-                    <input
-                      type="text"
-                      aria-label="Решение / параметры для агента (необязательно)"
-                      placeholder="Решение / параметры для агента (необязательно)"
-                      value={detailGateNotes[gate.id] ?? ""}
-                      onChange={(e) =>
-                        setDetailGateNotes((prev) => ({ ...prev, [gate.id]: e.target.value }))
-                      }
-                      className="w-full flex-1 rounded-md border border-[#E5E2DC] bg-[#FAF9F7] px-3 py-2 text-base sm:text-xs text-[#1A1918] outline-none focus:border-[#1A1918]"
-                    />
-                    <button
-                      type="button"
-                      disabled={busyDetailGateId === gate.id}
-                      onClick={() => void handleSatisfyPackageGate(gate.id)}
-                      className="shrink-0 rounded-md bg-[#1A1918] px-3.5 py-2 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#33312E] disabled:opacity-50"
-                    >
-                      {busyDetailGateId === gate.id
-                        ? "Сохранение..."
-                        : "Сохранить и закрыть гейт"}
-                    </button>
-                  </div>
-                )}
-              </div>
-            ))}
+            {pkg.external_gates.map((gate) => {
+              const isEditing = Boolean(editingGateIds[gate.id]);
+              return (
+                <AdminGateCard
+                  key={gate.id}
+                  gate={gate}
+                  noteValue={detailGateNotes[gate.id] ?? ""}
+                  onNoteChange={(next) =>
+                    setDetailGateNotes((prev) => ({ ...prev, [gate.id]: next }))
+                  }
+                  onSubmit={() =>
+                    void handleSatisfyPackageGate(gate, gate.status === "satisfied")
+                  }
+                  isBusy={busyDetailGateId === gate.id}
+                  canMutate={canMutateGates}
+                  allowEditSatisfied={canMutateGates}
+                  isEditing={isEditing}
+                  onStartEdit={() => {
+                    setDetailGateNotes((prev) => ({
+                      ...prev,
+                      [gate.id]: gate.resolution_note ?? ""
+                    }));
+                    setEditingGateIds((prev) => ({ ...prev, [gate.id]: true }));
+                  }}
+                  onCancelEdit={() => {
+                    setEditingGateIds((prev) => {
+                      const copy = { ...prev };
+                      delete copy[gate.id];
+                      return copy;
+                    });
+                    setDetailGateNotes((prev) => {
+                      const copy = { ...prev };
+                      delete copy[gate.id];
+                      return copy;
+                    });
+                  }}
+                />
+              );
+            })}
           </div>
         </div>
       ) : null}

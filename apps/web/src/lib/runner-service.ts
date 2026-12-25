@@ -146,6 +146,15 @@ const PREMERGE_INVALIDATING_STATES = new Set<PackageRunStatus>([
   "VERIFYING"
 ]);
 
+const NON_BLOCKABLE_STATUSES = new Set<PackageRunStatus>([
+  "SHIPPED",
+  "CANCELLED",
+  "FAILED",
+  "SHIPPING",
+  "SHIP_LOCK_BUSY",
+  "DEPLOY_UNKNOWN"
+]);
+
 export const claimBodySchema = z
   .object({
     project_slugs: z.array(z.string().trim().min(1)).optional(),
@@ -2372,10 +2381,47 @@ export interface PublicRunEventSummaryDto {
   created_at: string;
 }
 
+export interface EnrichedPublicExternalGateDto extends PublicExternalGateDto {
+  waiting_on_keys: string[];
+  is_blocking_now: boolean;
+}
+
 export interface PendingGateCardDto {
-  gate: PublicExternalGateDto;
+  gate: EnrichedPublicExternalGateDto;
   package: ReturnType<typeof toPublicPackageDto>;
   project: ReturnType<typeof toPublicProjectDto>;
+  waiting_on_keys: string[];
+  is_blocking_now: boolean;
+}
+
+async function computeWaitingOnKeysByPackage(
+  db: ShipQueueDb,
+  packageIds: readonly string[]
+): Promise<Map<string, string[]>> {
+  const result = new Map<string, string[]>();
+  if (packageIds.length === 0) return result;
+
+  const uniqueIds = Array.from(new Set(packageIds));
+  const depRows = await db
+    .select({
+      packageId: packageDependencies.packageId,
+      depKey: packages.key,
+      depStatus: packages.status
+    })
+    .from(packageDependencies)
+    .innerJoin(packages, eq(packageDependencies.dependsOnPackageId, packages.id))
+    .where(inArray(packageDependencies.packageId, uniqueIds))
+    .orderBy(asc(packages.createdAt), asc(packages.key));
+
+  for (const row of depRows) {
+    if (row.depStatus === "SHIPPED") continue;
+    const list = result.get(row.packageId) ?? [];
+    if (!list.includes(row.depKey)) {
+      list.push(row.depKey);
+    }
+    result.set(row.packageId, list);
+  }
+  return result;
 }
 
 export function toPublicExternalGateDto(
@@ -2456,22 +2502,27 @@ export interface PendingCardDto {
     commit_sha: string | null;
     payload_json: Record<string, unknown> | null;
   }>;
-  external_gates: PublicExternalGateDto[];
+  external_gates: EnrichedPublicExternalGateDto[];
   latest_event: PublicRunEventSummaryDto | null;
 }
 
 export async function listPendingCards(
   db: ShipQueueDb,
   runnerId: string,
-  projectSlugs?: readonly string[]
-): Promise<{ cards: PendingCardDto[]; pending_gates: PendingGateCardDto[] }> {
+  projectSlugs?: readonly string[],
+  options?: { include_future_gates?: boolean }
+): Promise<{
+  cards: PendingCardDto[];
+  pending_gates: PendingGateCardDto[];
+  future_gates_count: number;
+}> {
   const projectRows =
     projectSlugs && projectSlugs.length > 0
       ? await db.select().from(projects).where(inArray(projects.slug, [...projectSlugs]))
       : await db.select().from(projects);
 
   if (projectRows.length === 0) {
-    return { cards: [], pending_gates: [] };
+    return { cards: [], pending_gates: [], future_gates_count: 0 };
   }
 
   const projectById = new Map(projectRows.map((p) => [p.id, p]));
@@ -2594,6 +2645,8 @@ export async function listPendingCards(
       });
     }
 
+    const waitingOnByRunPkg = await computeWaitingOnKeysByPackage(db, pkgIds);
+
     for (const run of candidateRuns) {
       const project = projectById.get(run.projectId);
       const pkg = pkgById.get(run.packageId);
@@ -2601,6 +2654,9 @@ export async function listPendingCards(
 
       const cps = checkpointsByRun.get(run.id) ?? [];
       const gates = gatesByPkg.get(run.packageId) ?? [];
+      const waitingOnKeys = waitingOnByRunPkg.get(run.packageId) ?? [];
+      const isRunNonBlockable =
+        NON_BLOCKABLE_STATUSES.has(run.status) || NON_BLOCKABLE_STATUSES.has(pkg.status);
       cards.push({
         run: toPublicRunDto(run as unknown as Record<string, unknown>),
         package: toPublicPackageDto(pkg as unknown as Record<string, unknown>),
@@ -2610,7 +2666,15 @@ export async function listPendingCards(
           commit_sha: c.commitSha,
           payload_json: c.payloadJson
         })),
-        external_gates: gates.map(toPublicExternalGateDto),
+        external_gates: gates.map((g) => {
+          const baseDto = toPublicExternalGateDto(g);
+          return {
+            ...baseDto,
+            waiting_on_keys: waitingOnKeys,
+            is_blocking_now:
+              !isRunNonBlockable && baseDto.status === "pending" && waitingOnKeys.length === 0
+          };
+        }),
         latest_event: latestEventByRun.get(run.id) ?? null
       });
     }
@@ -2636,21 +2700,60 @@ export async function listPendingCards(
         )`
       )
     )
-    .orderBy(asc(externalGates.createdAt))
-    .limit(PENDING_CARDS_LIMIT);
+    .orderBy(asc(externalGates.createdAt));
 
-  const pendingGates: PendingGateCardDto[] = [];
+  const waitingOnByGatePkg = await computeWaitingOnKeysByPackage(
+    db,
+    pendingGateRows.map((r) => r.pkg.id)
+  );
+
+  const blockingGates: PendingGateCardDto[] = [];
+  const futureGates: PendingGateCardDto[] = [];
   for (const row of pendingGateRows) {
     const project = projectById.get(row.pkg.projectId);
     if (!project) continue;
-    pendingGates.push({
-      gate: toPublicExternalGateDto(row.gate),
+    const waitingOnKeys = waitingOnByGatePkg.get(row.pkg.id) ?? [];
+    const baseGate = toPublicExternalGateDto(row.gate);
+    const isBlockingNow = baseGate.status === "pending" && waitingOnKeys.length === 0;
+    const cardItem: PendingGateCardDto = {
+      gate: {
+        ...baseGate,
+        waiting_on_keys: waitingOnKeys,
+        is_blocking_now: isBlockingNow
+      },
       package: toPublicPackageDto(row.pkg as unknown as Record<string, unknown>),
-      project: toPublicProjectDto(project as unknown as Record<string, unknown>)
-    });
+      project: toPublicProjectDto(project as unknown as Record<string, unknown>),
+      waiting_on_keys: waitingOnKeys,
+      is_blocking_now: isBlockingNow
+    };
+    if (isBlockingNow) {
+      blockingGates.push(cardItem);
+    } else {
+      futureGates.push(cardItem);
+    }
   }
 
-  return { cards, pending_gates: pendingGates };
+  let futureGatesInRunCards = 0;
+  for (const c of cards) {
+    if (NON_BLOCKABLE_STATUSES.has(c.run.status) || NON_BLOCKABLE_STATUSES.has(c.package.status)) {
+      continue;
+    }
+    for (const g of c.external_gates) {
+      if (g.status === "pending" && !g.is_blocking_now) {
+        futureGatesInRunCards += 1;
+      }
+    }
+  }
+
+  const pendingGates = options?.include_future_gates
+    ? [...blockingGates, ...futureGates].slice(0, PENDING_CARDS_LIMIT)
+    : blockingGates.slice(0, PENDING_CARDS_LIMIT);
+
+  return {
+    cards,
+    pending_gates: pendingGates,
+    future_gates_count: futureGates.length + futureGatesInRunCards
+  };
 }
 
 export async function listProviderHealth(db: ShipQueueDb) {

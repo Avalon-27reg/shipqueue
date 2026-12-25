@@ -111,6 +111,9 @@ export interface PublicExternalGateDto {
   id: string;
   package_id: string;
   label: string;
+  description: string | null;
+  default_decision: string | null;
+  options: string[];
   status: "pending" | "satisfied";
   satisfied_by: string | null;
   satisfied_at: string | null;
@@ -394,13 +397,36 @@ export function toPublicExternalGateDto(
     redactor && typeof redactor === "object" && typeof redactor.redactString === "function"
       ? redactor
       : defaultSecretRedactor;
+  const rawDescription = pickField(row, "description", "description");
+  const rawDefaultDecision = pickField(row, "default_decision", "defaultDecision");
+  const rawOptions =
+    pickField(row, "options_json", "optionsJson") ?? pickField(row, "options", "options");
   const satisfiedBy = pickField(row, "satisfied_by", "satisfiedBy");
   const resolutionNote = pickField(row, "resolution_note", "resolutionNote");
+
+  const trimmedDescription =
+    rawDescription == null ? "" : String(rawDescription).trim();
+  const trimmedDefaultDecision =
+    rawDefaultDecision == null ? "" : String(rawDefaultDecision).trim();
+  const options = Array.isArray(rawOptions)
+    ? rawOptions
+        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        .map((item) => activeRedactor.redactString(item.trim()))
+    : [];
 
   return {
     id: String(row.id),
     package_id: String(pickField(row, "package_id", "packageId")),
     label: activeRedactor.redactString(String(row.label)),
+    description:
+      trimmedDescription.length > 0
+        ? activeRedactor.redactString(trimmedDescription)
+        : null,
+    default_decision:
+      trimmedDefaultDecision.length > 0
+        ? activeRedactor.redactString(trimmedDefaultDecision)
+        : null,
+    options,
     status: String(row.status) as "pending" | "satisfied",
     satisfied_by:
       satisfiedBy == null ? null : activeRedactor.redactString(String(satisfiedBy)),

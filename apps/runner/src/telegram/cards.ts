@@ -627,20 +627,59 @@ export function buildDeployUnknownCard(
   };
 }
 
+export interface ExternalGateCardInput {
+  gateId: string;
+  projectName?: string;
+  packageKey: string;
+  label: string;
+  description?: string | null;
+  defaultDecision?: string | null;
+  options?: readonly string[];
+  waitingOnKeys?: readonly string[];
+  isBlockingNow?: boolean;
+}
+
 /**
  * 7. external_gates card
  */
 export function buildExternalGateCard(
-  input: { gateId: string; projectName?: string; packageKey: string; label: string },
+  input: ExternalGateCardInput,
   redactor: SecretRedactor = new SecretRedactor()
 ): RenderedTelegramCard {
   const prefix = input.projectName ? `[${input.projectName}] ` : "";
-  const text = redactor.redactString(
-    [
-      `${prefix}Ожидается ручной гейт для пакета ${input.packageKey}`,
-      `Условие: ${input.label}`
-    ].join("\n")
-  );
+  const waitingOn = (input.waitingOnKeys ?? []).map((k) => k.trim()).filter(Boolean);
+  const cleanDescription = input.description?.trim() || "";
+  const cleanDefault = input.defaultDecision?.trim() || "";
+  const cleanOptions = (input.options ?? []).map((o) => o.trim()).filter(Boolean);
+
+  const lines: string[] = [
+    `${prefix}Ожидается ручной гейт для пакета ${input.packageKey}`,
+    `Условие: ${input.label}`
+  ];
+
+  if (waitingOn.length > 0) {
+    lines.push(`Статус: На будущее (после: ${waitingOn.join(", ")})`);
+  } else if (input.isBlockingNow === false) {
+    lines.push("Статус: На будущее");
+  }
+
+  if (cleanDescription) {
+    lines.push("", `О чём речь: ${cleanDescription}`);
+  }
+
+  if (cleanOptions.length > 0) {
+    lines.push("", "Варианты решения:");
+    cleanOptions.forEach((opt, idx) => {
+      lines.push(`${idx + 1}) ${opt}`);
+    });
+  }
+
+  if (cleanDefault) {
+    lines.push("", `Рекомендуемое решение: ${cleanDefault}`);
+  }
+
+  const text = redactor.redactString(lines.join("\n"));
+  const quickCloseText = cleanDefault ? "Принять рекомендацию" : "Закрыть без комментария";
 
   return {
     text,
@@ -648,11 +687,11 @@ export function buildExternalGateCard(
       inline_keyboard: [
         [
           {
-            text: "Ответить и закрыть",
+            text: "Написать своё решение",
             callback_data: encodeCallbackData({ op: "gr", id: input.gateId })
           },
           {
-            text: "Закрыть без текста",
+            text: quickCloseText,
             callback_data: encodeCallbackData({ op: "gt", id: input.gateId })
           }
         ]

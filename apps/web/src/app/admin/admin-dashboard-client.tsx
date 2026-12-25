@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import type { PublicRunEventDto } from "@shipqueue/contracts";
-import type { AdminOverviewResponseDto } from "../../lib/admin-service";
+import type { AdminExternalGateDto, AdminOverviewResponseDto } from "../../lib/admin-service";
 import type { AdminIncidentListItemDto } from "../../lib/self-improve-service";
 import {
   collectOwnerActionItems,
@@ -19,6 +19,7 @@ import {
   selectDefaultPackageForOwner,
   STATUS_LABELS_RU
 } from "./admin-format";
+import { AdminGateCard, isAdminGateBlockingNow } from "./admin-gate-card";
 import { AdminRunDetail } from "./admin-run-detail";
 
 interface AdminDashboardClientProps {
@@ -204,6 +205,16 @@ export function AdminDashboardClient({
     [selectedProject, selectedPackageId]
   );
 
+  const blockingNowGates = useMemo(
+    () => (selectedProject?.open_gates ?? []).filter(isAdminGateBlockingNow),
+    [selectedProject]
+  );
+
+  const futureGates = useMemo(
+    () => (selectedProject?.open_gates ?? []).filter((g) => !isAdminGateBlockingNow(g)),
+    [selectedProject]
+  );
+
   const onlineRunnersCount = useMemo(
     () => overview.runners.filter((r) => r.online).length,
     [overview.runners]
@@ -322,11 +333,14 @@ export function AdminDashboardClient({
     }
   }
 
-  async function handleSatisfyGate(gateId: string) {
-    setBusyGateId(gateId);
+  async function handleSatisfyGate(gate: AdminExternalGateDto) {
+    setBusyGateId(gate.id);
     setBannerError(null);
     setBannerInfo(null);
-    const note = (gateNotes[gateId] ?? "").trim();
+    const note = (gateNotes[gate.id] ?? "").trim();
+    const hasDefaultDecision = Boolean(
+      gate.default_decision && gate.default_decision.trim().length > 0
+    );
     try {
       const res = await fetch("/api/admin/gates/satisfy", {
         method: "POST",
@@ -335,8 +349,12 @@ export function AdminDashboardClient({
           "x-csrf-token": csrfToken
         },
         body: JSON.stringify({
-          gate_id: gateId,
-          ...(note.length > 0 ? { resolution_note: note } : {})
+          gate_id: gate.id,
+          ...(note.length > 0
+            ? { resolution_note: note }
+            : hasDefaultDecision
+              ? { use_default: true }
+              : {})
         })
       });
       if (res.status === 401) {
@@ -350,7 +368,7 @@ export function AdminDashboardClient({
       }
       setGateNotes((prev) => {
         const copy = { ...prev };
-        delete copy[gateId];
+        delete copy[gate.id];
         return copy;
       });
       setBannerInfo("Внешний гейт закрыт");
@@ -720,52 +738,31 @@ export function AdminDashboardClient({
               ) : null}
             </section>
 
-            {/* Open External Gates for selected project */}
-            {selectedProject && selectedProject.open_gates.length > 0 ? (
+            {/* Blocking-now External Gates for selected project */}
+            {selectedProject && blockingNowGates.length > 0 ? (
               <section
-                aria-label="Открытые внешние гейты"
+                aria-label="Нужно твоё решение сейчас"
                 className="rounded-xl border border-[#EDE0B5] bg-[#FBF3DB]/55 p-4 sm:p-5"
               >
                 <h2 className="text-sm font-medium text-[#1A1918]">
-                  Открытые внешние гейты ({selectedProject.open_gates.length})
+                  Нужно твоё решение сейчас ({blockingNowGates.length})
                 </h2>
+                <p className="mt-0.5 text-xs text-[#6B6862]">
+                  Очередь дошла до этих пакетов - выбери готовый вариант или прими рекомендацию в 1
+                  клик
+                </p>
                 <div className="mt-3 space-y-2.5">
-                  {selectedProject.open_gates.map((gate) => (
-                    <div
+                  {blockingNowGates.map((gate) => (
+                    <AdminGateCard
                       key={gate.id}
-                      data-external-gate-id={gate.id}
-                      className="space-y-2.5 rounded-lg border border-[#E5E2DC] bg-[#FFFFFF] px-4 py-3"
-                    >
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium text-[#1A1918]">{gate.label}</p>
-                        <p className="text-xs text-[#6B6862]">
-                          Пакет <span className="font-mono-tabular">{gate.package_key}</span> ·{" "}
-                          {gate.package_title}
-                        </p>
-                      </div>
-                      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                        <input
-                          type="text"
-                          aria-label="Решение / параметры для агента (необязательно)"
-                          placeholder="Решение / параметры для агента (необязательно)"
-                          value={gateNotes[gate.id] ?? ""}
-                          onChange={(e) =>
-                            setGateNotes((prev) => ({ ...prev, [gate.id]: e.target.value }))
-                          }
-                          className="w-full flex-1 rounded-md border border-[#E5E2DC] bg-[#FAF9F7] px-3 py-2 text-base sm:text-xs text-[#1A1918] outline-none focus:border-[#1A1918]"
-                        />
-                        <button
-                          type="button"
-                          disabled={busyGateId === gate.id}
-                          onClick={() => void handleSatisfyGate(gate.id)}
-                          className="shrink-0 rounded-md bg-[#1A1918] px-3.5 py-2 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#33312E] disabled:opacity-50"
-                        >
-                          {busyGateId === gate.id
-                            ? "Сохранение..."
-                            : "Сохранить и закрыть гейт"}
-                        </button>
-                      </div>
-                    </div>
+                      gate={gate}
+                      noteValue={gateNotes[gate.id] ?? ""}
+                      onNoteChange={(next) =>
+                        setGateNotes((prev) => ({ ...prev, [gate.id]: next }))
+                      }
+                      onSubmit={() => void handleSatisfyGate(gate)}
+                      isBusy={busyGateId === gate.id}
+                    />
                   ))}
                 </div>
               </section>
@@ -786,6 +783,43 @@ export function AdminDashboardClient({
                 }}
                 onAuthExpired={handleAuthExpired}
               />
+            ) : null}
+
+            {/* Calm collapsed future forks downstream in the queue */}
+            {selectedProject && futureGates.length > 0 ? (
+              <details
+                data-future-gates-section
+                className="rounded-xl border border-[#E5E2DC] bg-[#FFFFFF]"
+              >
+                <summary className="cursor-pointer list-none px-4 py-3.5 sm:px-5 sm:py-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-sm font-medium text-[#1A1918]">
+                      Будущие развилки дальше по очереди ({futureGates.length}) - сейчас отвечать не
+                      нужно
+                    </span>
+                    <span className="text-xs text-[#6B6862]">Раскрыть заранее</span>
+                  </div>
+                  <p className="mt-1 text-xs leading-relaxed text-[#6B6862]">
+                    Очередь ещё не дошла до этих пакетов. Когда придёт их черёд, вопрос сам
+                    поднимется наверх и придёт в Telegram. При желании можно выбрать готовый вариант
+                    заранее.
+                  </p>
+                </summary>
+                <div className="space-y-2.5 border-t border-[#E5E2DC] bg-[#FAF9F7]/50 p-4 sm:p-5">
+                  {futureGates.map((gate) => (
+                    <AdminGateCard
+                      key={gate.id}
+                      gate={gate}
+                      noteValue={gateNotes[gate.id] ?? ""}
+                      onNoteChange={(next) =>
+                        setGateNotes((prev) => ({ ...prev, [gate.id]: next }))
+                      }
+                      onSubmit={() => void handleSatisfyGate(gate)}
+                      isBusy={busyGateId === gate.id}
+                    />
+                  ))}
+                </div>
+              </details>
             ) : null}
 
             {/* 3. PROJECTS & PACKAGES LIST (Compact by default; Kanban available on click) */}

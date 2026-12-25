@@ -28,6 +28,20 @@ export const safeRelativeRepoPathSchema = z
     "Path must be a safe relative repository path without leading '/', '\\', null bytes, or '..' segments"
   );
 
+export const externalGateSpecSchema = z
+  .object({
+    label: z.string().trim().min(1).max(500),
+    description: z.string().trim().max(2000).nullable().optional(),
+    default_decision: z.string().trim().max(2000).nullable().optional(),
+    options: z.array(z.string().trim().min(1).max(500)).max(6).default([])
+  })
+  .strict();
+
+export const importExternalGateItemSchema = z.union([
+  z.string().trim().min(1),
+  externalGateSpecSchema
+]);
+
 export const importPackageItemSchema = z
   .object({
     key: z
@@ -40,7 +54,7 @@ export const importPackageItemSchema = z
     audit_path: safeRelativeRepoPathSchema.optional(),
     priority_score: z.number().int().default(0),
     depends_on: z.array(z.string().trim().min(1)).default([]),
-    external_gates: z.array(z.string().trim().min(1)).default([]),
+    external_gates: z.array(importExternalGateItemSchema).default([]),
     destructive_gate: z.boolean().default(false)
   })
   .strict();
@@ -84,6 +98,8 @@ export const importPackagesFileSchema = importPackagesPayloadSchema.superRefine(
   }
 });
 
+export type ExternalGateSpec = z.infer<typeof externalGateSpecSchema>;
+export type ImportExternalGateItem = z.infer<typeof importExternalGateItemSchema>;
 export type ImportPackageItem = z.infer<typeof importPackageItemSchema>;
 export type ImportPackagesPayload = z.infer<typeof importPackagesPayloadSchema>;
 export type ImportPackagesFile = z.infer<typeof importPackagesFileSchema>;
