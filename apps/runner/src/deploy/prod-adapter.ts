@@ -25,6 +25,11 @@ import {
 import { matchProtectedPaths, resolveSafeRepoFile } from "../security/protected-paths.js";
 import { SecretRedactor } from "../security/redactor.js";
 import {
+  enqueueShipAutoHealRevision,
+  isTransientShipFailureReason,
+  scheduleTransientShipRetry
+} from "./ship-healer.js";
+import {
   createStepOutputFile,
   readShipQueueOutputFile,
   runTrustedCommand,
@@ -484,6 +489,8 @@ export class ShellProdAdapter {
         reason: string;
         deployStarted: boolean;
         output: ShipQueueOutputData;
+        stdout?: string;
+        stderr?: string;
         exitCode: number | null;
       }
   > {
@@ -522,6 +529,8 @@ export class ShellProdAdapter {
             : `migrate_cmd exited with ${String(cmdRes.exitCode)}`),
         deployStarted: isDeployStartedFlag(output),
         output,
+        stdout: cmdRes.stdout,
+        stderr: cmdRes.stderr,
         exitCode: cmdRes.exitCode
       };
     } catch (err) {
@@ -589,6 +598,84 @@ export class ShellProdAdapter {
       await outputHandle.cleanup();
     }
   }
+
+  async runRollback(options: {
+    scriptPath: string;
+    expectedSha256?: string;
+    worktreePath: string;
+    rollbackTargetSha: string;
+    failedCommitSha: string;
+    runId: string;
+    projectSlug: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    onSpawn?: (pgid: number) => void;
+  }): Promise<
+    | { ok: true; output: ShipQueueOutputData; stdout: string; stderr: string }
+    | {
+        ok: false;
+        reason: string;
+        output: ShipQueueOutputData;
+        stdout: string;
+        stderr: string;
+        exitCode: number | null;
+      }
+  > {
+    const outputHandle = await createStepOutputFile("sq-rollback-out-");
+    try {
+      const cmdRes = await runTrustedCommand({
+        scriptPath: options.scriptPath,
+        args: [options.worktreePath, options.rollbackTargetSha],
+        cwd: path.dirname(options.scriptPath),
+        expectedSha256: options.expectedSha256,
+        worktreePathToExclude: options.worktreePath,
+        timeoutMs: options.timeoutMs ?? 600_000,
+        signal: options.signal,
+        onSpawn: options.onSpawn,
+        env: {
+          SHIPQUEUE_OUTPUT: outputHandle.filePath,
+          SHIPQUEUE_WORKTREE_PATH: options.worktreePath,
+          SHIPQUEUE_ROLLBACK_TARGET: options.rollbackTargetSha,
+          SHIPQUEUE_FAILED_COMMIT_SHA: options.failedCommitSha,
+          SHIPQUEUE_RUN_ID: options.runId,
+          SHIPQUEUE_PROJECT_SLUG: options.projectSlug
+        }
+      });
+      const output = await readShipQueueOutputFile(outputHandle.filePath);
+      if (cmdRes.exitCode === 0 && output.STATUS === "ok") {
+        return {
+          ok: true,
+          output,
+          stdout: cmdRes.stdout,
+          stderr: cmdRes.stderr
+        };
+      }
+      return {
+        ok: false,
+        reason:
+          output.REASON?.trim() ||
+          (cmdRes.exitCode === 0
+            ? "rollback_cmd missing STATUS=ok in SHIPQUEUE_OUTPUT"
+            : `rollback_cmd exited with ${String(cmdRes.exitCode)}`),
+        output,
+        stdout: cmdRes.stdout,
+        stderr: cmdRes.stderr,
+        exitCode: cmdRes.exitCode
+      };
+    } catch (err) {
+      const output = await readShipQueueOutputFile(outputHandle.filePath);
+      return {
+        ok: false,
+        reason: err instanceof Error ? err.message : String(err),
+        output,
+        stdout: "",
+        stderr: "",
+        exitCode: null
+      };
+    } finally {
+      await outputHandle.cleanup();
+    }
+  }
 }
 
 export interface ExecuteShipFlowInput {
@@ -604,6 +691,7 @@ export interface ExecuteShipFlowInput {
     commit_sha: string | null;
     payload_json: Record<string, unknown> | null;
   }>;
+  approvedProtectedCommitSha?: string | null;
   ownerApprovedExpandMigrations?: boolean;
   migrationPathRegexes?: readonly RegExp[];
   buildSemaphore?: BuildSemaphore;
@@ -678,6 +766,13 @@ export type ExecuteShipFlowResult =
   | {
       outcome: "ship_lock_busy";
       status: "SHIP_LOCK_BUSY";
+      reason: string;
+      autoRetrying?: boolean;
+    }
+  | {
+      outcome: "auto_heal_revision_queued";
+      status: "REVISION_QUEUED";
+      round: number;
       reason: string;
     }
   | {
@@ -940,6 +1035,55 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
     };
   }
 
+  // 1.5 Defence-in-depth: enforce Contour B protected_paths before migrations or ship_cmd
+  const effectiveHeadForProtected = input.run.head_commit_sha ?? latestBaseSha;
+  if (input.projectConfig.protected_paths.length > 0) {
+    const rawDiff = await runGit(
+      input.worktreePath,
+      [
+        "diff",
+        "-z",
+        "--raw",
+        "--no-abbrev",
+        "--no-renames",
+        `${input.projectConfig.base_ref}...HEAD`,
+        "--"
+      ],
+      { allowFailure: true }
+    );
+    if (rawDiff.exitCode === 0) {
+      const changedPaths = parseGitDiffRawZ(rawDiff.stdout).map((r) => r.path);
+      const touchedProtected = matchProtectedPaths(
+        changedPaths,
+        input.projectConfig.protected_paths
+      );
+      if (
+        touchedProtected.length > 0 &&
+        input.approvedProtectedCommitSha !== effectiveHeadForProtected
+      ) {
+        const reason = `PROTECTED_PATHS_MODIFIED: ${touchedProtected.join(", ")} (requires approve_protected_paths for ${effectiveHeadForProtected})`;
+        await input.apiClient.appendEvent({
+          run_id: input.run.id,
+          project_id: input.project.id,
+          event_type: "ship.protected_paths.blocked",
+          level: "error",
+          message: reason
+        });
+        await input.beforeLeaseRelease?.();
+        await input.apiClient.transition({
+          run_id: input.run.id,
+          to_status: "BLOCKED",
+          reason
+        });
+        return {
+          outcome: "preflight_blocked",
+          status: "BLOCKED",
+          reason
+        };
+      }
+    }
+  }
+
   // 2. Analyze pending SQL migrations via @shipqueue/contracts ddl-allowlist
   const migrationAnalysis = await analyzePendingMigrations({
     worktreePath: input.worktreePath,
@@ -952,6 +1096,36 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
       migrationAnalysis.reasons.length > 0
         ? migrationAnalysis.reasons
         : ["Run flagged with has_contract_migration=true (manual runbook required)"];
+
+    // If package is NOT marked destructive_gate, let ShipSelfHealer ask AI to rewrite the migration as additive expand DDL
+    if (!input.pkg.destructive_gate && migrationAnalysis.hasContractMigration) {
+      const healDdl = await enqueueShipAutoHealRevision({
+        apiClient: input.apiClient,
+        project: input.project,
+        pkg: input.pkg,
+        run: input.run,
+        projectConfig: input.projectConfig,
+        headCommitSha: input.run.head_commit_sha ?? latestBaseSha,
+        stage: "ddl_allowlist",
+        summary: `SQL migration failed additive DDL allowlist: ${reasons[0] ?? "non-additive SQL"}`,
+        details: [
+          `Migration files: ${migrationAnalysis.files.join(", ")}`,
+          `Violations:\n- ${reasons.join("\n- ")}`
+        ].join("\n\n"),
+        checkpoints: input.checkpoints,
+        redactor,
+        beforeLeaseRelease: input.beforeLeaseRelease
+      });
+      if (healDdl.queued) {
+        return {
+          outcome: "auto_heal_revision_queued",
+          status: "REVISION_QUEUED",
+          round: healDdl.round,
+          reason: healDdl.safeSummary
+        };
+      }
+    }
+
     await input.apiClient.appendEvent({
       run_id: input.run.id,
       project_id: input.project.id,
@@ -1049,6 +1223,66 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
 
       if (!migRes.ok) {
         const safeReason = redactor.redactString(migRes.reason);
+        const migDetails = [
+          migRes.stderr ? `stderr:\n${migRes.stderr.slice(-3000)}` : "",
+          migRes.stdout ? `stdout:\n${migRes.stdout.slice(-2000)}` : ""
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+
+        if (!migRes.deployStarted && isTransientShipFailureReason(`${migRes.reason} ${migDetails}`)) {
+          const retryMig = await scheduleTransientShipRetry({
+            apiClient: input.apiClient,
+            project: input.project,
+            run: input.run,
+            projectConfig: input.projectConfig,
+            headCommitSha,
+            reason: `migrate_transient:${safeReason}`,
+            checkpoints: input.checkpoints,
+            redactor,
+            beforeLeaseRelease: input.beforeLeaseRelease
+          });
+          if (retryMig.scheduled) {
+            return {
+              outcome: "ship_lock_busy",
+              status: "SHIP_LOCK_BUSY",
+              reason: retryMig.safeReason,
+              autoRetrying: true
+            };
+          }
+        }
+
+        // Pure transactional (--single-transaction) expand migration rolled back cleanly without partial DDL
+        if (!migRes.deployStarted && migrationAnalysis.noTxFiles.length === 0) {
+          const healMig = await enqueueShipAutoHealRevision({
+            apiClient: input.apiClient,
+            project: input.project,
+            pkg: input.pkg,
+            run: input.run,
+            projectConfig: input.projectConfig,
+            headCommitSha,
+            stage: "tx_migration_rolled_back",
+            summary: `Transactional expand SQL migration failed and rolled back cleanly: ${safeReason}`,
+            details: [
+              `Files: ${migrationAnalysis.txFiles.join(", ")}`,
+              migDetails
+            ]
+              .filter(Boolean)
+              .join("\n\n"),
+            checkpoints: input.checkpoints,
+            redactor,
+            beforeLeaseRelease: input.beforeLeaseRelease
+          });
+          if (healMig.queued) {
+            return {
+              outcome: "auto_heal_revision_queued",
+              status: "REVISION_QUEUED",
+              round: healMig.round,
+              reason: healMig.safeSummary
+            };
+          }
+        }
+
         await input.apiClient.appendEvent({
           run_id: input.run.id,
           project_id: input.project.id,
@@ -1130,12 +1364,33 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
   });
 
   if (shipRes.outcome === "busy") {
+    const retryLock = await scheduleTransientShipRetry({
+      apiClient: input.apiClient,
+      project: input.project,
+      run: input.run,
+      projectConfig: input.projectConfig,
+      headCommitSha,
+      reason: shipRes.reason,
+      isLockBusy: true,
+      checkpoints: input.checkpoints,
+      redactor,
+      beforeLeaseRelease: input.beforeLeaseRelease
+    });
+    if (retryLock.scheduled) {
+      return {
+        outcome: "ship_lock_busy",
+        status: "SHIP_LOCK_BUSY",
+        reason: shipRes.reason,
+        autoRetrying: true
+      };
+    }
+
     await input.apiClient.appendEvent({
       run_id: input.run.id,
       project_id: input.project.id,
-      event_type: "ship.lock_busy",
-      level: "warn",
-      message: `Ship lock is busy: ${shipRes.reason}`
+      event_type: "ship.auto_heal.exhausted",
+      level: "error",
+      message: `Ship lock remained busy after ${retryLock.attemptsUsed}/${retryLock.maxAttempts} automatic retries: ${shipRes.reason}`
     });
     await input.beforeLeaseRelease?.();
     await input.apiClient.transition({
@@ -1146,7 +1401,8 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
     return {
       outcome: "ship_lock_busy",
       status: "SHIP_LOCK_BUSY",
-      reason: shipRes.reason
+      reason: shipRes.reason,
+      autoRetrying: false
     };
   }
 
@@ -1174,12 +1430,67 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
 
   if (shipRes.outcome === "preflight_blocked") {
     const safeReason = redactor.redactString(shipRes.reason);
+    const preflightDetails = [
+      shipRes.stderr ? `stderr:\n${shipRes.stderr.slice(-3000)}` : "",
+      shipRes.stdout ? `stdout:\n${shipRes.stdout.slice(-2000)}` : ""
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    if (isTransientShipFailureReason(shipRes.reason)) {
+      const retryTransient = await scheduleTransientShipRetry({
+        apiClient: input.apiClient,
+        project: input.project,
+        run: input.run,
+        projectConfig: input.projectConfig,
+        headCommitSha,
+        reason: safeReason,
+        checkpoints: input.checkpoints,
+        redactor,
+        beforeLeaseRelease: input.beforeLeaseRelease
+      });
+      if (retryTransient.scheduled) {
+        return {
+          outcome: "ship_lock_busy",
+          status: "SHIP_LOCK_BUSY",
+          reason: retryTransient.safeReason,
+          autoRetrying: true
+        };
+      }
+    }
+
+    const healPreflight = await enqueueShipAutoHealRevision({
+      apiClient: input.apiClient,
+      project: input.project,
+      pkg: input.pkg,
+      run: input.run,
+      projectConfig: input.projectConfig,
+      headCommitSha,
+      stage: "ship_preflight",
+      summary: `Ship preflight failed before touching prod: ${safeReason}`,
+      details: preflightDetails,
+      checkpoints: input.checkpoints,
+      redactor,
+      beforeLeaseRelease: input.beforeLeaseRelease
+    });
+    if (healPreflight.queued) {
+      return {
+        outcome: "auto_heal_revision_queued",
+        status: "REVISION_QUEUED",
+        round: healPreflight.round,
+        reason: healPreflight.safeSummary
+      };
+    }
+
     await input.apiClient.appendEvent({
       run_id: input.run.id,
       project_id: input.project.id,
-      event_type: "ship.preflight_blocked",
-      level: "warn",
-      message: `Ship preflight stopped before touching prod: ${safeReason}`
+      event_type:
+        healPreflight.autoHealEnabled || isTransientShipFailureReason(shipRes.reason)
+          ? "ship.auto_heal.exhausted"
+          : "ship.preflight_blocked",
+      level: "error",
+      message: `Ship preflight stopped before touching prod (auto-heal exhausted): ${safeReason}`
     });
     await input.beforeLeaseRelease?.();
     await input.apiClient.transition({
@@ -1196,6 +1507,102 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
 
   if (shipRes.outcome === "unknown") {
     const safeReason = redactor.redactString(shipRes.reason);
+    const shipUnknownDetails = [
+      shipRes.stderr ? `stderr:\n${shipRes.stderr.slice(-3000)}` : "",
+      shipRes.stdout ? `stdout:\n${shipRes.stdout.slice(-2000)}` : ""
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    // Automatic image rollback + AI self-heal when post-deploy verification failed after DEPLOY_START=1
+    const rollbackCmd = input.projectConfig.trusted_scripts?.rollback_cmd;
+    if (
+      shipRes.deployStarted &&
+      rollbackCmd &&
+      shipRes.rollbackTargetSha &&
+      !(migrationAnalysis.hasContractMigration || input.run.has_contract_migration)
+    ) {
+      const minSha = shipRes.minCompatibleRollbackSha ?? shipRes.rollbackTargetSha;
+      const canAutoRollback = await isRollbackCompatible(
+        input.projectConfig.repo_path,
+        minSha,
+        shipRes.rollbackTargetSha,
+        false
+      );
+
+      if (canAutoRollback) {
+        const rbRes = await adapter.runRollback({
+          scriptPath: rollbackCmd,
+          expectedSha256: input.projectConfig.trusted_scripts?.rollback_cmd_sha256,
+          worktreePath: input.worktreePath,
+          rollbackTargetSha: shipRes.rollbackTargetSha,
+          failedCommitSha: headCommitSha,
+          runId: input.run.id,
+          projectSlug: input.project.slug,
+          timeoutMs: input.timeoutMs,
+          signal: input.signal,
+          onSpawn: input.onSpawn
+        });
+
+        await input.apiClient
+          .appendEvent({
+            run_id: input.run.id,
+            project_id: input.project.id,
+            event_type: "ship.auto_rollback.executed",
+            level: rbRes.ok ? "warn" : "error",
+            message: rbRes.ok
+              ? `Automatic rollback restored prod to ${shipRes.rollbackTargetSha.slice(0, 12)} after deploy check failure (${safeReason})`
+              : `Automatic rollback to ${shipRes.rollbackTargetSha.slice(0, 12)} failed: ${redactor.redactString(rbRes.reason)}`,
+            payload_json: {
+              ok: rbRes.ok,
+              rollback_target_sha: shipRes.rollbackTargetSha,
+              failed_commit_sha: headCommitSha,
+              deploy_failure_reason: safeReason
+            }
+          })
+          .catch(() => undefined);
+
+        if (rbRes.ok) {
+          const healAfterRb = await enqueueShipAutoHealRevision({
+            apiClient: input.apiClient,
+            project: input.project,
+            pkg: input.pkg,
+            run: input.run,
+            projectConfig: input.projectConfig,
+            headCommitSha,
+            stage: "post_deploy_smoke_rolled_back",
+            summary: `Post-deploy prod verification failed (${safeReason}); prod automatically rolled back to ${shipRes.rollbackTargetSha.slice(0, 12)}`,
+            details: shipUnknownDetails,
+            checkpoints: input.checkpoints,
+            redactor,
+            beforeLeaseRelease: input.beforeLeaseRelease
+          });
+          if (healAfterRb.queued) {
+            return {
+              outcome: "auto_heal_revision_queued",
+              status: "REVISION_QUEUED",
+              round: healAfterRb.round,
+              reason: healAfterRb.safeSummary
+            };
+          }
+
+          await input.beforeLeaseRelease?.();
+          await input.apiClient.transition({
+            run_id: input.run.id,
+            to_status: "BLOCKED",
+            rollback_target_sha: shipRes.rollbackTargetSha,
+            min_compatible_rollback_sha: shipRes.minCompatibleRollbackSha ?? null,
+            reason: `AUTO_ROLLED_BACK_TO_${shipRes.rollbackTargetSha.slice(0, 12)}:${safeReason}`
+          });
+          return {
+            outcome: "preflight_blocked",
+            status: "BLOCKED",
+            reason: safeReason
+          };
+        }
+      }
+    }
+
     await input.apiClient.appendEvent({
       run_id: input.run.id,
       project_id: input.project.id,

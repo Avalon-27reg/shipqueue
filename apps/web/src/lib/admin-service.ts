@@ -10,6 +10,7 @@ import {
   toPublicRunEventDto,
   toPublicRunPhaseDto,
   type PackageRunStatus,
+  type ProjectAutoShipPolicy,
   type PublicPackageDto,
   type PublicProjectDto,
   type PublicProviderHealthDto,
@@ -36,6 +37,7 @@ import {
   type ShipQueueDb
 } from "@shipqueue/db";
 import { getWebSecretRedactor } from "./auth";
+import { getAutoShipPoliciesMap, makeDefaultProjectAutoShipPolicy } from "./auto-ship-service";
 import { getQueuePausedState } from "./self-improve-service";
 
 const RUNNER_ONLINE_THRESHOLD_MS = 90_000;
@@ -108,6 +110,7 @@ export interface AdminPackageItemDto extends PublicPackageDto {
 }
 
 export interface AdminProjectOverviewDto extends PublicProjectDto {
+  auto_ship_policy?: ProjectAutoShipPolicy;
   packages: AdminPackageItemDto[];
   open_gates: Array<AdminExternalGateDto & { package_key: string; package_title: string }>;
 }
@@ -166,7 +169,8 @@ export async function getAdminOverview(
     providerRows,
     runnerRows,
     activeIncidentRows,
-    queuePaused
+    queuePaused,
+    autoShipPoliciesMap
   ] = await Promise.all([
     db.select().from(projects).orderBy(asc(projects.createdAt), asc(projects.slug)),
     db
@@ -190,7 +194,8 @@ export async function getAdminOverview(
       .select({ id: systemIncidents.id })
       .from(systemIncidents)
       .where(inArray(systemIncidents.status, ["open", "fix_in_progress", "ready_for_approval"])),
-    getQueuePausedState(db)
+    getQueuePausedState(db),
+    getAutoShipPoliciesMap(db)
   ]);
 
   // Latest run per package (runs already ordered by attempt_no DESC, created_at DESC)
@@ -441,6 +446,7 @@ export async function getAdminOverview(
         baseProj.stage_url_template == null
           ? null
           : redactor.redactString(baseProj.stage_url_template),
+      auto_ship_policy: autoShipPoliciesMap[p.slug] ?? makeDefaultProjectAutoShipPolicy(),
       packages: packagesByProject.get(p.id) ?? [],
       open_gates: openGatesByProject.get(p.id) ?? []
     };

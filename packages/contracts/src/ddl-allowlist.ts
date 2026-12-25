@@ -1,8 +1,19 @@
 export type SafeDdlRule =
+  | "SET_SESSION_GUARD"
   | "CREATE_TABLE_IF_NOT_EXISTS"
-  | "ADD_COLUMN_NULLABLE"
+  | "CREATE_INDEX_ON_NEW_TABLE"
   | "CREATE_INDEX_CONCURRENTLY"
+  | "CREATE_TYPE_ENUM"
   | "ALTER_TYPE_ADD_VALUE"
+  | "ADD_COLUMN_NULLABLE"
+  | "ADD_COLUMN_WITH_DEFAULT"
+  | "ADD_CONSTRAINT"
+  | "ENABLE_OR_FORCE_RLS"
+  | "RLS_POLICY_UPSERT"
+  | "TRIGGER_UPSERT"
+  | "GRANT_PRIVILEGES"
+  | "INSERT_ON_CONFLICT_DO_NOTHING"
+  | "DO_PLPGSQL_ADDITIVE"
   | "COMMENT_ON";
 
 export interface SqlStatementClassification {
@@ -29,13 +40,16 @@ export interface MultiMigrationClassification extends MigrationClassification {
 const IDENT = `(?:[A-Za-z_][A-Za-z0-9_$]*|"[^"]+")`;
 const QUALIFIED_IDENT = `${IDENT}(?:\\.${IDENT})?`;
 
+const SET_SESSION_GUARD_RE =
+  /^SET\s+(?:LOCAL\s+)?(?:lock_timeout|statement_timeout|idle_in_transaction_session_timeout|client_min_messages)\s*(?:=|TO\s+)\s*(?:'(?:''|[^'])*'|\d+)\s*$/i;
+
 const CREATE_TABLE_HEADER_RE = new RegExp(
-  `^CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+${QUALIFIED_IDENT}\\s*\\(`,
+  `^CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(${QUALIFIED_IDENT})\\s*\\(`,
   "i"
 );
 
-const ALTER_TABLE_ADD_COL_RE = new RegExp(
-  `^ALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?${QUALIFIED_IDENT}\\s+ADD\\s+(?:COLUMN\\s+)?(?:IF\\s+NOT\\s+EXISTS\\s+)?([\\s\\S]+)$`,
+const ALTER_TABLE_HEADER_RE = new RegExp(
+  `^ALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(?:ONLY\\s+)?(${QUALIFIED_IDENT})\\s+([\\s\\S]+)$`,
   "i"
 );
 
@@ -44,8 +58,43 @@ const CREATE_INDEX_CONCURRENTLY_RE = new RegExp(
   "i"
 );
 
+const CREATE_INDEX_REGULAR_RE = new RegExp(
+  `^CREATE\\s+(?:UNIQUE\\s+)?INDEX\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(?:${IDENT}\\s+)?ON\\s+(?:ONLY\\s+)?(${QUALIFIED_IDENT})\\s+(?:USING\\s+[A-Za-z_][A-Za-z0-9_]*\\s+)?\\([\\s\\S]+\\)(?:\\s+INCLUDE\\s*\\([\\s\\S]+\\))?(?:\\s+WITH\\s*\\([\\s\\S]+\\))?(?:\\s+TABLESPACE\\s+${IDENT})?(?:\\s+WHERE\\s+[\\s\\S]+)?$`,
+  "i"
+);
+
+const CREATE_TYPE_ENUM_HEADER_RE = new RegExp(
+  `^CREATE\\s+TYPE\\s+${QUALIFIED_IDENT}\\s+AS\\s+ENUM\\s*\\(`,
+  "i"
+);
+
 const ALTER_TYPE_ADD_VALUE_RE = new RegExp(
   `^ALTER\\s+TYPE\\s+${QUALIFIED_IDENT}\\s+ADD\\s+VALUE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?'(?:''|[^'])*'(?:\\s+(?:BEFORE|AFTER)\\s+'(?:''|[^'])*')?$`,
+  "i"
+);
+
+const CREATE_POLICY_RE = new RegExp(
+  `^CREATE\\s+POLICY\\s+(${IDENT})\\s+ON\\s+(${QUALIFIED_IDENT})(?:\\s+[\\s\\S]+)?$`,
+  "i"
+);
+
+const DROP_POLICY_IF_EXISTS_RE = new RegExp(
+  `^DROP\\s+POLICY\\s+IF\\s+EXISTS\\s+(${IDENT})\\s+ON\\s+(${QUALIFIED_IDENT})$`,
+  "i"
+);
+
+const CREATE_TRIGGER_RE = new RegExp(
+  `^CREATE\\s+(?:OR\\s+REPLACE\\s+)?TRIGGER\\s+(${IDENT})\\s+(?:BEFORE|AFTER|INSTEAD\\s+OF)\\s+[\\s\\S]+?\\s+ON\\s+(${QUALIFIED_IDENT})\\s+[\\s\\S]*?EXECUTE\\s+(?:FUNCTION|PROCEDURE)\\s+${QUALIFIED_IDENT}\\s*\\([^)]*\\)$`,
+  "i"
+);
+
+const DROP_TRIGGER_IF_EXISTS_RE = new RegExp(
+  `^DROP\\s+TRIGGER\\s+IF\\s+EXISTS\\s+(${IDENT})\\s+ON\\s+(${QUALIFIED_IDENT})$`,
+  "i"
+);
+
+const GRANT_TABLE_RE = new RegExp(
+  `^GRANT\\s+(?:SELECT|INSERT|UPDATE|DELETE|TRUNCATE|REFERENCES|TRIGGER|USAGE)(?:\\s*,\\s*(?:SELECT|INSERT|UPDATE|DELETE|TRUNCATE|REFERENCES|TRIGGER|USAGE))*\\s+ON\\s+(?:TABLE\\s+|SEQUENCE\\s+)?${QUALIFIED_IDENT}\\s+TO\\s+${IDENT}(?:\\s*,\\s*${IDENT})*$`,
   "i"
 );
 
@@ -54,16 +103,37 @@ const COMMENT_ON_RE = new RegExp(
   "i"
 );
 
-const DISALLOWED_ADD_COLUMN_KEYWORDS_RE =
-  /\b(?:NOT\s+NULL|DROP|RENAME|SET|ALTER|TYPE|UNIQUE|PRIMARY\s+KEY|FOREIGN\s+KEY|REFERENCES|CHECK|EXCLUDE|GENERATED|DEFAULT|USING|VALIDATE|SMALLSERIAL|BIGSERIAL|SERIAL2|SERIAL4|SERIAL8|SERIAL)\b/i;
-
-const DISALLOWED_ADD_ACTION_START_RE =
-  /^(?:CONSTRAINT|PRIMARY|UNIQUE|FOREIGN|CHECK|EXCLUDE)\b/i;
-
-const COL_NAME_AND_TYPE_RE = new RegExp(
-  `^${IDENT}\\s+[A-Za-z_][A-Za-z0-9_\\s(),\\[\\]"]*?(?:\\s+NULL)?$`,
+const INSERT_INTO_HEADER_RE = new RegExp(
+  `^INSERT\\s+INTO\\s+(${QUALIFIED_IDENT})\\s+[\\s\\S]+$`,
   "i"
 );
+
+const DISALLOWED_ADD_COLUMN_KEYWORDS_RE =
+  /\b(?:DROP|RENAME|ALTER|GENERATED|VALIDATE|SMALLSERIAL|BIGSERIAL|SERIAL2|SERIAL4|SERIAL8|SERIAL)\b/i;
+
+const ADD_COLUMN_ACTION_RE = new RegExp(
+  `^ADD\\s+(?:COLUMN\\s+)?(?:IF\\s+NOT\\s+EXISTS\\s+)?(${IDENT})\\s+([\\s\\S]+)$`,
+  "i"
+);
+
+const ADD_CONSTRAINT_ACTION_RE = new RegExp(
+  `^ADD\\s+CONSTRAINT\\s+${IDENT}\\s+([\\s\\S]+)$`,
+  "i"
+);
+
+const VALIDATE_CONSTRAINT_ACTION_RE = new RegExp(
+  `^VALIDATE\\s+CONSTRAINT\\s+${IDENT}$`,
+  "i"
+);
+
+const ENABLE_OR_FORCE_RLS_ACTION_RE =
+  /^(?:ENABLE|FORCE)\s+ROW\s+LEVEL\s+SECURITY$/i;
+
+interface MigrationContext {
+  newlyCreatedTables: ReadonlySet<string>;
+  createdPolicies: ReadonlySet<string>;
+  createdTriggers: ReadonlySet<string>;
+}
 
 interface SplitResult {
   ok: true;
@@ -73,6 +143,52 @@ interface SplitResult {
 interface SplitError {
   ok: false;
   error: string;
+}
+
+function normalizeSingleIdent(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    return trimmed.slice(1, -1).replace(/""/g, '"').toLowerCase();
+  }
+  return trimmed.toLowerCase();
+}
+
+function normalizeQualifiedTable(raw: string): string {
+  const trimmed = raw.trim();
+  const parts: string[] = [];
+  let current = "";
+  let inDouble = false;
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i] ?? "";
+    const next = trimmed[i + 1] ?? "";
+    if (inDouble) {
+      current += ch;
+      if (ch === '"' && next === '"') {
+        current += next;
+        i += 1;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      current += ch;
+    } else if (ch === ".") {
+      parts.push(normalizeSingleIdent(current));
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) {
+    parts.push(normalizeSingleIdent(current));
+  }
+  if (parts.length === 1) {
+    return `public.${parts[0]}`;
+  }
+  return parts.join(".");
 }
 
 function isIdentStart(ch: string): boolean {
@@ -222,7 +338,6 @@ function splitSqlStatements(sql: string): SplitResult | SplitError {
       continue;
     }
 
-    // Outside quotes and comments
     if (ch === "-" && next === "-") {
       i += 2;
       while (i < len && sql[i] !== "\n" && sql[i] !== "\r") {
@@ -433,15 +548,109 @@ function hasBalancedParens(segment: string): boolean {
   return depth === 0;
 }
 
-function hasTopLevelComma(segment: string): boolean {
-  const scanned = stripQuotedLiteralsForScan(segment);
-  let depth = 0;
-  for (const ch of scanned) {
-    if (ch === "(") depth += 1;
-    else if (ch === ")") depth -= 1;
-    else if (ch === "," && depth === 0) return true;
+function splitTopLevelCommas(segment: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let i = 0;
+  const len = segment.length;
+  let inSingle = false;
+  let inEscapeSingle = false;
+  let inDouble = false;
+  let dollarTag: string | null = null;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+
+  while (i < len) {
+    const ch = segment[i] ?? "";
+    const next = segment[i + 1] ?? "";
+
+    if (dollarTag !== null) {
+      if (segment.startsWith(dollarTag, i)) {
+        i += dollarTag.length;
+        dollarTag = null;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (inEscapeSingle) {
+      if (ch === "\\") i += 2;
+      else if (ch === "'" && next === "'") i += 2;
+      else if (ch === "'") {
+        inEscapeSingle = false;
+        i += 1;
+      } else i += 1;
+      continue;
+    }
+
+    if (inSingle) {
+      if (ch === "'" && next === "'") i += 2;
+      else if (ch === "'") {
+        inSingle = false;
+        i += 1;
+      } else i += 1;
+      continue;
+    }
+
+    if (inDouble) {
+      if (ch === '"' && next === '"') i += 2;
+      else if (ch === '"') {
+        inDouble = false;
+        i += 1;
+      } else i += 1;
+      continue;
+    }
+
+    if (isEscapeStringStart(segment, i)) {
+      inEscapeSingle = true;
+      i += 2;
+      continue;
+    }
+
+    if (isIdentStart(ch)) {
+      let end = i + 1;
+      while (end < len && isIdentCont(segment[end] ?? "")) {
+        end += 1;
+      }
+      i = end;
+      continue;
+    }
+
+    if (ch === "'") {
+      inSingle = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inDouble = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "$") {
+      const tag = matchDollarTag(segment, i);
+      if (tag !== null) {
+        dollarTag = tag;
+        i += tag.length;
+        continue;
+      }
+    }
+
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === "[") bracketDepth += 1;
+    else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (ch === "," && parenDepth === 0 && bracketDepth === 0) {
+      parts.push(segment.slice(start, i).trim());
+      start = i + 1;
+    }
+    i += 1;
   }
-  return false;
+
+  parts.push(segment.slice(start).trim());
+  return parts.filter((p) => p.length > 0);
 }
 
 function isSingleOuterParenGroup(segment: string): boolean {
@@ -464,12 +673,631 @@ function isSingleOuterParenGroup(segment: string): boolean {
   return depth === 0 && scanned.length > 2;
 }
 
-function classifySingleStatement(statement: string): SqlStatementClassification {
+function stripForeignKeyReferentialActions(scanned: string): string {
+  return scanned.replace(
+    /\bON\s+(?:DELETE|UPDATE)\s+(?:NO\s+ACTION|RESTRICT|CASCADE|SET\s+NULL(?:\s*\([^)]*\))?|SET\s+DEFAULT)\b/gi,
+    " "
+  );
+}
+
+function classifyAddConstraintClause(clause: string): boolean {
+  const trimmed = clause.trim();
+  const scanned = stripForeignKeyReferentialActions(stripQuotedLiteralsForScan(trimmed));
+  if (/\b(?:DROP|DELETE|UPDATE|INSERT|TRUNCATE|RENAME|ALTER|EXECUTE)\b/i.test(scanned)) {
+    return false;
+  }
+  if (/^CHECK\s*\([\s\S]+\)(?:\s+NOT\s+VALID)?$/i.test(trimmed)) {
+    return true;
+  }
+  if (
+    new RegExp(
+      `^UNIQUE\\s*\\([\\s\\S]+\\)$`,
+      "i"
+    ).test(trimmed)
+  ) {
+    return true;
+  }
+  if (
+    new RegExp(
+      `^FOREIGN\\s+KEY\\s*\\([\\s\\S]+\\)\\s+REFERENCES\\s+${QUALIFIED_IDENT}(?:\\s*\\([\\s\\S]+\\))?(?:\\s+ON\\s+(?:DELETE|UPDATE)\\s+(?:NO\\s+ACTION|RESTRICT|CASCADE|SET\\s+NULL(?:\\s*\\([^)]+\\))?|SET\\s+DEFAULT))*(?:\\s+NOT\\s+VALID)?$`,
+      "i"
+    ).test(trimmed)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function classifyAlterTableSingleAction(action: string): {
+  safe: boolean;
+  matchedRule?: SafeDdlRule;
+  reason: string;
+} {
+  const trimmed = action.trim();
+  if (!trimmed) {
+    return { safe: false, reason: "Empty ALTER TABLE action (fail-closed)" };
+  }
+
+  if (ENABLE_OR_FORCE_RLS_ACTION_RE.test(trimmed)) {
+    return {
+      safe: true,
+      matchedRule: "ENABLE_OR_FORCE_RLS",
+      reason: "Allowed additive ENABLE/FORCE ROW LEVEL SECURITY"
+    };
+  }
+
+  if (VALIDATE_CONSTRAINT_ACTION_RE.test(trimmed)) {
+    return {
+      safe: true,
+      matchedRule: "ADD_CONSTRAINT",
+      reason: "Allowed VALIDATE CONSTRAINT"
+    };
+  }
+
+  const constraintMatch = ADD_CONSTRAINT_ACTION_RE.exec(trimmed);
+  if (constraintMatch) {
+    const constraintBody = constraintMatch[1] ?? "";
+    if (classifyAddConstraintClause(constraintBody)) {
+      return {
+        safe: true,
+        matchedRule: "ADD_CONSTRAINT",
+        reason: "Allowed additive ALTER TABLE ADD CONSTRAINT"
+      };
+    }
+    return {
+      safe: false,
+      reason: "ALTER TABLE ADD CONSTRAINT body is outside the additive allowlist (fail-closed)"
+    };
+  }
+
+  const addColMatch = ADD_COLUMN_ACTION_RE.exec(trimmed);
+  if (!addColMatch) {
+    return {
+      safe: false,
+      reason: "ALTER TABLE action is outside the additive DDL allowlist (fail-closed)"
+    };
+  }
+
+  const colRest = (addColMatch[2] ?? "").trim();
+  const scannedRest = stripQuotedLiteralsForScan(colRest);
+
+  if (DISALLOWED_ADD_COLUMN_KEYWORDS_RE.test(scannedRest)) {
+    return {
+      safe: false,
+      reason: "ADD COLUMN contains non-allowlist modifier (e.g. SERIAL, GENERATED, DROP, or RENAME)"
+    };
+  }
+
+  const hasNotNull = /\bNOT\s+NULL\b/i.test(scannedRest);
+  const hasDefault = /\bDEFAULT\b/i.test(scannedRest);
+  if (hasNotNull && !hasDefault) {
+    return {
+      safe: false,
+      reason: "ADD COLUMN NOT NULL without DEFAULT is not backward-compatible (fail-closed)"
+    };
+  }
+
+  // Column definition must start with a valid PostgreSQL type (built-in or qualified enum/domain)
+  const startsWithType = new RegExp(`^${QUALIFIED_IDENT}`, "i").test(colRest);
+  if (!startsWithType) {
+    return {
+      safe: false,
+      reason: "Unrecognized ADD COLUMN data type (fail-closed)"
+    };
+  }
+
+  // Forbid dangerous keywords or subqueries anywhere in column modifiers (allowing FK ON DELETE/ON UPDATE)
+  const scannedWithoutFkActions = stripForeignKeyReferentialActions(scannedRest);
+  if (
+    /\b(?:SELECT|INSERT|UPDATE|DELETE|TRUNCATE|UNION|EXECUTE|PRIMARY\s+KEY)\b/i.test(
+      scannedWithoutFkActions
+    )
+  ) {
+    return {
+      safe: false,
+      reason: "ADD COLUMN contains disallowed SQL keyword or subquery (fail-closed)"
+    };
+  }
+
+  return {
+    safe: true,
+    matchedRule: hasDefault ? "ADD_COLUMN_WITH_DEFAULT" : "ADD_COLUMN_NULLABLE",
+    reason: hasDefault
+      ? "Allowed additive ADD COLUMN with DEFAULT"
+      : "Allowed additive nullable ADD COLUMN"
+  };
+}
+
+function classifyInsertOnConflictDoNothing(
+  statement: string,
+  context: MigrationContext
+): SqlStatementClassification | null {
+  const match = INSERT_INTO_HEADER_RE.exec(statement);
+  if (!match) return null;
+
+  const targetTable = normalizeQualifiedTable(match[1] ?? "");
+  const scanned = stripQuotedLiteralsForScan(statement).trim();
+
+  // Must end strictly with ON CONFLICT [...] DO NOTHING (no DO UPDATE, no RETURNING)
+  if (!/\bON\s+CONFLICT(?:\s*\([^)]+\)|\s+ON\s+CONSTRAINT\s+"?[A-Za-z0-9_$]*"?)?\s+DO\s+NOTHING$/i.test(scanned)) {
+    return {
+      statement,
+      safe: false,
+      reason: "INSERT in migration is only allowed with ON CONFLICT ... DO NOTHING (fail-closed)"
+    };
+  }
+
+  if (/\b(?:DELETE|UPDATE|DROP|TRUNCATE|ALTER|EXECUTE|RETURNING)\b/i.test(scanned)) {
+    return {
+      statement,
+      safe: false,
+      reason: "INSERT ON CONFLICT DO NOTHING contains disallowed keyword (fail-closed)"
+    };
+  }
+
+  if (!context.newlyCreatedTables.has(targetTable)) {
+    return {
+      statement,
+      safe: false,
+      reason: `INSERT backfill into existing table "${targetTable}" requires manual review (only tables created in the same migration auto-pass)`
+    };
+  }
+
+  return {
+    statement,
+    safe: true,
+    matchedRule: "INSERT_ON_CONFLICT_DO_NOTHING",
+    reason: "Allowed idempotent INSERT ... ON CONFLICT DO NOTHING into newly created table"
+  };
+}
+
+function extractDoDollarBody(statement: string): string | null {
+  let rest = statement.trim();
+  if (!/^DO\b/i.test(rest)) return null;
+  rest = rest.slice(2).trim();
+
+  const leadingLang = /^LANGUAGE\s+(?:plpgsql|'plpgsql'|"plpgsql")\b/i.exec(rest);
+  if (leadingLang) {
+    rest = rest.slice(leadingLang[0].length).trim();
+  }
+
+  const tag = matchDollarTag(rest, 0);
+  if (!tag) return null;
+
+  // Find matching closing dollar tag
+  const closeIdx = rest.indexOf(tag, tag.length);
+  if (closeIdx === -1) return null;
+
+  const body = rest.slice(tag.length, closeIdx);
+  const afterClose = rest.slice(closeIdx + tag.length).trim();
+  if (
+    afterClose.length > 0 &&
+    !/^LANGUAGE\s+(?:plpgsql|'plpgsql'|"plpgsql")$/i.test(afterClose)
+  ) {
+    return null;
+  }
+
+  return body;
+}
+
+function isSafeCatalogGuardCondition(condition: string): boolean {
+  const trimmed = condition.trim();
+  const scanned = stripQuotedLiteralsForScan(trimmed);
+  if (/\b(?:DROP|DELETE|UPDATE|INSERT|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|EXECUTE)\b/i.test(scanned)) {
+    return false;
+  }
+  return /^(?:NOT\s+)?EXISTS\s*\(\s*SELECT\b[\s\S]*\)$/i.test(trimmed);
+}
+
+function isSafePlpgsqlDeclaration(decl: string): boolean {
+  const trimmed = decl.trim();
+  if (!trimmed) return true;
+  const scanned = stripQuotedLiteralsForScan(trimmed);
+  if (/\b(?:DROP|DELETE|UPDATE|INSERT|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|EXECUTE)\b/i.test(scanned)) {
+    return false;
+  }
+  return new RegExp(`^${IDENT}\\s+(?:CONSTANT\\s+)?[A-Za-z_][\\s\\S]*$`, "i").test(trimmed);
+}
+
+function isSafePlpgsqlHousekeeping(stmt: string): boolean {
+  const trimmed = stmt.trim();
+  const scanned = stripQuotedLiteralsForScan(trimmed);
+  if (/\b(?:DROP|DELETE|UPDATE|INSERT|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|EXECUTE)\b/i.test(scanned)) {
+    return false;
+  }
+  if (/^NULL$/i.test(trimmed)) return true;
+  if (/^PERFORM\s+set_config\s*\([\s\S]+\)$/i.test(trimmed)) return true;
+  if (new RegExp(`^GET\\s+DIAGNOSTICS\\s+${IDENT}\\s*(?:=|:=)\\s*ROW_COUNT$`, "i").test(trimmed)) {
+    return true;
+  }
+  if (/^RAISE\s+(?:NOTICE|INFO|LOG|DEBUG)\b[\s\S]*$/i.test(trimmed)) return true;
+  if (new RegExp(`^${IDENT}\\s*:=\\s*[\\s\\S]+$`, "i").test(trimmed)) return true;
+  return false;
+}
+
+function findKeywordAtTopLevel(text: string, keyword: string): number {
+  const upperKw = keyword.toUpperCase();
+  let i = 0;
+  const len = text.length;
+  let inSingle = false;
+  let inEscapeSingle = false;
+  let inDouble = false;
+  let dollarTag: string | null = null;
+  let parenDepth = 0;
+
+  while (i < len) {
+    const ch = text[i] ?? "";
+    const next = text[i + 1] ?? "";
+
+    if (dollarTag !== null) {
+      if (text.startsWith(dollarTag, i)) {
+        i += dollarTag.length;
+        dollarTag = null;
+      } else i += 1;
+      continue;
+    }
+    if (inEscapeSingle) {
+      if (ch === "\\") i += 2;
+      else if (ch === "'" && next === "'") i += 2;
+      else if (ch === "'") {
+        inEscapeSingle = false;
+        i += 1;
+      } else i += 1;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'" && next === "'") i += 2;
+      else if (ch === "'") {
+        inSingle = false;
+        i += 1;
+      } else i += 1;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"' && next === '"') i += 2;
+      else if (ch === '"') {
+        inDouble = false;
+        i += 1;
+      } else i += 1;
+      continue;
+    }
+    if (isEscapeStringStart(text, i)) {
+      inEscapeSingle = true;
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "$") {
+      const tag = matchDollarTag(text, i);
+      if (tag !== null) {
+        dollarTag = tag;
+        i += tag.length;
+        continue;
+      }
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+      i += 1;
+      continue;
+    }
+
+    if (isIdentStart(ch)) {
+      let end = i + 1;
+      while (end < len && isIdentCont(text[end] ?? "")) {
+        end += 1;
+      }
+      const word = text.slice(i, end).toUpperCase();
+      if (parenDepth === 0 && word === upperKw) {
+        return i;
+      }
+      i = end;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  return -1;
+}
+
+function validatePlpgsqlBlockBody(
+  rawBody: string,
+  context: MigrationContext,
+  depth = 0
+): { ok: true } | { ok: false; reason: string } {
+  if (depth > 8) {
+    return { ok: false, reason: "PL/pgSQL block nesting exceeds maximum depth (fail-closed)" };
+  }
+
+  let body = rawBody.trim();
+  if (body.endsWith(";")) {
+    body = body.slice(0, -1).trim();
+  }
+
+  if (/^DECLARE\b/i.test(body)) {
+    const afterDeclare = body.slice(7).trim();
+    const beginIdx = findKeywordAtTopLevel(afterDeclare, "BEGIN");
+    if (beginIdx === -1) {
+      return { ok: false, reason: "PL/pgSQL DECLARE block missing BEGIN (fail-closed)" };
+    }
+    const declText = afterDeclare.slice(0, beginIdx).trim();
+    const declSplit = splitSqlStatements(declText);
+    if (!declSplit.ok) {
+      return { ok: false, reason: declSplit.error };
+    }
+    for (const decl of declSplit.statements) {
+      if (!isSafePlpgsqlDeclaration(decl)) {
+        return { ok: false, reason: "Unsafe PL/pgSQL DECLARE statement (fail-closed)" };
+      }
+    }
+    body = afterDeclare.slice(beginIdx).trim();
+  }
+
+  if (/^BEGIN\b/i.test(body)) {
+    const endMatch = /\bEND(?:\s+[A-Za-z_][A-Za-z0-9_$]*)?$/i.exec(body);
+    if (!endMatch) {
+      return { ok: false, reason: "PL/pgSQL BEGIN block missing closing END (fail-closed)" };
+    }
+    const inner = body.slice(5, endMatch.index).trim();
+    return validatePlpgsqlStatementList(inner, context, depth + 1);
+  }
+
+  return { ok: false, reason: "PL/pgSQL DO block must contain a BEGIN ... END block (fail-closed)" };
+}
+
+function validatePlpgsqlStatementList(
+  listSql: string,
+  context: MigrationContext,
+  depth: number
+): { ok: true } | { ok: false; reason: string } {
+  if (depth > 8) {
+    return { ok: false, reason: "PL/pgSQL statement nesting exceeds maximum depth (fail-closed)" };
+  }
+  const split = splitSqlStatements(listSql);
+  if (!split.ok) {
+    return { ok: false, reason: split.error };
+  }
+
+  const stmts = split.statements;
+  let idx = 0;
+  while (idx < stmts.length) {
+    const stmt = (stmts[idx] ?? "").trim();
+    if (!stmt) {
+      idx += 1;
+      continue;
+    }
+
+    // Hard ban on dynamic SQL EXECUTE
+    const firstWord = (/^[A-Za-z_]+/.exec(stmt)?.[0] ?? "").toUpperCase();
+    if (firstWord === "EXECUTE") {
+      return { ok: false, reason: "Dynamic SQL EXECUTE inside DO block is disallowed (fail-closed)" };
+    }
+
+    if (firstWord === "IF") {
+      // Because splitSqlStatements splits on ';', `IF cond THEN first_inner` is stmt[idx],
+      // followed by zero or more inner statements until `END IF`!
+      const thenIdx = findKeywordAtTopLevel(stmt.slice(2), "THEN");
+      if (thenIdx === -1) {
+        return { ok: false, reason: "PL/pgSQL IF statement missing THEN (fail-closed)" };
+      }
+      const cond = stmt.slice(2, 2 + thenIdx).trim();
+      if (!isSafeCatalogGuardCondition(cond)) {
+        return {
+          ok: false,
+          reason: "PL/pgSQL IF condition is outside catalog EXISTS guard allowlist (fail-closed)"
+        };
+      }
+
+      const collectedInner: string[] = [];
+      const firstInner = stmt.slice(2 + thenIdx + 4).trim();
+      if (firstInner) {
+        collectedInner.push(firstInner);
+      }
+
+      let ifDepth = 1;
+      idx += 1;
+      while (idx < stmts.length && ifDepth > 0) {
+        const cur = (stmts[idx] ?? "").trim();
+        if (/^IF\b/i.test(cur)) {
+          ifDepth += 1;
+          collectedInner.push(cur);
+        } else if (/^END\s+IF$/i.test(cur)) {
+          ifDepth -= 1;
+          if (ifDepth > 0) {
+            collectedInner.push(cur);
+          }
+        } else if (ifDepth === 1 && /^ELSIF\b/i.test(cur)) {
+          const elsifThen = findKeywordAtTopLevel(cur.slice(5), "THEN");
+          if (elsifThen === -1) {
+            return { ok: false, reason: "PL/pgSQL ELSIF missing THEN (fail-closed)" };
+          }
+          const elsifCond = cur.slice(5, 5 + elsifThen).trim();
+          if (!isSafeCatalogGuardCondition(elsifCond)) {
+            return { ok: false, reason: "PL/pgSQL ELSIF condition is not allowed (fail-closed)" };
+          }
+          const afterElsifThen = cur.slice(5 + elsifThen + 4).trim();
+          if (afterElsifThen) collectedInner.push(afterElsifThen);
+        } else if (ifDepth === 1 && /^ELSE\b/i.test(cur)) {
+          const afterElse = cur.slice(4).trim();
+          if (afterElse) collectedInner.push(afterElse);
+        } else {
+          collectedInner.push(cur);
+        }
+        idx += 1;
+      }
+
+      if (ifDepth !== 0) {
+        return { ok: false, reason: "Unclosed PL/pgSQL IF ... END IF block (fail-closed)" };
+      }
+
+      const innerRes = validatePlpgsqlStatementList(
+        `${collectedInner.join(";\n")};`,
+        context,
+        depth + 1
+      );
+      if (!innerRes.ok) return innerRes;
+      continue;
+    }
+
+    if (firstWord === "FOR") {
+      const loopIdx = findKeywordAtTopLevel(stmt, "LOOP");
+      if (loopIdx === -1) {
+        return { ok: false, reason: "PL/pgSQL FOR loop missing LOOP keyword (fail-closed)" };
+      }
+      const header = stmt.slice(0, loopIdx).trim();
+      const scannedHeader = stripQuotedLiteralsForScan(header);
+      if (
+        !/^FOR\s+[A-Za-z_][A-Za-z0-9_$]*\s+IN\s+SELECT\b[\s\S]*$/i.test(header) ||
+        /\b(?:DROP|DELETE|UPDATE|INSERT|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|EXECUTE)\b/i.test(
+          scannedHeader
+        )
+      ) {
+        return { ok: false, reason: "PL/pgSQL FOR loop header is outside SELECT allowlist" };
+      }
+
+      const collectedLoop: string[] = [];
+      const firstLoopStmt = stmt.slice(loopIdx + 4).trim();
+      if (firstLoopStmt) {
+        collectedLoop.push(firstLoopStmt);
+      }
+
+      let loopDepth = 1;
+      idx += 1;
+      while (idx < stmts.length && loopDepth > 0) {
+        const cur = (stmts[idx] ?? "").trim();
+        if (/^(?:FOR|WHILE)\b[\s\S]*\bLOOP\b/i.test(cur) || /^LOOP\b/i.test(cur)) {
+          loopDepth += 1;
+          collectedLoop.push(cur);
+        } else if (/^END\s+LOOP$/i.test(cur)) {
+          loopDepth -= 1;
+          if (loopDepth > 0) {
+            collectedLoop.push(cur);
+          }
+        } else {
+          collectedLoop.push(cur);
+        }
+        idx += 1;
+      }
+
+      if (loopDepth !== 0) {
+        return { ok: false, reason: "Unclosed PL/pgSQL FOR ... END LOOP block (fail-closed)" };
+      }
+
+      const loopRes = validatePlpgsqlStatementList(
+        `${collectedLoop.join(";\n")};`,
+        context,
+        depth + 1
+      );
+      if (!loopRes.ok) return loopRes;
+      continue;
+    }
+
+    if (isSafePlpgsqlHousekeeping(stmt)) {
+      idx += 1;
+      continue;
+    }
+
+    const innerClassified = classifySingleStatement(stmt, context);
+    if (!innerClassified.safe) {
+      return {
+        ok: false,
+        reason: `Disallowed statement inside DO block: ${innerClassified.reason}`
+      };
+    }
+
+    idx += 1;
+  }
+
+  return { ok: true };
+}
+
+function buildMigrationContext(statements: readonly string[]): MigrationContext {
+  const newlyCreatedTables = new Set<string>();
+  const createdPolicies = new Set<string>();
+  const createdTriggers = new Set<string>();
+
+  for (const stmt of statements) {
+    if (!hasBalancedParens(stmt)) continue;
+
+    const ctMatch = CREATE_TABLE_HEADER_RE.exec(stmt);
+    if (ctMatch) {
+      const bodyFromOpenParen = stmt.slice(ctMatch[0].length - 1);
+      if (isSingleOuterParenGroup(bodyFromOpenParen)) {
+        newlyCreatedTables.add(normalizeQualifiedTable(ctMatch[1] ?? ""));
+      }
+      continue;
+    }
+
+    const cpMatch = CREATE_POLICY_RE.exec(stmt);
+    if (cpMatch) {
+      const pol = normalizeSingleIdent(cpMatch[1] ?? "");
+      const tbl = normalizeQualifiedTable(cpMatch[2] ?? "");
+      createdPolicies.add(`${tbl}::${pol}`);
+      continue;
+    }
+
+    const ctrgMatch = CREATE_TRIGGER_RE.exec(stmt);
+    if (ctrgMatch) {
+      const trg = normalizeSingleIdent(ctrgMatch[1] ?? "");
+      const tbl = normalizeQualifiedTable(ctrgMatch[2] ?? "");
+      createdTriggers.add(`${tbl}::${trg}`);
+    }
+  }
+
+  return { newlyCreatedTables, createdPolicies, createdTriggers };
+}
+
+function classifySingleStatement(
+  statement: string,
+  context: MigrationContext
+): SqlStatementClassification {
+  // Handle DO $$ ... $$ before paren check on raw SQL (dollar body has its own inner parser)
+  const doBody = extractDoDollarBody(statement);
+  if (doBody !== null) {
+    const doRes = validatePlpgsqlBlockBody(doBody, context);
+    if (!doRes.ok) {
+      return {
+        statement,
+        safe: false,
+        reason: doRes.reason
+      };
+    }
+    return {
+      statement,
+      safe: true,
+      matchedRule: "DO_PLPGSQL_ADDITIVE",
+      reason: "Allowed additive PL/pgSQL DO block"
+    };
+  }
+
   if (!hasBalancedParens(statement)) {
     return {
       statement,
       safe: false,
       reason: "Unbalanced parentheses in SQL statement"
+    };
+  }
+
+  if (SET_SESSION_GUARD_RE.test(statement)) {
+    return {
+      statement,
+      safe: true,
+      matchedRule: "SET_SESSION_GUARD",
+      reason: "Allowed session lock/statement timeout guard"
     };
   }
 
@@ -487,52 +1315,60 @@ function classifySingleStatement(statement: string): SqlStatementClassification 
       statement,
       safe: true,
       matchedRule: "CREATE_TABLE_IF_NOT_EXISTS",
-      reason: "Allowed additive CREATE TABLE IF NOT EXISTS"
+      reason: "Allowed additive CREATE TABLE"
     };
   }
 
-  const addColMatch = ALTER_TABLE_ADD_COL_RE.exec(statement);
-  if (addColMatch) {
-    const action = (addColMatch[1] ?? "").trim();
-    const scannedAction = stripQuotedLiteralsForScan(action);
-
-    if (hasTopLevelComma(action)) {
+  const createTypeMatch = CREATE_TYPE_ENUM_HEADER_RE.exec(statement);
+  if (createTypeMatch) {
+    const bodyFromOpenParen = statement.slice(createTypeMatch[0].length - 1);
+    if (!isSingleOuterParenGroup(bodyFromOpenParen)) {
       return {
         statement,
         safe: false,
-        reason: "Multi-action ALTER TABLE statements are not in the additive DDL allowlist"
+        reason: "CREATE TYPE AS ENUM contains trailing clauses (fail-closed)"
       };
     }
+    return {
+      statement,
+      safe: true,
+      matchedRule: "CREATE_TYPE_ENUM",
+      reason: "Allowed additive CREATE TYPE AS ENUM"
+    };
+  }
 
-    if (DISALLOWED_ADD_ACTION_START_RE.test(scannedAction)) {
+  const alterTableMatch = ALTER_TABLE_HEADER_RE.exec(statement);
+  if (alterTableMatch) {
+    const actionsRaw = (alterTableMatch[2] ?? "").trim();
+    const actions = splitTopLevelCommas(actionsRaw);
+    if (actions.length === 0) {
       return {
         statement,
         safe: false,
-        reason: "ALTER TABLE ADD constraint is not in the additive DDL allowlist"
+        reason: "Empty ALTER TABLE statement (fail-closed)"
       };
     }
 
-    if (DISALLOWED_ADD_COLUMN_KEYWORDS_RE.test(scannedAction)) {
-      return {
-        statement,
-        safe: false,
-        reason: "ADD COLUMN contains non-allowlist constraint or modifier (e.g. NOT NULL, DEFAULT, or secondary DDL)"
-      };
-    }
-
-    if (COL_NAME_AND_TYPE_RE.test(action)) {
-      return {
-        statement,
-        safe: true,
-        matchedRule: "ADD_COLUMN_NULLABLE",
-        reason: "Allowed additive nullable ADD COLUMN"
-      };
+    let primaryRule: SafeDdlRule = "ADD_COLUMN_NULLABLE";
+    for (const action of actions) {
+      const actionRes = classifyAlterTableSingleAction(action);
+      if (!actionRes.safe) {
+        return {
+          statement,
+          safe: false,
+          reason: actionRes.reason
+        };
+      }
+      if (actionRes.matchedRule) {
+        primaryRule = actionRes.matchedRule;
+      }
     }
 
     return {
       statement,
-      safe: false,
-      reason: "Unrecognized ADD COLUMN definition (fail-closed)"
+      safe: true,
+      matchedRule: primaryRule,
+      reason: "Allowed additive ALTER TABLE action(s)"
     };
   }
 
@@ -545,6 +1381,24 @@ function classifySingleStatement(statement: string): SqlStatementClassification 
     };
   }
 
+  const regularIdxMatch = CREATE_INDEX_REGULAR_RE.exec(statement);
+  if (regularIdxMatch) {
+    const targetTable = normalizeQualifiedTable(regularIdxMatch[1] ?? "");
+    if (!context.newlyCreatedTables.has(targetTable)) {
+      return {
+        statement,
+        safe: false,
+        reason: `Non-concurrent CREATE INDEX on existing table "${targetTable}" locks writes; use CREATE INDEX CONCURRENTLY in a separate migration file`
+      };
+    }
+    return {
+      statement,
+      safe: true,
+      matchedRule: "CREATE_INDEX_ON_NEW_TABLE",
+      reason: "Allowed transactional CREATE INDEX on table created in the same migration"
+    };
+  }
+
   if (ALTER_TYPE_ADD_VALUE_RE.test(statement)) {
     return {
       statement,
@@ -552,6 +1406,84 @@ function classifySingleStatement(statement: string): SqlStatementClassification 
       matchedRule: "ALTER_TYPE_ADD_VALUE",
       reason: "Allowed additive ALTER TYPE ... ADD VALUE"
     };
+  }
+
+  if (CREATE_POLICY_RE.test(statement)) {
+    const scanned = stripQuotedLiteralsForScan(statement);
+    if (/\b(?:DROP|DELETE|UPDATE|INSERT|TRUNCATE|ALTER|EXECUTE)\b/i.test(scanned)) {
+      return {
+        statement,
+        safe: false,
+        reason: "CREATE POLICY contains disallowed DDL/DML keyword (fail-closed)"
+      };
+    }
+    return {
+      statement,
+      safe: true,
+      matchedRule: "RLS_POLICY_UPSERT",
+      reason: "Allowed additive CREATE POLICY"
+    };
+  }
+
+  const dropPolicyMatch = DROP_POLICY_IF_EXISTS_RE.exec(statement);
+  if (dropPolicyMatch) {
+    const pol = normalizeSingleIdent(dropPolicyMatch[1] ?? "");
+    const tbl = normalizeQualifiedTable(dropPolicyMatch[2] ?? "");
+    if (!context.createdPolicies.has(`${tbl}::${pol}`)) {
+      return {
+        statement,
+        safe: false,
+        reason: "Standalone DROP POLICY without matching CREATE POLICY in the same migration is disallowed (fail-closed)"
+      };
+    }
+    return {
+      statement,
+      safe: true,
+      matchedRule: "RLS_POLICY_UPSERT",
+      reason: "Allowed idempotent DROP POLICY IF EXISTS paired with CREATE POLICY"
+    };
+  }
+
+  if (CREATE_TRIGGER_RE.test(statement)) {
+    return {
+      statement,
+      safe: true,
+      matchedRule: "TRIGGER_UPSERT",
+      reason: "Allowed additive CREATE TRIGGER"
+    };
+  }
+
+  const dropTriggerMatch = DROP_TRIGGER_IF_EXISTS_RE.exec(statement);
+  if (dropTriggerMatch) {
+    const trg = normalizeSingleIdent(dropTriggerMatch[1] ?? "");
+    const tbl = normalizeQualifiedTable(dropTriggerMatch[2] ?? "");
+    if (!context.createdTriggers.has(`${tbl}::${trg}`)) {
+      return {
+        statement,
+        safe: false,
+        reason: "Standalone DROP TRIGGER without matching CREATE TRIGGER in the same migration is disallowed (fail-closed)"
+      };
+    }
+    return {
+      statement,
+      safe: true,
+      matchedRule: "TRIGGER_UPSERT",
+      reason: "Allowed idempotent DROP TRIGGER IF EXISTS paired with CREATE TRIGGER"
+    };
+  }
+
+  if (GRANT_TABLE_RE.test(statement)) {
+    return {
+      statement,
+      safe: true,
+      matchedRule: "GRANT_PRIVILEGES",
+      reason: "Allowed additive GRANT privileges"
+    };
+  }
+
+  const insertRes = classifyInsertOnConflictDoNothing(statement, context);
+  if (insertRes !== null) {
+    return insertRes;
   }
 
   if (COMMENT_ON_RE.test(statement)) {
@@ -594,7 +1526,8 @@ export function classifySqlMigration(sql: string): MigrationClassification {
     };
   }
 
-  const classified = split.statements.map((stmt) => classifySingleStatement(stmt));
+  const context = buildMigrationContext(split.statements);
+  const classified = split.statements.map((stmt) => classifySingleStatement(stmt, context));
   const unsafe = classified.filter((item) => !item.safe);
   const hasConcurrently = classified.some(
     (item) => item.matchedRule === "CREATE_INDEX_CONCURRENTLY"

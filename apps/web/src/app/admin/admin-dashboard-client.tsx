@@ -2,7 +2,12 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import type { PublicRunEventDto } from "@shipqueue/contracts";
+import {
+  isPackageCoveredByFullAutoShip,
+  type AutoShipPolicyMode,
+  type ProjectAutoShipPolicy,
+  type PublicRunEventDto
+} from "@shipqueue/contracts";
 import type { AdminExternalGateDto, AdminOverviewResponseDto } from "../../lib/admin-service";
 import type { AdminIncidentListItemDto } from "../../lib/self-improve-service";
 import {
@@ -57,6 +62,11 @@ export function AdminDashboardClient({
   const [busyIncidentId, setBusyIncidentId] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerInfo, setBannerInfo] = useState<string | null>(null);
+  const [editingAutoShip, setEditingAutoShip] = useState(false);
+  const [savingAutoShip, setSavingAutoShip] = useState(false);
+  const [autoShipModeDraft, setAutoShipModeDraft] = useState<AutoShipPolicyMode>("manual");
+  const [autoShipPatternsDraft, setAutoShipPatternsDraft] = useState<string>("");
+  const [autoShipExpandDraft, setAutoShipExpandDraft] = useState<boolean>(true);
 
   const lastSeqRef = useRef<number>(0);
   const activeProjectIdRef = useRef<string | null>(selectedProjectId);
@@ -186,6 +196,23 @@ export function AdminDashboardClient({
     [overview.projects, selectedProjectId]
   );
 
+  const selectedProjectPolicy: ProjectAutoShipPolicy = useMemo(
+    () =>
+      selectedProject?.auto_ship_policy ?? {
+        mode: "manual",
+        package_patterns: [],
+        auto_approve_expand_migrations: false
+      },
+    [selectedProject]
+  );
+
+  useEffect(() => {
+    setEditingAutoShip(false);
+    setAutoShipModeDraft(selectedProjectPolicy.mode);
+    setAutoShipPatternsDraft(selectedProjectPolicy.package_patterns.join(", "));
+    setAutoShipExpandDraft(selectedProjectPolicy.auto_approve_expand_migrations);
+  }, [selectedProject?.id, selectedProjectPolicy]);
+
   useEffect(() => {
     if (!selectedProject) {
       setSelectedPackageId(null);
@@ -196,6 +223,54 @@ export function AdminDashboardClient({
       return selectedProject.packages[0]?.id ?? null;
     });
   }, [selectedProject]);
+
+  async function handleSaveAutoShipPolicy() {
+    if (!selectedProject) return;
+    setSavingAutoShip(true);
+    setBannerError(null);
+    setBannerInfo(null);
+    const parsedPatterns = autoShipPatternsDraft
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    try {
+      const res = await fetch("/api/admin/projects/auto-ship", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-csrf-token": csrfToken
+        },
+        body: JSON.stringify({
+          project_slug: selectedProject.slug,
+          mode: autoShipModeDraft,
+          package_patterns: parsedPatterns,
+          auto_approve_expand_migrations: autoShipExpandDraft
+        })
+      });
+      if (res.status === 401) {
+        handleAuthExpired();
+        return;
+      }
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        setBannerError(body.error ?? "Не удалось сохранить режим автовыката");
+        return;
+      }
+      const data = (await res.json()) as { promoted_run_ids?: string[] };
+      const promotedCount = data.promoted_run_ids?.length ?? 0;
+      setEditingAutoShip(false);
+      setBannerInfo(
+        promotedCount > 0
+          ? `Режим выката сохранён, в прод отправлено ожидавших пакетов: ${promotedCount}`
+          : "Режим выката проекта сохранён"
+      );
+      await refreshOverview();
+    } catch {
+      setBannerError("Ошибка сети при сохранении режима выката");
+    } finally {
+      setSavingAutoShip(false);
+    }
+  }
 
   const selectedPackage = useMemo(
     () =>
@@ -865,6 +940,116 @@ export function AdminDashboardClient({
               </div>
 
               {selectedProject ? (
+                <div
+                  data-project-autoship-panel={selectedProject.slug}
+                  className="mt-3 rounded-lg border border-[#E5E2DC] bg-[#FAF9F7] px-4 py-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs text-[#6B6862]">
+                      <span className="font-medium text-[#1A1918]">Режим выката в прод: </span>
+                      {selectedProjectPolicy.mode === "auto_ship_all" ? (
+                        <span>
+                          Автовыкат всех зелёных пакетов
+                          {selectedProjectPolicy.auto_approve_expand_migrations
+                            ? " · expand-миграции авто"
+                            : ""}
+                        </span>
+                      ) : selectedProjectPolicy.mode === "auto_ship_patterns" ? (
+                        <span>
+                          Автовыкат по маскам{" "}
+                          <span className="font-mono-tabular text-[#1A1918]">
+                            {selectedProjectPolicy.package_patterns.join(", ") || "не заданы"}
+                          </span>
+                          {selectedProjectPolicy.auto_approve_expand_migrations
+                            ? " · expand-миграции авто"
+                            : ""}
+                        </span>
+                      ) : selectedProjectPolicy.mode === "auto_ship_safe" ? (
+                        <span>Только внутренние пакеты без UI и SQL (auto_ship_safe)</span>
+                      ) : (
+                        <span>Ручная приёмка владельцем на стенде</span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      data-action="toggle-edit-autoship"
+                      onClick={() => setEditingAutoShip((v) => !v)}
+                      className="rounded border border-[#E5E2DC] bg-[#FFFFFF] px-2.5 py-1 text-xs font-medium text-[#1A1918] transition-colors hover:border-[#1A1918]"
+                    >
+                      {editingAutoShip ? "Скрыть настройки" : "Настроить автовыкат"}
+                    </button>
+                  </div>
+
+                  {editingAutoShip ? (
+                    <div className="mt-3 space-y-3 border-t border-[#E5E2DC] pt-3 text-xs">
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <label className="block space-y-1">
+                          <span className="block text-[#6B6862]">Режим при зелёных проверках</span>
+                          <select
+                            value={autoShipModeDraft}
+                            onChange={(e) =>
+                              setAutoShipModeDraft(e.target.value as AutoShipPolicyMode)
+                            }
+                            className="w-full rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-2.5 py-1.5 text-xs text-[#1A1918]"
+                          >
+                            <option value="manual">Ручная приёмка всех пакетов</option>
+                            <option value="auto_ship_safe">
+                              Автовыкат только внутренних пакетов (без UI и SQL)
+                            </option>
+                            <option value="auto_ship_patterns">
+                              Автовыкат выбранных треков по маскам пакетов
+                            </option>
+                            <option value="auto_ship_all">
+                              Автовыкат всех зелёных пакетов проекта
+                            </option>
+                          </select>
+                        </label>
+
+                        {autoShipModeDraft === "auto_ship_patterns" ? (
+                          <label className="block space-y-1">
+                            <span className="block text-[#6B6862]">
+                              Маски пакетов через запятую (например track1-*, track2-*)
+                            </span>
+                            <input
+                              type="text"
+                              value={autoShipPatternsDraft}
+                              onChange={(e) => setAutoShipPatternsDraft(e.target.value)}
+                              placeholder="track1-*, track2-*"
+                              className="font-mono-tabular w-full rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-2.5 py-1.5 text-xs text-[#1A1918]"
+                            />
+                          </label>
+                        ) : null}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <label className="inline-flex items-center gap-2 text-[#1A1918]">
+                          <input
+                            type="checkbox"
+                            checked={autoShipExpandDraft}
+                            onChange={(e) => setAutoShipExpandDraft(e.target.checked)}
+                            className="rounded border-[#E5E2DC]"
+                          />
+                          <span>
+                            Автоматически накатывать безопасные expand-миграции БД (с бэкапом перед
+                            накатом, пакеты с destructive_gate всегда ждут ручного подтверждения)
+                          </span>
+                        </label>
+
+                        <button
+                          type="button"
+                          disabled={savingAutoShip}
+                          onClick={() => void handleSaveAutoShipPolicy()}
+                          className="rounded-md bg-[#1A1918] px-3 py-1.5 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#33312E] disabled:opacity-50"
+                        >
+                          {savingAutoShip ? "Сохранение..." : "Сохранить режим"}
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {selectedProject ? (
                 selectedProject.packages.length === 0 ? (
                   <p className="py-6 text-center text-xs text-[#8C8880]">
                     В этом проекте пока нет пакетов.
@@ -893,6 +1078,19 @@ export function AdminDashboardClient({
                               <span className="text-sm font-medium text-[#1A1918]">
                                 {pkg.title}
                               </span>
+                              {pkg.destructive_gate ? (
+                                <span className="rounded border border-[#EDE0B5] bg-[#FBF3DB] px-1.5 py-0.5 text-[11px] font-medium text-[#8A5A00]">
+                                  Ручной гейт
+                                </span>
+                              ) : isPackageCoveredByFullAutoShip(
+                                  pkg.key,
+                                  selectedProjectPolicy,
+                                  pkg.destructive_gate
+                                ).covered ? (
+                                <span className="rounded border border-[#CFE3D0] bg-[#EEF5EE] px-1.5 py-0.5 text-[11px] font-medium text-[#2E5A32]">
+                                  Автовыкат
+                                </span>
+                              ) : null}
                             </div>
                           </div>
                           <span

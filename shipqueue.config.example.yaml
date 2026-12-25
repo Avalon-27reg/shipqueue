@@ -129,7 +129,18 @@ projects:
     # "manual" (default): always pause for owner approval on staging.
     # "auto_ship_safe": auto-ship strictly non-UI, non-migration, non-protected packages
     # when all gates + independent premerge confirm user_visible_changes=false.
+    # "auto_ship_green": auto-ship all non-destructive packages when all gates + staging are green
+    # (can also be overridden per project or track pattern live in /admin UI).
     acceptance_policy: "manual"
+    # Optional default package glob patterns for track-level auto-ship (editable live in /admin):
+    # auto_ship_packages:
+    #   - "track1-*"
+    #   - "track2-*"
+    # auto_approve_expand_migrations: true
+    # auto_heal_ship_failures: true
+    # max_ship_heal_rounds: 2
+    # max_ship_transient_retries: 5
+    # ship_retry_backoff_sec: 30
     protected_paths:
       - "infra/**"
       - "Dockerfile*"

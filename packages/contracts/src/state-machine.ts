@@ -89,6 +89,7 @@ export const ALLOWED_TRANSITIONS: Record<PackageRunStatus, readonly PackageRunSt
   READY_FOR_STAGING: ["STAGING", "PAUSED", "BLOCKED", "CANCELLED"],
   STAGING: [
     "AWAITING_ACCEPTANCE",
+    "REVISION_QUEUED",
     "PAUSED",
     "PAUSED_RECOVERY",
     "BLOCKED",
@@ -112,6 +113,7 @@ export const ALLOWED_TRANSITIONS: Record<PackageRunStatus, readonly PackageRunSt
     "SHIP_LOCK_BUSY",
     "CONFLICT_BLOCKED",
     "AWAITING_OWNER_MIGRATION",
+    "REVISION_QUEUED",
     "BLOCKED",
     "VERIFYING",
     "FAILED"
@@ -153,6 +155,7 @@ export const ALLOWED_TRANSITIONS: Record<PackageRunStatus, readonly PackageRunSt
     "READY_FOR_STAGING",
     "STAGING",
     "AWAITING_ACCEPTANCE",
+    "SHIPPING",
     "NEEDS_RESCOPE",
     "CANCELLED"
   ],

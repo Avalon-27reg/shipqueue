@@ -6,9 +6,11 @@ import { fileURLToPath } from "node:url";
 import {
   isPremergeGreen,
   isSelfImprovePackage,
+  resolveEffectiveAutoShipPolicy,
   SELF_IMPROVE_PROJECT_SLUG,
   type PackageRunStatus,
   type PremergeVerdict,
+  type ProjectAutoShipPolicy,
   type PublicPackageDto,
   type PublicProjectDto,
   type PublicRunDto
@@ -21,11 +23,17 @@ import {
   type RunnerConfig
 } from "./config.js";
 import {
+  analyzePendingMigrations,
   executeShipFlow,
   isRollbackCompatible,
   ShellProdAdapter,
   type ExecuteShipFlowResult
 } from "./deploy/prod-adapter.js";
+import {
+  scheduleTransientShipRetry,
+  SHIP_AUTO_RETRY_STEP_KEY,
+  type RunCheckpointItem
+} from "./deploy/ship-healer.js";
 import {
   buildAcceptanceBrief,
   evaluateAutoShipEligibility,
@@ -1052,6 +1060,9 @@ export class ShipQueueDaemon {
       pkg: PublicPackageDto;
       run: PublicRunDto;
       premergeVerdict: PremergeVerdict | null;
+      checkpoints?: readonly RunCheckpointItem[];
+      approvedProtectedCommitSha?: string | null;
+      projectAutoShipPolicy?: ProjectAutoShipPolicy | null;
     },
     signal?: AbortSignal
   ): Promise<StageDeployResult> {
@@ -1118,6 +1129,14 @@ export class ShipQueueDaemon {
           ? actualHeadSha
           : params.run.head_commit_sha ?? actualHeadSha;
 
+      const stageMigAnalysis = await analyzePendingMigrations({
+        worktreePath,
+        baseRef: projectCfg.base_ref
+      }).catch(() => ({
+        files: [] as string[],
+        hasContractMigration: Boolean(params.run.has_contract_migration)
+      }));
+
       const stageRes = await this.stageAdapter.deploy({
         apiClient: this.apiClient,
         project: params.project,
@@ -1127,6 +1146,10 @@ export class ShipQueueDaemon {
         worktreePath,
         headCommitSha,
         premergeVerdict: params.premergeVerdict,
+        hasContractMigration:
+          stageMigAnalysis.hasContractMigration || Boolean(params.run.has_contract_migration),
+        migrationFiles: stageMigAnalysis.files,
+        checkpoints: params.checkpoints,
         adminPublicUrl: this.config.telegram?.admin_public_url ?? null,
         screenshotCapturer: this.screenshotCapturer,
         screenshotOutputDir: this.screenshotOutputDir,
@@ -1209,62 +1232,75 @@ export class ShipQueueDaemon {
               );
             }
           }
-        } else if (!isSelfImprove && projectCfg.acceptance_policy === "auto_ship_safe" && decideFn) {
-          const changedFiles = await getDiffFiles(worktreePath, projectCfg.base_ref).catch(() => []);
-          const eligibility = evaluateAutoShipEligibility({
-            projectSlug: params.project.slug,
-            packageKey: params.pkg.key,
-            projectConfig: projectCfg,
-            premergeVerdict: params.premergeVerdict,
-            headCommitSha,
-            stageVerifiedSha: stageRes.stageVerifiedSha,
-            destructiveGate: params.pkg.destructive_gate,
-            hasContractMigration: stageRes.brief.hasContractMigration,
-            migrationFiles: stageRes.brief.migrationFiles,
-            changedFiles
-          });
+        } else if (!isSelfImprove && decideFn) {
+          const effectiveAutoShipPolicy = resolveEffectiveAutoShipPolicy(
+            params.projectAutoShipPolicy ?? null,
+            projectCfg
+          );
+          if (effectiveAutoShipPolicy.mode !== "manual") {
+            const changedFiles = await getDiffFiles(worktreePath, projectCfg.base_ref).catch(
+              () => []
+            );
+            const eligibility = evaluateAutoShipEligibility({
+              projectSlug: params.project.slug,
+              packageKey: params.pkg.key,
+              projectConfig: projectCfg,
+              effectivePolicy: effectiveAutoShipPolicy,
+              premergeVerdict: params.premergeVerdict,
+              headCommitSha,
+              stageVerifiedSha: stageRes.stageVerifiedSha,
+              approvedProtectedCommitSha: params.approvedProtectedCommitSha,
+              destructiveGate: params.pkg.destructive_gate,
+              hasContractMigration: stageRes.brief.hasContractMigration,
+              migrationFiles: stageRes.brief.migrationFiles,
+              changedFiles
+            });
 
-          if (eligibility.eligible) {
-            try {
-              await decideFn({
-                run_id: params.run.id,
-                action: "ship",
-                expected_commit_sha: headCommitSha,
-                idempotency_key: `auto-ship-safe:${params.run.id}:${headCommitSha}`,
-                actor: "policy:auto_ship_safe",
-                source: "runner",
-                comment: eligibility.reason
-              });
-              this.pendingDirectAck.add(directKey);
-              this.pendingDirectAck.add(
-                makeDirectAckKey(params.run.id, "AWAITING_ACCEPTANCE", headCommitSha)
-              );
-              autoShipTriggered = true;
+            if (eligibility.eligible) {
+              const policyActor = `policy:${eligibility.policyMode ?? effectiveAutoShipPolicy.mode}`;
               try {
-                await this.apiClient.appendEvent({
+                await decideFn({
                   run_id: params.run.id,
-                  project_id: params.project.id,
-                  event_type: "stage.auto_ship.triggered",
-                  level: "info",
-                  message: `Автовыкат (auto_ship_safe): ${eligibility.reason}`,
-                  payload_json: {
-                    head_commit_sha: headCommitSha,
-                    changed_files_count: changedFiles.length
-                  }
+                  action: "ship",
+                  expected_commit_sha: headCommitSha,
+                  idempotency_key: `auto-ship:${params.run.id}:${headCommitSha}`,
+                  actor: policyActor,
+                  source: "runner",
+                  comment: eligibility.reason
                 });
-              } catch (evErr) {
+                this.pendingDirectAck.add(directKey);
+                this.pendingDirectAck.add(
+                  makeDirectAckKey(params.run.id, "AWAITING_ACCEPTANCE", headCommitSha)
+                );
+                autoShipTriggered = true;
+                try {
+                  await this.apiClient.appendEvent({
+                    run_id: params.run.id,
+                    project_id: params.project.id,
+                    event_type: "stage.auto_ship.triggered",
+                    level: "info",
+                    message: `Автовыкат (${eligibility.policyMode ?? effectiveAutoShipPolicy.mode}): ${eligibility.reason}`,
+                    payload_json: {
+                      head_commit_sha: headCommitSha,
+                      policy_mode: eligibility.policyMode ?? effectiveAutoShipPolicy.mode,
+                      matched_pattern: eligibility.matchedPattern ?? null,
+                      changed_files_count: changedFiles.length
+                    }
+                  });
+                } catch (evErr) {
+                  this.logger.warn(
+                    `Best-effort stage.auto_ship.triggered event failed for ${params.run.id}: ${
+                      evErr instanceof Error ? evErr.message : String(evErr)
+                    }`
+                  );
+                }
+              } catch (err) {
                 this.logger.warn(
-                  `Best-effort stage.auto_ship.triggered event failed for ${params.run.id}: ${
-                    evErr instanceof Error ? evErr.message : String(evErr)
+                  `auto_ship decideRun failed for ${params.run.id}; falling back to manual acceptance: ${
+                    err instanceof Error ? err.message : String(err)
                   }`
                 );
               }
-            } catch (err) {
-              this.logger.warn(
-                `auto_ship_safe decideRun failed for ${params.run.id}; falling back to manual acceptance: ${
-                  err instanceof Error ? err.message : String(err)
-                }`
-              );
             }
           }
         }
@@ -1372,6 +1408,27 @@ export class ShipQueueDaemon {
           level: "error",
           message: setupRes.reason
         });
+
+        const retrySetup = await scheduleTransientShipRetry({
+          apiClient: this.apiClient,
+          project: claimed.project,
+          run: claimed.run,
+          projectConfig: projectCfg,
+          headCommitSha: claimed.run.head_commit_sha,
+          reason: `worktree_setup:${setupRes.reason}`,
+          checkpoints: claimed.checkpoints,
+          redactor: this.redactor,
+          beforeLeaseRelease: () => heartbeat.stopAndWait()
+        });
+        if (retrySetup.scheduled) {
+          return {
+            outcome: "ship_lock_busy",
+            status: "SHIP_LOCK_BUSY",
+            reason: retrySetup.safeReason,
+            autoRetrying: true
+          };
+        }
+
         await heartbeat.stopAndWait();
         await this.apiClient.transition({
           run_id: claimed.run.id,
@@ -1398,6 +1455,7 @@ export class ShipQueueDaemon {
         projectConfig: projectCfg,
         worktreePath,
         checkpoints: claimed.checkpoints,
+        approvedProtectedCommitSha: claimed.approved_protected_commit_sha,
         ownerApprovedExpandMigrations: Boolean(claimed.owner_approved_expand_migrations),
         buildSemaphore: this.buildSemaphore,
         agentHomeBaseDir: this.config.runner.agent_home,
@@ -1529,7 +1587,14 @@ export class ShipQueueDaemon {
       return;
     }
 
+    if (shipRes.outcome === "auto_heal_revision_queued") {
+      return;
+    }
+
     if (shipRes.outcome === "ship_lock_busy") {
+      if (shipRes.autoRetrying) {
+        return;
+      }
       const directKey = makeDirectAckKey(claimed.run.id, "SHIP_LOCK_BUSY", headSha);
       const ctx: TelegramRunContext = {
         run: { ...claimed.run, status: "SHIP_LOCK_BUSY" },
@@ -1584,6 +1649,15 @@ export class ShipQueueDaemon {
 
     if (item.run.status === "WAITING_QUOTA") {
       return false;
+    }
+
+    if (item.run.status === "SHIP_LOCK_BUSY") {
+      const retryCp = item.checkpoints.find((c) => c.step_key === SHIP_AUTO_RETRY_STEP_KEY);
+      const attempt = Number(retryCp?.payload_json?.attempt ?? 0);
+      const maxAttempts = Number(retryCp?.payload_json?.max_attempts ?? 0);
+      if (attempt > 0 && maxAttempts > 0 && attempt <= maxAttempts) {
+        return false;
+      }
     }
 
     const eventVersion =
@@ -1764,11 +1838,13 @@ export class ShipQueueDaemon {
   private async buildClaimPayload(): Promise<ClaimRequest> {
     const sharedMergeFilesByProject: Record<string, string[]> = {};
     const baseRefShaByProject: Record<string, string> = {};
+    const defaultAutoShipByProject: Record<string, ProjectAutoShipPolicy> = {};
 
     for (const [slug, projCfg] of Object.entries(this.config.projects)) {
       if (projCfg.shared_merge_files && projCfg.shared_merge_files.length > 0) {
         sharedMergeFilesByProject[slug] = [...projCfg.shared_merge_files];
       }
+      defaultAutoShipByProject[slug] = resolveEffectiveAutoShipPolicy(null, projCfg);
       const sha = await getRefSha(projCfg.repo_path, projCfg.base_ref).catch(() => null);
       if (sha) {
         baseRefShaByProject[slug] = sha;
@@ -1779,6 +1855,10 @@ export class ShipQueueDaemon {
       project_slugs: Object.keys(this.config.projects),
       lease_ttl_sec: this.config.runner.lease_ttl_sec,
       max_concurrent_runs: this.config.runner.max_concurrent_runs,
+      ...(this.gitSha ? { runner_git_sha: this.gitSha } : {}),
+      ...(Object.keys(defaultAutoShipByProject).length > 0
+        ? { default_auto_ship_by_project: defaultAutoShipByProject }
+        : {}),
       ...(Object.keys(sharedMergeFilesByProject).length > 0
         ? { shared_merge_files_by_project: sharedMergeFilesByProject }
         : {}),
@@ -1808,7 +1888,10 @@ export class ShipQueueDaemon {
           project: claimRes.project,
           pkg: claimRes.package,
           run: claimRes.run,
-          premergeVerdict: claimRes.run.premerge_verdict_json
+          premergeVerdict: claimRes.run.premerge_verdict_json,
+          checkpoints: claimRes.checkpoints,
+          approvedProtectedCommitSha: claimRes.approved_protected_commit_sha,
+          projectAutoShipPolicy: claimRes.project_auto_ship_policy ?? null
         },
         signal
       );
@@ -1835,7 +1918,10 @@ export class ShipQueueDaemon {
             project: claimRes.project,
             pkg: claimRes.package,
             run: readyRun,
-            premergeVerdict: readyRun.premerge_verdict_json
+            premergeVerdict: readyRun.premerge_verdict_json,
+            checkpoints: claimRes.checkpoints,
+            approvedProtectedCommitSha: claimRes.approved_protected_commit_sha,
+            projectAutoShipPolicy: claimRes.project_auto_ship_policy ?? null
           },
           signal
         );

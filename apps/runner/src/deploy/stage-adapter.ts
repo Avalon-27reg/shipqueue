@@ -4,10 +4,13 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
+  isPackageCoveredByFullAutoShip,
   isPremergeGreen,
   isSelfImprovePackage,
   MAX_RUN_ARTIFACT_BYTES,
+  resolveEffectiveAutoShipPolicy,
   type PremergeVerdict,
+  type ProjectAutoShipPolicy,
   type PublicPackageDto,
   type PublicProjectDto,
   type PublicRunDto,
@@ -18,6 +21,10 @@ import type { RunnerApiClient } from "../engine/api-client.js";
 import type { BuildSemaphore } from "../engine/build-semaphore.js";
 import { matchProtectedPaths } from "../security/protected-paths.js";
 import { SecretRedactor } from "../security/redactor.js";
+import {
+  enqueueShipAutoHealRevision,
+  type RunCheckpointItem
+} from "./ship-healer.js";
 import {
   createStepOutputFile,
   readShipQueueOutputFile,
@@ -372,10 +379,19 @@ export function resolveStageCheckUrl(
 export interface AutoShipEligibilityInput {
   projectSlug: string;
   packageKey: string;
-  projectConfig: Pick<ProjectConfig, "acceptance_policy" | "ui_path_patterns" | "protected_paths">;
+  projectConfig: Pick<
+    ProjectConfig,
+    | "acceptance_policy"
+    | "ui_path_patterns"
+    | "protected_paths"
+    | "auto_ship_packages"
+    | "auto_approve_expand_migrations"
+  >;
+  effectivePolicy?: ProjectAutoShipPolicy | null;
   premergeVerdict: PremergeVerdict;
   headCommitSha: string;
   stageVerifiedSha: string;
+  approvedProtectedCommitSha?: string | null;
   destructiveGate: boolean;
   hasContractMigration: boolean;
   migrationFiles?: readonly string[];
@@ -385,60 +401,127 @@ export interface AutoShipEligibilityInput {
 export interface AutoShipEligibilityResult {
   eligible: boolean;
   reason: string;
+  policyMode?: string;
+  matchedPattern?: string | null;
+  autoApproveExpandMigrations?: boolean;
 }
 
 /**
  * Strictly fail-closed policy deciding whether a verified package may skip
- * manual acceptance and ship automatically (acceptance_policy: "auto_ship_safe").
+ * manual acceptance and ship automatically (auto_ship_safe, auto_ship_patterns, or auto_ship_all).
  */
 export function evaluateAutoShipEligibility(
   input: AutoShipEligibilityInput
 ): AutoShipEligibilityResult {
-  if (input.projectConfig.acceptance_policy !== "auto_ship_safe") {
-    return { eligible: false, reason: "acceptance_policy is manual" };
+  const policy = resolveEffectiveAutoShipPolicy(input.effectivePolicy ?? null, input.projectConfig);
+
+  if (policy.mode === "manual") {
+    return { eligible: false, reason: "acceptance_policy is manual", policyMode: policy.mode };
   }
   if (isSelfImprovePackage(input.projectSlug, input.packageKey)) {
     return {
       eligible: false,
-      reason: "self-improve packages are governed exclusively by self_improve.auto_apply"
+      reason: "self-improve packages are governed exclusively by self_improve.auto_apply",
+      policyMode: policy.mode
     };
   }
   if (input.destructiveGate) {
-    return { eligible: false, reason: "destructive_gate is enabled" };
+    return { eligible: false, reason: "destructive_gate is enabled", policyMode: policy.mode };
   }
-  if (input.hasContractMigration || (input.migrationFiles && input.migrationFiles.length > 0)) {
-    return { eligible: false, reason: "SQL migrations require manual owner review" };
-  }
-  if (!input.headCommitSha || input.stageVerifiedSha !== input.headCommitSha) {
-    return { eligible: false, reason: "stage_verified_sha does not match head_commit_sha" };
-  }
-  if (!isPremergeGreen(input.premergeVerdict) || input.premergeVerdict.floor_guard.exit_code !== 0) {
-    return { eligible: false, reason: "PREMERGE or floor_guard is not green" };
-  }
-  if (input.premergeVerdict.user_visible_changes !== false) {
+  if (input.hasContractMigration) {
     return {
       eligible: false,
-      reason: "changes are user-visible or reviewer did not confirm internal-only scope"
+      reason: "contract SQL migrations require manual owner review",
+      policyMode: policy.mode
+    };
+  }
+  if (!input.headCommitSha || input.stageVerifiedSha !== input.headCommitSha) {
+    return {
+      eligible: false,
+      reason: "stage_verified_sha does not match head_commit_sha",
+      policyMode: policy.mode
+    };
+  }
+  if (!isPremergeGreen(input.premergeVerdict) || input.premergeVerdict.floor_guard.exit_code !== 0) {
+    return {
+      eligible: false,
+      reason: "PREMERGE or floor_guard is not green",
+      policyMode: policy.mode
     };
   }
   if (input.changedFiles.length === 0) {
-    return { eligible: false, reason: "changedFiles is empty (fail-closed)" };
+    return {
+      eligible: false,
+      reason: "changedFiles is empty (fail-closed)",
+      policyMode: policy.mode
+    };
   }
+
   const touchedProtected = matchProtectedPaths(
     input.changedFiles,
     input.projectConfig.protected_paths
   );
+  const protectedApproved =
+    Boolean(input.approvedProtectedCommitSha) &&
+    input.approvedProtectedCommitSha === input.headCommitSha;
+  if (touchedProtected.length > 0 && !protectedApproved) {
+    return {
+      eligible: false,
+      reason: `protected paths touched: ${touchedProtected.slice(0, 5).join(", ")}`,
+      policyMode: policy.mode
+    };
+  }
+
+  if (policy.mode === "auto_ship_patterns" || policy.mode === "auto_ship_all") {
+    const coverage = isPackageCoveredByFullAutoShip(
+      input.packageKey,
+      policy,
+      input.destructiveGate
+    );
+    if (!coverage.covered) {
+      return {
+        eligible: false,
+        reason: `package "${input.packageKey}" does not match auto_ship_patterns`,
+        policyMode: policy.mode
+      };
+    }
+    return {
+      eligible: true,
+      policyMode: policy.mode,
+      matchedPattern: coverage.matchedPattern,
+      autoApproveExpandMigrations: policy.auto_approve_expand_migrations,
+      reason: `${policy.mode}${coverage.matchedPattern ? ` (${coverage.matchedPattern})` : ""} passed (${input.changedFiles.length} files, all gates green)`
+    };
+  }
+
+  // auto_ship_safe: strictly internal non-UI, non-SQL, non-protected packages
   if (touchedProtected.length > 0) {
     return {
       eligible: false,
-      reason: `protected paths touched: ${touchedProtected.slice(0, 5).join(", ")}`
+      reason: `protected paths touched: ${touchedProtected.slice(0, 5).join(", ")}`,
+      policyMode: policy.mode
+    };
+  }
+  if (input.migrationFiles && input.migrationFiles.length > 0) {
+    return {
+      eligible: false,
+      reason: "SQL migrations require manual owner review under auto_ship_safe",
+      policyMode: policy.mode
+    };
+  }
+  if (input.premergeVerdict.user_visible_changes !== false) {
+    return {
+      eligible: false,
+      reason: "changes are user-visible or reviewer did not confirm internal-only scope",
+      policyMode: policy.mode
     };
   }
   const touchedSql = matchProtectedPaths(input.changedFiles, SQL_MIGRATION_PATTERNS);
   if (touchedSql.length > 0) {
     return {
       eligible: false,
-      reason: `SQL/migration paths touched: ${touchedSql.slice(0, 5).join(", ")}`
+      reason: `SQL/migration paths touched: ${touchedSql.slice(0, 5).join(", ")}`,
+      policyMode: policy.mode
     };
   }
   const touchedUi = matchProtectedPaths(
@@ -448,11 +531,15 @@ export function evaluateAutoShipEligibility(
   if (touchedUi.length > 0) {
     return {
       eligible: false,
-      reason: `UI paths touched: ${touchedUi.slice(0, 5).join(", ")}`
+      reason: `UI paths touched: ${touchedUi.slice(0, 5).join(", ")}`,
+      policyMode: policy.mode
     };
   }
   return {
     eligible: true,
+    policyMode: policy.mode,
+    matchedPattern: null,
+    autoApproveExpandMigrations: false,
     reason: `auto_ship_safe passed (${input.changedFiles.length} internal files, all gates green)`
   };
 }
@@ -601,6 +688,7 @@ export interface StageDeployInput {
   adminPublicUrl?: string | null;
   hasContractMigration?: boolean;
   migrationFiles?: readonly string[];
+  checkpoints?: readonly RunCheckpointItem[];
   screenshotCapturer?: ScreenshotCapturer;
   screenshotOutputDir?: string;
   buildSemaphore?: BuildSemaphore;
@@ -623,6 +711,12 @@ export type StageDeployResult =
   | {
       outcome: "lock_busy";
       status: "READY_FOR_STAGING";
+    }
+  | {
+      outcome: "auto_heal_revision_queued";
+      status: "REVISION_QUEUED";
+      round: number;
+      reason: string;
     }
   | {
       outcome: "blocked";
@@ -672,6 +766,51 @@ export class StageAdapter {
       return { outcome: "blocked", status: "BLOCKED", reason: safeReason };
     };
 
+    const healOrBlockStage = async (
+      summary: string,
+      details: string
+    ): Promise<StageDeployResult> => {
+      const healRes = await enqueueShipAutoHealRevision({
+        apiClient: input.apiClient,
+        project: input.project,
+        pkg: input.pkg,
+        run: input.run,
+        projectConfig: input.projectConfig,
+        headCommitSha: input.headCommitSha,
+        stage: "staging",
+        summary,
+        details,
+        checkpoints: input.checkpoints,
+        redactor,
+        beforeLeaseRelease: input.beforeLeaseRelease
+      });
+      if (healRes.queued) {
+        return {
+          outcome: "auto_heal_revision_queued",
+          status: "REVISION_QUEUED",
+          round: healRes.round,
+          reason: healRes.safeSummary
+        };
+      }
+      if (healRes.autoHealEnabled && healRes.roundsUsed >= healRes.maxRounds) {
+        await input.apiClient
+          .appendEvent({
+            run_id: input.run.id,
+            project_id: input.project.id,
+            event_type: "ship.auto_heal.exhausted",
+            level: "error",
+            message: `Staging auto-heal exhausted (${healRes.roundsUsed}/${healRes.maxRounds}): ${healRes.safeSummary}`,
+            payload_json: {
+              stage: "staging",
+              rounds_used: healRes.roundsUsed,
+              max_rounds: healRes.maxRounds,
+              head_commit_sha: input.headCommitSha
+            }
+          })
+          .catch(() => undefined);
+      }
+      return blockStage(summary);
+    };
     // 2. Enter STAGING state if currently READY_FOR_STAGING, or sync updated branch HEAD when resuming directly in STAGING
     if (
       input.run.status === "READY_FOR_STAGING" ||
@@ -737,9 +876,14 @@ export class StageAdapter {
       stageOutput = await readShipQueueOutputFile(outputHandle.filePath);
 
       if (cmdRes.exitCode !== 0) {
-        return blockStage(
-          `STAGE_CMD_FAILED: exit=${String(cmdRes.exitCode)} ${cmdRes.stderr.slice(0, 400)}`
-        );
+        const summary = `STAGE_CMD_FAILED: exit=${String(cmdRes.exitCode)} ${cmdRes.stderr.slice(0, 400)}`;
+        const details = [
+          cmdRes.stderr ? `stderr:\n${cmdRes.stderr.slice(-3000)}` : "",
+          cmdRes.stdout ? `stdout:\n${cmdRes.stdout.slice(-2000)}` : ""
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+        return healOrBlockStage(summary, details);
       }
     } catch (err) {
       if (input.signal?.aborted) throw err;
@@ -753,9 +897,8 @@ export class StageAdapter {
     // 4. Fail-closed verification: STAGE_VERIFIED_SHA in SHIPQUEUE_OUTPUT MUST strictly equal headCommitSha
     const stageVerifiedSha = (stageOutput.STAGE_VERIFIED_SHA ?? "").trim();
     if (!stageVerifiedSha || stageVerifiedSha !== input.headCommitSha) {
-      return blockStage(
-        `STAGE_VERIFIED_SHA_MISMATCH: expected ${input.headCommitSha}, got "${stageVerifiedSha || "<empty>"}" in SHIPQUEUE_OUTPUT`
-      );
+      const summary = `STAGE_VERIFIED_SHA_MISMATCH: expected ${input.headCommitSha}, got "${stageVerifiedSha || "<empty>"}" in SHIPQUEUE_OUTPUT`;
+      return healOrBlockStage(summary, JSON.stringify(stageOutput, null, 2));
     }
 
     const stageUrl =

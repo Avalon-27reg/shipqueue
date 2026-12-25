@@ -1538,6 +1538,20 @@ export async function decideRun(
         );
     }
 
+    if (
+      (run.status === "BLOCKED" || run.status === "SHIP_LOCK_BUSY") &&
+      nextStatus !== run.status
+    ) {
+      await tx
+        .delete(stepCheckpoints)
+        .where(
+          and(
+            eq(stepCheckpoints.runId, run.id),
+            inArray(stepCheckpoints.stepKey, ["ship_block_auto_heal", "ship_auto_retry"])
+          )
+        );
+    }
+
     if (isConflictResetToAuditing) {
       await tx
         .delete(stepCheckpoints)

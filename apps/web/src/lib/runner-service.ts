@@ -1,11 +1,14 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import {
   canTransition,
+  isPackageCoveredByFullAutoShip,
   isPremergeGreen,
+  isSelfImprovePackage,
   isStagingLockReleasedOnTransition,
   isWorkingStateForRecovery,
   packageRunStatusSchema,
   premergeVerdictSchema,
+  projectAutoShipPolicySchema,
   SELF_IMPROVE_PROJECT_SLUG,
   toPublicExternalGateDto as serializePublicExternalGateDto,
   toPublicPackageDto,
@@ -15,6 +18,7 @@ import {
   WORKING_STATES_FOR_RECOVERY,
   type PackageRunStatus,
   type PendingSelfUpdateState,
+  type ProjectAutoShipPolicy,
   type PublicExternalGateDto
 } from "@shipqueue/contracts";
 import {
@@ -35,6 +39,7 @@ import {
 } from "@shipqueue/db";
 import { z } from "zod";
 import { getWebSecretRedactor } from "./auth";
+import { getAutoShipPoliciesMap, makeDefaultProjectAutoShipPolicy } from "./auto-ship-service";
 import {
   getEffectiveDrainingState,
   getPendingSelfUpdateState,
@@ -48,9 +53,12 @@ const DEFAULT_LEASE_TTL_SEC = 90;
 const PENDING_CARDS_LIMIT = 200;
 const PAUSE_ORIGIN_STEP_KEY = "pause_origin";
 const CONFLICT_AUTO_HEAL_STEP_KEY = "conflict_auto_heal";
+const SHIP_BLOCK_AUTO_HEAL_STEP_KEY = "ship_block_auto_heal";
+const SHIP_AUTO_RETRY_STEP_KEY = "ship_auto_retry";
 const RESERVED_SERVER_CHECKPOINT_KEYS = new Set<string>([
   "pause_origin",
   "conflict_auto_heal",
+  "ship_block_auto_heal",
   "destructive_ship_nonce",
   "owner_input"
 ]);
@@ -162,6 +170,10 @@ export const claimBodySchema = z
     project_slugs: z.array(z.string().trim().min(1)).optional(),
     lease_ttl_sec: z.number().int().min(10).max(600).default(DEFAULT_LEASE_TTL_SEC),
     max_concurrent_runs: z.number().int().min(1).max(8).default(1),
+    runner_git_sha: z.string().trim().min(1).max(120).optional(),
+    default_auto_ship_by_project: z
+      .record(z.string().trim().min(1), projectAutoShipPolicySchema)
+      .optional(),
     shared_merge_files_by_project: z
       .record(z.string().trim().min(1), z.array(z.string().trim().min(1)))
       .optional(),
@@ -682,13 +694,12 @@ export async function claimNextRun(
 
   const claimed = await db.transaction(async (tx) => {
     // Respect global draining flag (Self-Improve switchover) and durable owner queue_paused flag
-    const [drainingState, queuePausedState] = await Promise.all([
-      getEffectiveDrainingState(tx, now),
-      getQueuePausedState(tx)
-    ]);
+    const drainingState = await getEffectiveDrainingState(tx, now);
+    const queuePausedState = await getQueuePausedState(tx);
     if (drainingState.draining || queuePausedState.paused) {
       return null;
     }
+    const uiAutoShipPoliciesMap = await getAutoShipPoliciesMap(tx);
 
     // Serialize claims per runner to strictly enforce runner max_concurrent_runs across ALL projects
     await tx.execute(sql`SELECT id FROM runners WHERE id = ${runnerId} FOR UPDATE`);
@@ -736,6 +747,11 @@ export async function claimNextRun(
         input.shared_merge_files_by_project?.[project.slug]
       );
       const currentBaseSha = input.base_ref_sha_by_project?.[project.slug];
+      const rawFallback = input.default_auto_ship_by_project?.[project.slug];
+      const effectiveAutoShipPolicy: ProjectAutoShipPolicy =
+        uiAutoShipPoliciesMap[project.slug] ??
+        (rawFallback ? projectAutoShipPolicySchema.parse(rawFallback) : null) ??
+        makeDefaultProjectAutoShipPolicy();
 
       // All active working/shipping runs AND WAITING_QUOTA runs in this project hold their scope_files_json
       const scopeHoldingRuns = await tx
@@ -814,7 +830,238 @@ export async function claimNextRun(
               run: updatedRun,
               pkg,
               project,
-              mode: "ship" as const
+              mode: "ship" as const,
+              effectiveAutoShipPolicy
+            };
+          }
+        }
+      }
+
+      const hasActiveLeasedShipping = scopeHoldingRuns.some(
+        (r) => r.status === "SHIPPING" && r.runnerId !== null
+      );
+
+      // (a2) Automatic retry for transient SHIP_LOCK_BUSY runs once backoff elapses
+      if (!hasActiveLeasedShipping) {
+        const lockBusyRuns = await tx
+          .select()
+          .from(runs)
+          .where(
+            and(
+              eq(runs.projectId, project.id),
+              eq(runs.status, "SHIP_LOCK_BUSY"),
+              isNull(runs.runnerId)
+            )
+          )
+          .orderBy(asc(runs.updatedAt), asc(runs.id))
+          .for("update");
+
+        for (const busyRun of lockBusyRuns) {
+          const [retryCp] = await tx
+            .select({ payloadJson: stepCheckpoints.payloadJson })
+            .from(stepCheckpoints)
+            .where(
+              and(
+                eq(stepCheckpoints.runId, busyRun.id),
+                eq(stepCheckpoints.stepKey, SHIP_AUTO_RETRY_STEP_KEY)
+              )
+            )
+            .limit(1);
+
+          const attempt = Number(retryCp?.payloadJson?.attempt ?? 1);
+          const maxAttempts = Number(retryCp?.payloadJson?.max_attempts ?? 10);
+          if (!Number.isFinite(attempt) || attempt > maxAttempts) {
+            continue;
+          }
+
+          const retryAfterRaw =
+            typeof retryCp?.payloadJson?.retry_after_at === "string"
+              ? retryCp.payloadJson.retry_after_at
+              : null;
+          const retryAfterMs = retryAfterRaw
+            ? Date.parse(retryAfterRaw)
+            : busyRun.updatedAt.getTime() + 30_000;
+          if (Number.isFinite(retryAfterMs) && retryAfterMs > now.getTime()) {
+            continue;
+          }
+
+          const [pkg] = await tx
+            .select()
+            .from(packages)
+            .where(eq(packages.id, busyRun.packageId))
+            .limit(1);
+          if (!pkg) continue;
+
+          const [reclaimedShipRun] = await tx
+            .update(runs)
+            .set({
+              status: "SHIPPING",
+              runnerId,
+              leaseExpiresAt,
+              updatedAt: now
+            })
+            .where(eq(runs.id, busyRun.id))
+            .returning();
+
+          await tx
+            .update(packages)
+            .set({ status: "SHIPPING", updatedAt: now })
+            .where(eq(packages.id, pkg.id));
+
+          await appendRunEventTx(tx, {
+            runId: busyRun.id,
+            projectId: project.id,
+            eventType: "ship.auto_retry.claimed",
+            level: "info",
+            message: `Auto-reclaimed SHIP_LOCK_BUSY run into SHIPPING (attempt ${attempt}/${maxAttempts})`,
+            payloadJson: {
+              attempt,
+              max_attempts: maxAttempts,
+              head_commit_sha: busyRun.headCommitSha
+            }
+          });
+
+          if (reclaimedShipRun) {
+            return {
+              run: reclaimedShipRun,
+              pkg: { ...pkg, status: "SHIPPING" as PackageRunStatus, updatedAt: now },
+              project,
+              mode: "ship" as const,
+              effectiveAutoShipPolicy
+            };
+          }
+        }
+      }
+
+      // (a3) Single-shot auto-heal for pre-existing BLOCKED stage-verified runs covered by auto-ship
+      if (
+        !hasActiveLeasedShipping &&
+        (effectiveAutoShipPolicy.mode === "auto_ship_patterns" ||
+          effectiveAutoShipPolicy.mode === "auto_ship_all")
+      ) {
+        const blockedCandidates = await tx
+          .select()
+          .from(runs)
+          .where(
+            and(
+              eq(runs.projectId, project.id),
+              eq(runs.status, "BLOCKED"),
+              isNull(runs.runnerId),
+              isNotNull(runs.stageVerifiedSha)
+            )
+          )
+          .orderBy(asc(runs.updatedAt), asc(runs.id))
+          .for("update");
+
+        for (const blockedRun of blockedCandidates) {
+          if (!blockedRun.headCommitSha || blockedRun.stageVerifiedSha !== blockedRun.headCommitSha) {
+            continue;
+          }
+          if (!blockedRun.premergeVerdictJson || !isPremergeGreen(blockedRun.premergeVerdictJson)) {
+            continue;
+          }
+
+          const [pkg] = await tx
+            .select()
+            .from(packages)
+            .where(eq(packages.id, blockedRun.packageId))
+            .limit(1);
+          if (!pkg) continue;
+          if (isSelfImprovePackage(project.slug, pkg.key)) continue;
+
+          const coverage = isPackageCoveredByFullAutoShip(
+            pkg.key,
+            effectiveAutoShipPolicy,
+            pkg.destructiveGate
+          );
+          if (!coverage.covered) continue;
+
+          const healGeneration = [
+            input.runner_git_sha ?? "v1",
+            effectiveAutoShipPolicy.updated_at ?? effectiveAutoShipPolicy.mode
+          ].join("|");
+          const attemptedKey = `${blockedRun.headCommitSha}:${healGeneration}`;
+
+          const [healCp] = await tx
+            .select({ payloadJson: stepCheckpoints.payloadJson })
+            .from(stepCheckpoints)
+            .where(
+              and(
+                eq(stepCheckpoints.runId, blockedRun.id),
+                eq(stepCheckpoints.stepKey, SHIP_BLOCK_AUTO_HEAL_STEP_KEY)
+              )
+            )
+            .limit(1);
+
+          if (healCp?.payloadJson?.attempted_key === attemptedKey) {
+            continue;
+          }
+
+          await tx
+            .insert(stepCheckpoints)
+            .values({
+              runId: blockedRun.id,
+              stepKey: SHIP_BLOCK_AUTO_HEAL_STEP_KEY,
+              commitSha: blockedRun.headCommitSha,
+              payloadJson: {
+                attempted_key: attemptedKey,
+                runner_git_sha: input.runner_git_sha ?? null,
+                policy_mode: effectiveAutoShipPolicy.mode,
+                at: now.toISOString()
+              }
+            })
+            .onConflictDoUpdate({
+              target: [stepCheckpoints.runId, stepCheckpoints.stepKey],
+              set: {
+                commitSha: blockedRun.headCommitSha,
+                payloadJson: {
+                  attempted_key: attemptedKey,
+                  runner_git_sha: input.runner_git_sha ?? null,
+                  policy_mode: effectiveAutoShipPolicy.mode,
+                  at: now.toISOString()
+                }
+              }
+            });
+
+          const [healedShipRun] = await tx
+            .update(runs)
+            .set({
+              status: "SHIPPING",
+              hasContractMigration: false,
+              runnerId,
+              leaseExpiresAt,
+              activePgid: null,
+              updatedAt: now
+            })
+            .where(eq(runs.id, blockedRun.id))
+            .returning();
+
+          await tx
+            .update(packages)
+            .set({ status: "SHIPPING", updatedAt: now })
+            .where(eq(packages.id, pkg.id));
+
+          await appendRunEventTx(tx, {
+            runId: blockedRun.id,
+            projectId: project.id,
+            eventType: "ship.block.auto_heal.claimed",
+            level: "info",
+            message: `Auto-healed stage-verified BLOCKED run into SHIPPING (${effectiveAutoShipPolicy.mode}${coverage.matchedPattern ? `, pattern ${coverage.matchedPattern}` : ""})`,
+            payloadJson: {
+              attempted_key: attemptedKey,
+              head_commit_sha: blockedRun.headCommitSha,
+              policy_mode: effectiveAutoShipPolicy.mode,
+              matched_pattern: coverage.matchedPattern
+            }
+          });
+
+          if (healedShipRun) {
+            return {
+              run: healedShipRun,
+              pkg: { ...pkg, status: "SHIPPING" as PackageRunStatus, updatedAt: now },
+              project,
+              mode: "ship" as const,
+              effectiveAutoShipPolicy
             };
           }
         }
@@ -1412,6 +1659,22 @@ export async function claimNextRun(
   }
 
   const extras = await fetchClaimExtras(db, claimed.run.id, claimed.run.packageId);
+  const rawPostClaimFallback = input.default_auto_ship_by_project?.[claimed.project.slug];
+  const resolvedPolicy: ProjectAutoShipPolicy =
+    "effectiveAutoShipPolicy" in claimed && claimed.effectiveAutoShipPolicy
+      ? claimed.effectiveAutoShipPolicy
+      : (await getAutoShipPoliciesMap(db))[claimed.project.slug] ??
+        (rawPostClaimFallback ? projectAutoShipPolicySchema.parse(rawPostClaimFallback) : null) ??
+        makeDefaultProjectAutoShipPolicy();
+
+  const policyAutoApprovesExpand =
+    Boolean(resolvedPolicy.auto_approve_expand_migrations) &&
+    !isSelfImprovePackage(claimed.project.slug, claimed.pkg.key) &&
+    isPackageCoveredByFullAutoShip(
+      claimed.pkg.key,
+      resolvedPolicy,
+      claimed.pkg.destructiveGate
+    ).covered;
 
   return {
     claimed: true as const,
@@ -1420,7 +1683,10 @@ export async function claimNextRun(
     run: toPublicRunDto(claimed.run as unknown as Record<string, unknown>),
     package: toPublicPackageDto(claimed.pkg as unknown as Record<string, unknown>),
     project: toPublicProjectDto(claimed.project as unknown as Record<string, unknown>),
-    ...extras
+    project_auto_ship_policy: resolvedPolicy,
+    ...extras,
+    owner_approved_expand_migrations:
+      extras.owner_approved_expand_migrations || policyAutoApprovesExpand
   };
 }
 
@@ -2084,6 +2350,7 @@ export async function transitionRun(
     const releasesLeaseForReclaim =
       Boolean(input.release_lease && input.to_status === "READY_FOR_STAGING") ||
       OWNER_GATED_OR_TERMINAL_STATES.has(input.to_status) ||
+      input.to_status === "REVISION_QUEUED" ||
       input.to_status === "WAITING_QUOTA" ||
       input.to_status === "WAITING_SCOPE" ||
       (run.status === "SHIPPING" && input.to_status === "VERIFYING");
@@ -2144,7 +2411,10 @@ export async function transitionRun(
     if (input.base_trunk_sha !== undefined) runUpdate.baseTrunkSha = input.base_trunk_sha;
     if (input.stage_verified_sha !== undefined) {
       runUpdate.stageVerifiedSha = input.stage_verified_sha;
-    } else if (run.status === "SHIPPING" && input.to_status === "VERIFYING") {
+    } else if (
+      input.to_status === "REVISION_QUEUED" ||
+      (run.status === "SHIPPING" && input.to_status === "VERIFYING")
+    ) {
       runUpdate.stageVerifiedSha = null;
     }
     if (input.plan_sha256 !== undefined) runUpdate.planSha256 = input.plan_sha256;
@@ -2317,8 +2587,12 @@ export async function transitionRun(
 }
 
 const REVISION_DRAFT_MUTABLE_STATES: readonly PackageRunStatus[] = [
+  "STAGING",
   "AWAITING_ACCEPTANCE",
-  "REVISION_QUEUED"
+  "REVISION_QUEUED",
+  "SHIPPING",
+  "BLOCKED",
+  "DEPLOY_UNKNOWN"
 ];
 
 export interface RevisionDraftDto {

@@ -2,6 +2,7 @@ import type {
   PackageRunStatus,
   PendingSelfUpdateState,
   PremergeVerdict,
+  ProjectAutoShipPolicy,
   PublicPackageDto,
   PublicProjectDto,
   PublicProviderHealthDto,
@@ -53,6 +54,7 @@ export interface ClaimedWorkResponse {
   external_gates?: RunnerExternalGateDto[];
   approved_protected_commit_sha: string | null;
   owner_approved_expand_migrations?: boolean;
+  project_auto_ship_policy?: ProjectAutoShipPolicy;
 }
 
 export interface RunnerExternalGateDto {
@@ -133,6 +135,8 @@ export interface ClaimRequest {
   project_slugs?: string[];
   lease_ttl_sec?: number;
   max_concurrent_runs?: number;
+  runner_git_sha?: string;
+  default_auto_ship_by_project?: Record<string, ProjectAutoShipPolicy>;
   shared_merge_files_by_project?: Record<string, string[]>;
   base_ref_sha_by_project?: Record<string, string>;
 }

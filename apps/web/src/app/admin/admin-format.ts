@@ -122,7 +122,7 @@ export function getAvailableRunActions(
     hasVerifiedStage &&
     hasGreenPremerge;
 
-  const canRequestRevision = canTransition(s, "REVISION_QUEUED");
+  const canRequestRevision = s === "AWAITING_ACCEPTANCE" && canTransition(s, "REVISION_QUEUED");
   const canSubmitOwnerInput = s === "AWAITING_OWNER_INPUT" && canTransition(s, "AUDITING");
   const canApproveExpand =
     s === "AWAITING_OWNER_MIGRATION" &&

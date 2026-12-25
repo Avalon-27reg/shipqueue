@@ -140,6 +140,8 @@ export const trustedScriptsSchema = z
     ship_cmd: z.string().trim().min(1).optional(),
     ship_cmd_sha256: z.string().trim().min(1).optional(),
     ship_timeout_sec: z.number().int().min(10).max(14_400).optional(),
+    rollback_cmd: z.string().trim().min(1).optional(),
+    rollback_cmd_sha256: z.string().trim().min(1).optional(),
     post_ship_cmd: z.string().trim().min(1).optional(),
     post_ship_cmd_sha256: z.string().trim().min(1).optional()
   })
@@ -156,7 +158,7 @@ export const DEFAULT_UI_PATH_PATTERNS = [
   "**/app/**"
 ] as const;
 
-export const acceptancePolicySchema = z.enum(["manual", "auto_ship_safe"]);
+export const acceptancePolicySchema = z.enum(["manual", "auto_ship_safe", "auto_ship_green"]);
 
 export const projectConfigSchema = z
   .object({
@@ -165,6 +167,12 @@ export const projectConfigSchema = z
     has_remote: z.boolean().default(true),
     stage_url_template: z.string().trim().min(1).optional(),
     acceptance_policy: acceptancePolicySchema.default("manual"),
+    auto_ship_packages: z.array(z.string().trim().min(1)).optional(),
+    auto_approve_expand_migrations: z.boolean().optional(),
+    auto_heal_ship_failures: z.boolean().optional(),
+    max_ship_heal_rounds: z.number().int().min(0).max(5).optional(),
+    max_ship_transient_retries: z.number().int().min(0).max(20).optional(),
+    ship_retry_backoff_sec: z.number().int().min(1).max(600).optional(),
     ui_path_patterns: z
       .array(z.string().trim().min(1))
       .default([...DEFAULT_UI_PATH_PATTERNS]),
