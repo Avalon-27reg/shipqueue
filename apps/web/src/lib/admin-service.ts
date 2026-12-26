@@ -23,6 +23,7 @@ import {
 } from "@shipqueue/contracts";
 import {
   externalGates,
+  ownerDecisions,
   packageDependencies,
   packages,
   projects,
@@ -97,6 +98,8 @@ export interface AdminRunDetailDto extends PublicRunDto {
   phases: PublicRunPhaseDto[];
   artifacts: PublicRunArtifactDto[];
   open_questions?: string[];
+  approved_protected_commit_sha?: string | null;
+  latest_error_reason?: string | null;
   checkpoints: Array<{
     step_key: string;
     commit_sha: string | null;
@@ -208,7 +211,14 @@ export async function getAdminOverview(
 
   const relevantRunIds = Array.from(latestRunByPackage.values()).map((r) => r.id);
 
-  const [phaseRows, artifactRows, checkpointRows, ownerInputEventRows] =
+  const [
+    phaseRows,
+    artifactRows,
+    checkpointRows,
+    ownerInputEventRows,
+    approvedProtectedRows,
+    latestBlockEventRows
+  ] =
     relevantRunIds.length > 0
       ? await Promise.all([
           db
@@ -251,9 +261,48 @@ export async function getAdminOverview(
                 eq(runEvents.eventType, "audit.needs_owner_input")
               )
             )
-            .orderBy(desc(runEvents.seq))
+            .orderBy(desc(runEvents.seq)),
+          db
+            .select({
+              runId: ownerDecisions.runId,
+              expectedCommitSha: ownerDecisions.expectedCommitSha
+            })
+            .from(ownerDecisions)
+            .where(
+              and(
+                inArray(ownerDecisions.runId, relevantRunIds),
+                eq(ownerDecisions.decisionType, "approve_protected_paths")
+              )
+            )
+            .orderBy(desc(ownerDecisions.createdAt)),
+          db
+            .select({
+              runId: runEvents.runId,
+              message: runEvents.message
+            })
+            .from(runEvents)
+            .where(
+              and(
+                inArray(runEvents.runId, relevantRunIds),
+                inArray(runEvents.eventType, ["run.blocked", "run.error", "ship.preflight_blocked"])
+              )
+            )
+            .orderBy(desc(runEvents.id))
         ])
-      : [[], [], [], []];
+      : [[], [], [], [], [], []];
+
+  const approvedProtectedByRun = new Map<string, string | null>();
+  for (const row of approvedProtectedRows) {
+    if (!approvedProtectedByRun.has(row.runId)) {
+      approvedProtectedByRun.set(row.runId, row.expectedCommitSha ?? null);
+    }
+  }
+  const latestErrorReasonByRun = new Map<string, string | null>();
+  for (const row of latestBlockEventRows) {
+    if (!latestErrorReasonByRun.has(row.runId)) {
+      latestErrorReasonByRun.set(row.runId, redactor.redactString(row.message));
+    }
+  }
 
   const openQuestionsByRun = new Map<string, string[]>();
   for (const ev of ownerInputEventRows) {
@@ -386,6 +435,8 @@ export async function getAdminOverview(
         phases: phasesByRun.get(latestRunRow.id) ?? [],
         artifacts: artifactsByRun.get(latestRunRow.id) ?? [],
         open_questions: openQuestionsByRun.get(latestRunRow.id) ?? [],
+        approved_protected_commit_sha: approvedProtectedByRun.get(latestRunRow.id) ?? null,
+        latest_error_reason: latestErrorReasonByRun.get(latestRunRow.id) ?? null,
         checkpoints: checkpointsByRun.get(latestRunRow.id) ?? []
       };
 

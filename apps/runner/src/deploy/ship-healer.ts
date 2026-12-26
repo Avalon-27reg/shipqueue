@@ -86,6 +86,31 @@ export function getTransientRetryAttemptForCommit(
   return Number.isFinite(raw) && raw > 0 ? raw : 0;
 }
 
+export function getLandedMergedShaForCommit(
+  checkpoints: readonly RunCheckpointItem[] | undefined,
+  headCommitSha: string | null | undefined
+): string | null {
+  if (!checkpoints || checkpoints.length === 0) return null;
+  for (const cp of checkpoints) {
+    if (cp.step_key !== SHIP_AUTO_RETRY_STEP_KEY && cp.step_key !== "ship_trunk_landed") {
+      continue;
+    }
+    if (headCommitSha && cp.commit_sha && cp.commit_sha !== headCommitSha) {
+      continue;
+    }
+    const sha =
+      typeof cp.payload_json?.landed_merged_sha === "string"
+        ? cp.payload_json.landed_merged_sha.trim()
+        : typeof cp.payload_json?.merged_sha === "string"
+          ? cp.payload_json.merged_sha.trim()
+          : "";
+    if (/^[0-9a-f]{7,40}$/i.test(sha)) {
+      return sha;
+    }
+  }
+  return null;
+}
+
 export function getTotalShipHealRounds(
   checkpoints: readonly RunCheckpointItem[] | undefined
 ): number {
@@ -104,6 +129,7 @@ export async function scheduleTransientShipRetry(params: {
   headCommitSha: string | null;
   reason: string;
   isLockBusy?: boolean;
+  landedMergedSha?: string | null;
   checkpoints?: readonly RunCheckpointItem[];
   redactor?: SecretRedactor;
   beforeLeaseRelease?: () => Promise<void>;
@@ -141,6 +167,9 @@ export async function scheduleTransientShipRetry(params: {
   const nextAttempt = prevAttempt + 1;
   const backoffSec = params.projectConfig.ship_retry_backoff_sec ?? DEFAULT_SHIP_RETRY_BACKOFF_SEC;
   const retryAfterAt = new Date(Date.now() + backoffSec * 1000).toISOString();
+  const preservedLandedSha =
+    params.landedMergedSha?.trim() ||
+    getLandedMergedShaForCommit(params.checkpoints, params.headCommitSha);
 
   await params.apiClient.appendEvent({
     run_id: params.run.id,
@@ -154,7 +183,8 @@ export async function scheduleTransientShipRetry(params: {
       backoff_sec: backoffSec,
       retry_after_at: retryAfterAt,
       reason: safeReason,
-      head_commit_sha: params.headCommitSha
+      head_commit_sha: params.headCommitSha,
+      ...(preservedLandedSha ? { landed_merged_sha: preservedLandedSha } : {})
     }
   });
 
@@ -170,7 +200,8 @@ export async function scheduleTransientShipRetry(params: {
         attempt: nextAttempt,
         max_attempts: maxAttempts,
         retry_after_at: retryAfterAt,
-        reason: safeReason
+        reason: safeReason,
+        ...(preservedLandedSha ? { landed_merged_sha: preservedLandedSha } : {})
       }
     }
   });
@@ -240,11 +271,16 @@ export async function enqueueShipAutoHealRevision(params: {
   }
 
   const nextRound = prevRound + 1;
+  const protectedNotice =
+    params.projectConfig.protected_paths.length > 0
+      ? `CRITICAL GUARDRAIL: Do NOT create, modify, or delete any file matching protected_paths (${params.projectConfig.protected_paths.join(", ")}). Any edit to protected_paths will be automatically reverted and rejected.`
+      : "";
   const revisionText = [
     `[AUTONOMOUS DEPLOY SELF-HEAL ROUND ${nextRound}/${maxRounds} - stage=${params.stage}]`,
     `Package: ${params.pkg.key} (${params.pkg.title})`,
     `Failure summary: ${safeSummary}`,
     safeDetails ? `Diagnostic details:\n${safeDetails}` : "",
+    protectedNotice,
     "Instructions: Fix the root cause of this deployment/verification failure cleanly in the repository without weakening any tests, lint rules, or security guards. If a SQL migration triggered the additive DDL allowlist, rewrite it strictly as an additive expand-only PostgreSQL 16 migration (avoiding non-concurrent CREATE INDEX or UPDATE on existing tables, or moving CREATE INDEX CONCURRENTLY to its own migration file)."
   ]
     .filter(Boolean)

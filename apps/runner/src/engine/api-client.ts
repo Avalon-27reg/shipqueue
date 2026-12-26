@@ -136,6 +136,7 @@ export interface ClaimRequest {
   lease_ttl_sec?: number;
   max_concurrent_runs?: number;
   runner_git_sha?: string;
+  exclude_run_ids?: string[];
   default_auto_ship_by_project?: Record<string, ProjectAutoShipPolicy>;
   shared_merge_files_by_project?: Record<string, string[]>;
   base_ref_sha_by_project?: Record<string, string>;

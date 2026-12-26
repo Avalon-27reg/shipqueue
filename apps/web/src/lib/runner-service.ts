@@ -171,6 +171,7 @@ export const claimBodySchema = z
     lease_ttl_sec: z.number().int().min(10).max(600).default(DEFAULT_LEASE_TTL_SEC),
     max_concurrent_runs: z.number().int().min(1).max(8).default(1),
     runner_git_sha: z.string().trim().min(1).max(120).optional(),
+    exclude_run_ids: z.array(z.string().uuid()).max(64).optional(),
     default_auto_ship_by_project: z
       .record(z.string().trim().min(1), projectAutoShipPolicySchema)
       .optional(),
@@ -724,6 +725,7 @@ export async function claimNextRun(
     if (runnerActiveRuns.length >= maxConcurrentRuns) {
       return null;
     }
+    const excludedRunIds = new Set(input.exclude_run_ids ?? []);
 
     // Canonical lock order: lock projects in deterministic id ASC order, re-reading fresh row under FOR UPDATE
     const projectIds = input.project_slugs?.length
@@ -808,7 +810,7 @@ export async function claimNextRun(
         .limit(1)
         .for("update");
 
-      if (shippingRun) {
+      if (shippingRun && !excludedRunIds.has(shippingRun.id)) {
         const [pkg] = await tx
           .select()
           .from(packages)
@@ -857,6 +859,7 @@ export async function claimNextRun(
           .for("update");
 
         for (const busyRun of lockBusyRuns) {
+          if (excludedRunIds.has(busyRun.id)) continue;
           const [retryCp] = await tx
             .select({ payloadJson: stepCheckpoints.payloadJson })
             .from(stepCheckpoints)
@@ -954,6 +957,7 @@ export async function claimNextRun(
           .for("update");
 
         for (const blockedRun of blockedCandidates) {
+          if (excludedRunIds.has(blockedRun.id)) continue;
           if (!blockedRun.headCommitSha || blockedRun.stageVerifiedSha !== blockedRun.headCommitSha) {
             continue;
           }
@@ -1091,7 +1095,7 @@ export async function claimNextRun(
           .limit(1)
           .for("update");
 
-        if (readyStageRun) {
+        if (readyStageRun && !excludedRunIds.has(readyStageRun.id)) {
           const [pkg] = await tx
             .select()
             .from(packages)
@@ -1129,6 +1133,7 @@ export async function claimNextRun(
         .for("update");
 
       for (const revisionRun of revisionCandidates) {
+        if (excludedRunIds.has(revisionRun.id)) continue;
         const revConflicts = findScopeConflicts(
           collectNormalizedScopePaths(revisionRun.scopeFilesJson),
           activeScopeHolders.filter((r) => r.id !== revisionRun.id),
@@ -1188,6 +1193,7 @@ export async function claimNextRun(
         .for("update");
 
       for (const resumedRun of resumedCandidates) {
+        if (excludedRunIds.has(resumedRun.id)) continue;
         if (
           resumedRun.status === "STAGING" &&
           (hasActiveStagingRun ||
@@ -1247,6 +1253,7 @@ export async function claimNextRun(
         .for("update");
 
       for (const waitingRun of waitingScopeCandidates) {
+        if (excludedRunIds.has(waitingRun.id)) continue;
         const wsConflicts = findScopeConflicts(
           collectNormalizedScopePaths(waitingRun.scopeFilesJson),
           activeScopeHolders.filter((r) => r.id !== waitingRun.id),

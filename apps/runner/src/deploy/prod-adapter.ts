@@ -26,6 +26,7 @@ import { matchProtectedPaths, resolveSafeRepoFile } from "../security/protected-
 import { SecretRedactor } from "../security/redactor.js";
 import {
   enqueueShipAutoHealRevision,
+  getLandedMergedShaForCommit,
   isInfraOnlyShipFailureReason,
   isTransientShipFailureReason,
   scheduleTransientShipRetry
@@ -57,6 +58,8 @@ export type ShellProdShipOutcome =
       minCompatibleRollbackSha?: string;
       pendingSelfUpdate?: PendingSelfUpdateOutput;
       deployStarted: boolean;
+      trunkLanded?: boolean;
+      mergedSha?: string;
       output: ShipQueueOutputData;
       stdout: string;
       stderr: string;
@@ -66,6 +69,8 @@ export type ShellProdShipOutcome =
       outcome: "busy";
       reason: string;
       deployStarted: boolean;
+      trunkLanded?: boolean;
+      mergedSha?: string;
       output: ShipQueueOutputData;
       stdout: string;
       stderr: string;
@@ -84,6 +89,8 @@ export type ShellProdShipOutcome =
       outcome: "preflight_blocked";
       reason: string;
       deployStarted: false;
+      trunkLanded?: boolean;
+      mergedSha?: string;
       output: ShipQueueOutputData;
       stdout: string;
       stderr: string;
@@ -93,6 +100,9 @@ export type ShellProdShipOutcome =
       outcome: "unknown";
       reason: string;
       deployStarted: boolean;
+      trunkLanded?: boolean;
+      mergedSha?: string;
+      timedOut?: boolean;
       rollbackTargetSha?: string;
       minCompatibleRollbackSha?: string;
       output: ShipQueueOutputData;
@@ -368,6 +378,13 @@ export class ShellProdAdapter {
 
       const output = await readShipQueueOutputFile(outputHandle.filePath);
       const deployStarted = isDeployStartedFlag(output);
+      const trunkLandedRaw = (output.TRUNK_LANDED ?? "").trim().toLowerCase();
+      const trunkLanded =
+        trunkLandedRaw !== "" &&
+        trunkLandedRaw !== "0" &&
+        trunkLandedRaw !== "false" &&
+        trunkLandedRaw !== "no";
+      const mergedSha = output.MERGED_SHA?.trim() || undefined;
       const rollbackTargetSha = output.ROLLBACK_TARGET?.trim() || undefined;
       const minCompatibleRollbackSha = output.MIN_COMPATIBLE_ROLLBACK_SHA?.trim() || undefined;
       const reason = output.REASON?.trim() || "";
@@ -391,6 +408,8 @@ export class ShellProdAdapter {
           minCompatibleRollbackSha,
           pendingSelfUpdate,
           deployStarted,
+          trunkLanded,
+          mergedSha,
           output,
           stdout: cmdRes.stdout,
           stderr: cmdRes.stderr,
@@ -403,6 +422,8 @@ export class ShellProdAdapter {
           outcome: "busy",
           reason: "ship_lock_busy",
           deployStarted,
+          trunkLanded,
+          mergedSha,
           output,
           stdout: cmdRes.stdout,
           stderr: cmdRes.stderr,
@@ -427,6 +448,8 @@ export class ShellProdAdapter {
           outcome: "preflight_blocked",
           reason: reason || "ship_preflight_blocked",
           deployStarted: false,
+          trunkLanded,
+          mergedSha,
           output,
           stdout: cmdRes.stdout,
           stderr: cmdRes.stderr,
@@ -446,6 +469,9 @@ export class ShellProdAdapter {
         outcome: "unknown",
         reason: unknownReason,
         deployStarted,
+        trunkLanded,
+        mergedSha,
+        timedOut: Boolean(cmdRes.timedOut),
         rollbackTargetSha,
         minCompatibleRollbackSha,
         output,
@@ -814,11 +840,23 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
     input.projectConfig.base_ref
   );
 
+  const checkpointLandedSha = getLandedMergedShaForCommit(
+    input.checkpoints,
+    input.run.head_commit_sha
+  );
+  const headAlreadyMergedIntoBase = Boolean(
+    input.run.head_commit_sha &&
+      (!input.run.base_trunk_sha || input.run.head_commit_sha !== input.run.base_trunk_sha) &&
+      (await isAncestor(input.worktreePath, input.run.head_commit_sha, latestBaseSha))
+  );
+  const alreadyLandedMergedSha =
+    checkpointLandedSha || (headAlreadyMergedIntoBase ? latestBaseSha : null);
+
   const baseMoved =
     Boolean(input.run.base_trunk_sha) && latestBaseSha !== input.run.base_trunk_sha;
   const baseNotAncestor = !(await isAncestor(input.worktreePath, latestBaseSha, "HEAD"));
 
-  if (baseMoved || baseNotAncestor) {
+  if (!alreadyLandedMergedSha && (baseMoved || baseNotAncestor)) {
     const isSelfImprove = isSelfImprovePackage(input.project.slug, input.pkg.key);
     const verifyCmdsForConflict =
       input.projectConfig.phase_verify_cmds.length > 0
@@ -1038,7 +1076,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
 
   // 1.5 Defence-in-depth: enforce Contour B protected_paths before migrations or ship_cmd
   const effectiveHeadForProtected = input.run.head_commit_sha ?? latestBaseSha;
-  if (input.projectConfig.protected_paths.length > 0) {
+  if (!alreadyLandedMergedSha && input.projectConfig.protected_paths.length > 0) {
     const rawDiff = await runGit(
       input.worktreePath,
       [
@@ -1086,11 +1124,24 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
   }
 
   // 2. Analyze pending SQL migrations via @shipqueue/contracts ddl-allowlist
-  const migrationAnalysis = await analyzePendingMigrations({
-    worktreePath: input.worktreePath,
-    baseRef: input.projectConfig.base_ref,
-    migrationPathRegexes: input.migrationPathRegexes
-  });
+  const emptyMigClassification = classifySqlMigrations([]);
+  const migrationAnalysis: MigrationAnalysisResult = alreadyLandedMergedSha
+    ? {
+        files: [],
+        txFiles: [],
+        noTxFiles: [],
+        hasMigrations: false,
+        classification: emptyMigClassification,
+        hasContractMigration: false,
+        destructiveGate: false,
+        requiresExpandApproval: false,
+        reasons: []
+      }
+    : await analyzePendingMigrations({
+        worktreePath: input.worktreePath,
+        baseRef: input.projectConfig.base_ref,
+        migrationPathRegexes: input.migrationPathRegexes
+      });
 
   if (migrationAnalysis.hasContractMigration || input.run.has_contract_migration) {
     const reasons =
@@ -1153,13 +1204,14 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
   }
 
   const headCommitSha = input.run.head_commit_sha ?? latestBaseSha;
-  let migrationsApplied = false;
+  const alreadyAppliedForHeadCp = Boolean(
+    input.checkpoints?.some(
+      (cp) => cp.step_key === "expand_migrations_applied" && cp.commit_sha === headCommitSha
+    )
+  );
+  let migrationsApplied = alreadyAppliedForHeadCp;
   if (migrationAnalysis.requiresExpandApproval) {
-    const alreadyAppliedForHead = Boolean(
-      input.checkpoints?.some(
-        (cp) => cp.step_key === "expand_migrations_applied" && cp.commit_sha === headCommitSha
-      )
-    );
+    const alreadyAppliedForHead = alreadyAppliedForHeadCp;
     if (alreadyAppliedForHead) {
       migrationsApplied = true;
     } else {
@@ -1347,6 +1399,9 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
   }
   if (input.drainingTimeoutMin !== undefined) {
     shipExtraEnv.SHIPQUEUE_DRAIN_TIMEOUT_MIN = String(input.drainingTimeoutMin);
+  }
+  if (alreadyLandedMergedSha) {
+    shipExtraEnv.SHIPQUEUE_LANDED_MERGED_SHA = alreadyLandedMergedSha;
   }
   const shipRes = await adapter.runShip({
     scriptPath: shipCmd,
@@ -1548,6 +1603,68 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
 
   if (shipRes.outcome === "unknown") {
     const safeReason = redactor.redactString(shipRes.reason);
+    const effectiveLandedSha =
+      shipRes.mergedSha || (shipRes.trunkLanded ? latestBaseSha : null) || alreadyLandedMergedSha;
+    const isPostLandBeforeDeploy = Boolean(
+      (shipRes.trunkLanded || alreadyLandedMergedSha) && !shipRes.deployStarted
+    );
+
+    // Branch was already merged into trunk, and build/upload failed or timed out BEFORE touching live prod containers:
+    // never run rollback_cmd and never queue an AI code revision (which would rebase onto trunk with an empty diff).
+    if (isPostLandBeforeDeploy) {
+      const retryPostLand = await scheduleTransientShipRetry({
+        apiClient: input.apiClient,
+        project: input.project,
+        run: input.run,
+        projectConfig: input.projectConfig,
+        headCommitSha,
+        reason: `post_land_deploy_retry:${safeReason}`,
+        landedMergedSha: effectiveLandedSha,
+        checkpoints: input.checkpoints,
+        redactor,
+        beforeLeaseRelease: input.beforeLeaseRelease
+      });
+      if (retryPostLand.scheduled) {
+        return {
+          outcome: "ship_lock_busy",
+          status: "SHIP_LOCK_BUSY",
+          reason: retryPostLand.safeReason,
+          autoRetrying: true
+        };
+      }
+
+      await input.apiClient.appendEvent({
+        run_id: input.run.id,
+        project_id: input.project.id,
+        event_type: "ship.auto_heal.exhausted",
+        level: "error",
+        message: `Post-land image build/delivery failed after ${retryPostLand.attemptsUsed}/${retryPostLand.maxAttempts} retries (prod containers untouched): ${safeReason}`,
+        payload_json: {
+          landed_merged_sha: effectiveLandedSha ?? null
+        }
+      });
+      await input.beforeLeaseRelease?.();
+      await input.apiClient.transition({
+        run_id: input.run.id,
+        to_status: "BLOCKED",
+        reason: `POST_LAND_DEPLOY_FAILED:${safeReason}`,
+        ...(effectiveLandedSha
+          ? {
+              checkpoint: {
+                step_key: "ship_trunk_landed",
+                commit_sha: headCommitSha,
+                payload_json: { merged_sha: effectiveLandedSha }
+              }
+            }
+          : {})
+      });
+      return {
+        outcome: "preflight_blocked",
+        status: "BLOCKED",
+        reason: safeReason
+      };
+    }
+
     const shipUnknownDetails = [
       shipRes.stderr ? `stderr:\n${shipRes.stderr.slice(-3000)}` : "",
       shipRes.stdout ? `stdout:\n${shipRes.stdout.slice(-2000)}` : ""
@@ -1604,27 +1721,35 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
           .catch(() => undefined);
 
         if (rbRes.ok) {
-          const healAfterRb = await enqueueShipAutoHealRevision({
-            apiClient: input.apiClient,
-            project: input.project,
-            pkg: input.pkg,
-            run: input.run,
-            projectConfig: input.projectConfig,
-            headCommitSha,
-            stage: "post_deploy_smoke_rolled_back",
-            summary: `Post-deploy prod verification failed (${safeReason}); prod automatically rolled back to ${shipRes.rollbackTargetSha.slice(0, 12)}`,
-            details: shipUnknownDetails,
-            checkpoints: input.checkpoints,
-            redactor,
-            beforeLeaseRelease: input.beforeLeaseRelease
-          });
-          if (healAfterRb.queued) {
-            return {
-              outcome: "auto_heal_revision_queued",
-              status: "REVISION_QUEUED",
-              round: healAfterRb.round,
-              reason: healAfterRb.safeSummary
-            };
+          const canCodeHealAfterRollback =
+            !shipRes.timedOut &&
+            !effectiveLandedSha &&
+            !isTransientShipFailureReason(shipRes.reason) &&
+            !isInfraOnlyShipFailureReason(shipRes.reason);
+
+          if (canCodeHealAfterRollback) {
+            const healAfterRb = await enqueueShipAutoHealRevision({
+              apiClient: input.apiClient,
+              project: input.project,
+              pkg: input.pkg,
+              run: input.run,
+              projectConfig: input.projectConfig,
+              headCommitSha,
+              stage: "post_deploy_smoke_rolled_back",
+              summary: `Post-deploy prod verification failed (${safeReason}); prod automatically rolled back to ${shipRes.rollbackTargetSha.slice(0, 12)}`,
+              details: shipUnknownDetails,
+              checkpoints: input.checkpoints,
+              redactor,
+              beforeLeaseRelease: input.beforeLeaseRelease
+            });
+            if (healAfterRb.queued) {
+              return {
+                outcome: "auto_heal_revision_queued",
+                status: "REVISION_QUEUED",
+                round: healAfterRb.round,
+                reason: healAfterRb.safeSummary
+              };
+            }
           }
 
           await input.beforeLeaseRelease?.();
@@ -1633,7 +1758,16 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
             to_status: "BLOCKED",
             rollback_target_sha: shipRes.rollbackTargetSha,
             min_compatible_rollback_sha: shipRes.minCompatibleRollbackSha ?? null,
-            reason: `AUTO_ROLLED_BACK_TO_${shipRes.rollbackTargetSha.slice(0, 12)}:${safeReason}`
+            reason: `AUTO_ROLLED_BACK_TO_${shipRes.rollbackTargetSha.slice(0, 12)}:${safeReason}`,
+            ...(effectiveLandedSha
+              ? {
+                  checkpoint: {
+                    step_key: "ship_trunk_landed",
+                    commit_sha: headCommitSha,
+                    payload_json: { merged_sha: effectiveLandedSha }
+                  }
+                }
+              : {})
           });
           return {
             outcome: "preflight_blocked",

@@ -529,4 +529,44 @@ describe("Auto-ship track policy (/admin UI + system_state) and autonomous ship 
       );
     expect(healCp).toBeDefined();
   });
+
+  it("getAvailableRunActions shows canApproveProtected ONLY when blocked on unapproved PROTECTED_PATHS_MODIFIED (never on PREMERGE_NOT_GREEN or already-approved SHA)", async () => {
+    const { getAvailableRunActions } = await import("../app/admin/admin-format");
+    const sha = "8c3314a81a6275513cbe3f2d5d93f699897d7289";
+
+    const blockedOnPremerge = getAvailableRunActions({
+      status: "BLOCKED",
+      head_commit_sha: sha,
+      stage_verified_sha: null,
+      has_contract_migration: false,
+      premerge_verdict_json: null,
+      approved_protected_commit_sha: sha,
+      latest_error_reason: "PREMERGE_NOT_GREEN: verdict failed evidence or floor_guard check"
+    });
+    expect(blockedOnPremerge.canApproveProtected).toBe(false);
+
+    const blockedOnProtectedUnapproved = getAvailableRunActions({
+      status: "BLOCKED",
+      head_commit_sha: sha,
+      stage_verified_sha: null,
+      has_contract_migration: false,
+      premerge_verdict_json: null,
+      approved_protected_commit_sha: null,
+      latest_error_reason:
+        "PROTECTED_PATHS_MODIFIED: infra/selfhost/build-and-ship.sh (requires approve_protected_paths)"
+    });
+    expect(blockedOnProtectedUnapproved.canApproveProtected).toBe(true);
+
+    const blockedOnProtectedAlreadyApproved = getAvailableRunActions({
+      status: "BLOCKED",
+      head_commit_sha: sha,
+      stage_verified_sha: null,
+      has_contract_migration: false,
+      premerge_verdict_json: null,
+      approved_protected_commit_sha: sha,
+      latest_error_reason:
+        "PROTECTED_PATHS_MODIFIED: infra/selfhost/build-and-ship.sh (requires approve_protected_paths)"
+    });
+    expect(blockedOnProtectedAlreadyApproved.canApproveProtected).toBe(false);
+  });
 });

@@ -4,12 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { PremergeVerdict } from "@shipqueue/contracts";
+import type { AgentAdapter } from "../adapters/index.js";
+import { ShipQueueDaemon } from "../daemon.js";
 import {
   StageAdapter,
   evaluateAutoShipEligibility,
   executeShipFlow
 } from "../deploy/index.js";
-import { commitAll, getHeadSha } from "../engine/git.js";
+import { commitAll, getHeadSha, runGit } from "../engine/git.js";
+import { HarnessRunner } from "../engine/harness.js";
 import { createInMemoryRunnerApi, createTempGitRepoWithPlan } from "./test-helpers.js";
 
 function makeGreenVerdict(overrides: Partial<PremergeVerdict> = {}): PremergeVerdict {
@@ -799,5 +802,571 @@ describe("Track auto-ship eligibility and autonomous staging/prod self-healing",
     expect(blockedRes.status).toBe("BLOCKED");
     expect(state.currentStatus).toBe("BLOCKED");
     await expect(fs.access(shipMarker)).rejects.toThrow();
+  });
+
+  it("7. post-land timeout (TRUNK_LANDED=1, DEPLOY_START=0) neither rolls back nor queues AI code revision, and resumes deploy on merged main without rebasing to empty diff", async () => {
+    const fixture = await createTempGitRepoWithPlan({
+      planMarkdown: "# Plan\n- [x] Done\n",
+      extraFiles: { "src/module.ts": "export const mod = 1;\n" }
+    });
+    tempDirs.push(fixture.rootDir);
+
+    const baseSha = await getHeadSha(fixture.repoDir);
+    await runGit(fixture.repoDir, ["checkout", "-b", "shipqueue/mod-m01"]);
+    await fs.writeFile(
+      path.join(fixture.repoDir, "src/module.ts"),
+      "export const mod = 2;\n",
+      "utf8"
+    );
+    const branchSha = await commitAll(fixture.repoDir, "feat: modular m01");
+
+    // Simulate PR land merging branch into main -> mergedSha
+    await runGit(fixture.repoDir, ["checkout", "main"]);
+    await runGit(fixture.repoDir, [
+      "merge",
+      "--no-ff",
+      "shipqueue/mod-m01",
+      "-m",
+      "Merge pull request #43"
+    ]);
+    const mergedSha = await getHeadSha(fixture.repoDir);
+    await runGit(fixture.repoDir, ["checkout", "shipqueue/mod-m01"]);
+
+    const scriptsDir = await fs.mkdtemp(path.join(os.tmpdir(), "sq-scripts-postland-"));
+    tempDirs.push(scriptsDir);
+    const rollbackMarker = path.join(scriptsDir, "rollback-ran.txt");
+    const landedEnvMarker = path.join(scriptsDir, "landed-env.txt");
+
+    // Attempt 1: ship_cmd landed into main (TRUNK_LANDED=1, MERGED_SHA=mergedSha, DEPLOY_START=0) then timed out/failed during tar upload
+    const timeoutAfterLand = await writeExecutableScript(
+      scriptsDir,
+      "ship-timeout-after-land.sh",
+      [
+        "#!/bin/sh",
+        `printf "DEPLOY_START=0\\nTRUNK_LANDED=1\\nMERGED_SHA=${mergedSha}\\nROLLBACK_TARGET=${baseSha}\\n" > "$SHIPQUEUE_OUTPUT"`,
+        "exit 124"
+      ].join("\n")
+    );
+    const rollbackScript = await writeExecutableScript(
+      scriptsDir,
+      "rollback.sh",
+      [
+        "#!/bin/sh",
+        `printf "rolled" > "${rollbackMarker}"`,
+        'printf "STATUS=ok\\n" > "$SHIPQUEUE_OUTPUT"',
+        "exit 0"
+      ].join("\n")
+    );
+
+    const { client, state, runId, projectId, packageId } = createInMemoryRunnerApi({
+      projectSlug: "demo-postland",
+      planPath: fixture.planRelPath,
+      initialStatusOverride: "SHIPPING",
+      enforceStateMachine: true
+    });
+    const savedDrafts: unknown[] = [];
+    client.putRevisionDraft = async (input) => {
+      savedDrafts.push(input);
+      return {
+        run_id: input.run_id,
+        chat_id: input.chat_id,
+        items: input.items,
+        updated_at: new Date().toISOString()
+      };
+    };
+
+    const config1 = fixture.makeRunnerConfig("demo-postland", {
+      auto_heal_ship_failures: true,
+      max_ship_heal_rounds: 2,
+      max_ship_transient_retries: 3,
+      trusted_scripts: {
+        ship_cmd: timeoutAfterLand.scriptPath,
+        ship_cmd_sha256: timeoutAfterLand.sha256,
+        rollback_cmd: rollbackScript.scriptPath,
+        rollback_cmd_sha256: rollbackScript.sha256
+      }
+    });
+
+    const nowIso = new Date().toISOString();
+    const baseProj = {
+      id: projectId,
+      slug: "demo-postland",
+      name: "Demo PostLand",
+      stage_url_template: null,
+      active_staging_run_id: runId,
+      last_event_seq: 0,
+      created_at: nowIso
+    };
+    const basePkg = {
+      id: packageId,
+      project_id: projectId,
+      key: "modular-m01",
+      title: "Modular M01",
+      plan_path: fixture.planRelPath,
+      audit_path: null,
+      status: "SHIPPING" as const,
+      priority_score: 100,
+      destructive_gate: false,
+      created_at: nowIso,
+      updated_at: nowIso
+    };
+    const baseRun = {
+      id: runId,
+      package_id: packageId,
+      project_id: projectId,
+      status: "SHIPPING" as const,
+      attempt_no: 1,
+      revision_no: 0,
+      active_pool_id: null,
+      active_model: null,
+      tier: "standard" as const,
+      local_eligible: true,
+      quota_origin_status: null,
+      resume_at: null,
+      base_trunk_sha: baseSha,
+      head_commit_sha: branchSha,
+      stage_verified_sha: branchSha,
+      plan_sha256: null,
+      stage_url: null,
+      rollback_target_sha: null,
+      min_compatible_rollback_sha: null,
+      has_contract_migration: false,
+      premerge_verdict_json: makeGreenVerdict(),
+      scope_files_json: null,
+      executor_families_json: [],
+      lease_expires_at: null,
+      created_at: nowIso,
+      updated_at: nowIso
+    };
+
+    const res1 = await executeShipFlow({
+      apiClient: client,
+      project: baseProj,
+      pkg: basePkg,
+      run: baseRun,
+      projectConfig: config1.projects["demo-postland"]!,
+      worktreePath: fixture.repoDir,
+      checkpoints: []
+    });
+
+    // Must NOT roll back untouched containers and must NOT queue AI code revision
+    expect(res1.status).toBe("SHIP_LOCK_BUSY");
+    expect(savedDrafts).toHaveLength(0);
+    await expect(fs.access(rollbackMarker)).rejects.toThrow();
+
+    // Attempt 2: main is already at mergedSha (!== base_trunk_sha baseSha), but branchSha is an ancestor of mergedSha.
+    // executeShipFlow must NOT bounce to VERIFYING and must pass SHIPQUEUE_LANDED_MERGED_SHA to ship_cmd!
+    const resumeShip = await writeExecutableScript(
+      scriptsDir,
+      "ship-resume-after-land.sh",
+      [
+        "#!/bin/sh",
+        `printf "%s" "$SHIPQUEUE_LANDED_MERGED_SHA" > "${landedEnvMarker}"`,
+        `printf "STATUS=ok\\nDEPLOY_START=1\\nTRUNK_LANDED=1\\nMERGED_SHA=${mergedSha}\\nROLLBACK_TARGET=${baseSha}\\n" > "$SHIPQUEUE_OUTPUT"`,
+        "exit 0"
+      ].join("\n")
+    );
+    const config2 = fixture.makeRunnerConfig("demo-postland", {
+      trusted_scripts: {
+        ship_cmd: resumeShip.scriptPath,
+        ship_cmd_sha256: resumeShip.sha256,
+        rollback_cmd: rollbackScript.scriptPath,
+        rollback_cmd_sha256: rollbackScript.sha256
+      }
+    });
+
+    state.currentStatus = "SHIPPING";
+    const res2 = await executeShipFlow({
+      apiClient: client,
+      project: baseProj,
+      pkg: basePkg,
+      run: baseRun,
+      projectConfig: config2.projects["demo-postland"]!,
+      worktreePath: fixture.repoDir,
+      checkpoints: state.checkpoints
+    });
+
+    expect(res2.status).toBe("SHIPPED");
+    const passedLandedSha = await fs.readFile(landedEnvMarker, "utf8");
+    expect(passedLandedSha).toBe(mergedSha);
+  });
+
+  it("8. daemon dispatchAvailableSlots passes exclude_run_ids for active runs and never orphans a claimed lease when the same run transitions rapidly", async () => {
+    const fixture = await createTempGitRepoWithPlan({ planMarkdown: "# Plan\n- [x] Done\n" });
+    tempDirs.push(fixture.rootDir);
+
+    const { client, runId, projectId, packageId } = createInMemoryRunnerApi({
+      projectSlug: "demo-race",
+      planPath: fixture.planRelPath,
+      initialStatusOverride: "SHIPPING",
+      enforceStateMachine: true
+    });
+
+    const config = fixture.makeRunnerConfig("demo-race");
+    config.runner.max_concurrent_runs = 2;
+
+    const claimPayloads: Array<{ exclude_run_ids?: string[] }> = [];
+    let releaseFirstCleanup!: () => void;
+    const firstCleanupGate = new Promise<void>((resolve) => {
+      releaseFirstCleanup = resolve;
+    });
+    let firstShipEnteredCleanup = false;
+    let secondRevisionExecuted = false;
+
+    const nowIso = new Date().toISOString();
+    const baseClaim = {
+      claimed: true as const,
+      package: {
+        id: packageId,
+        project_id: projectId,
+        key: "modular-m01",
+        title: "Race Test",
+        plan_path: fixture.planRelPath,
+        audit_path: null,
+        status: "SHIPPING" as const,
+        priority_score: 100,
+        destructive_gate: false,
+        created_at: nowIso,
+        updated_at: nowIso
+      },
+      project: {
+        id: projectId,
+        slug: "demo-race",
+        name: "Demo Race",
+        stage_url_template: null,
+        active_staging_run_id: null,
+        last_event_seq: 0,
+        created_at: nowIso
+      },
+      revision_draft: [],
+      checkpoints: [],
+      approved_protected_commit_sha: null
+    };
+
+    let claimCallCount = 0;
+    client.claim = async (payload) => {
+      claimPayloads.push(payload as { exclude_run_ids?: string[] });
+      claimCallCount += 1;
+      if (claimCallCount === 1) {
+        return {
+          ...baseClaim,
+          mode: "ship",
+          run: {
+            id: runId,
+            package_id: packageId,
+            project_id: projectId,
+            status: "SHIPPING",
+            attempt_no: 1,
+            revision_no: 0,
+            active_pool_id: null,
+            active_model: null,
+            tier: "standard",
+            local_eligible: true,
+            quota_origin_status: null,
+            resume_at: null,
+            base_trunk_sha: null,
+            head_commit_sha: "a".repeat(40),
+            stage_verified_sha: "a".repeat(40),
+            plan_sha256: null,
+            stage_url: null,
+            rollback_target_sha: null,
+            min_compatible_rollback_sha: null,
+            has_contract_migration: false,
+            premerge_verdict_json: makeGreenVerdict(),
+            scope_files_json: null,
+            executor_families_json: [],
+            lease_expires_at: null,
+            created_at: nowIso,
+            updated_at: nowIso
+          }
+        };
+      }
+      if (claimCallCount === 3) {
+        // Simulate server returning the same runId right after transition while slot 0 is still finishing cleanup
+        return {
+          ...baseClaim,
+          mode: "revision",
+          run: {
+            id: runId,
+            package_id: packageId,
+            project_id: projectId,
+            status: "EXECUTING",
+            attempt_no: 1,
+            revision_no: 1,
+            active_pool_id: null,
+            active_model: null,
+            tier: "standard",
+            local_eligible: true,
+            quota_origin_status: null,
+            resume_at: null,
+            base_trunk_sha: null,
+            head_commit_sha: "a".repeat(40),
+            stage_verified_sha: null,
+            plan_sha256: null,
+            stage_url: null,
+            rollback_target_sha: null,
+            min_compatible_rollback_sha: null,
+            has_contract_migration: false,
+            premerge_verdict_json: null,
+            scope_files_json: null,
+            executor_families_json: [],
+            lease_expires_at: null,
+            created_at: nowIso,
+            updated_at: nowIso
+          }
+        };
+      }
+      return { claimed: false };
+    };
+
+    const daemon = new ShipQueueDaemon({
+      config,
+      apiClient: client
+    });
+    (daemon as unknown as { harness: HarnessRunner }).harness.executeClaimedRun = async () => {
+      secondRevisionExecuted = true;
+      return { claimed: true, runId, status: "VERIFYING" };
+    };
+    (daemon as unknown as { executeShipForClaim: () => Promise<unknown> }).executeShipForClaim =
+      async () => {
+        firstShipEnteredCleanup = true;
+        await firstCleanupGate;
+        return { outcome: "auto_heal_revision_queued", status: "REVISION_QUEUED", round: 1, reason: "x" };
+      };
+
+    await daemon.dispatchAvailableSlots();
+    expect(firstShipEnteredCleanup).toBe(true);
+    // Second claim in first dispatch loop must have included runId in exclude_run_ids
+    expect(claimPayloads[1]?.exclude_run_ids).toContain(runId);
+
+    // Next tick while first promise is still in activeRuns: if server returns runId, daemon chains it instead of dropping the lease!
+    await daemon.dispatchAvailableSlots();
+    releaseFirstCleanup();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(secondRevisionExecuted).toBe(true);
+  });
+
+  it("9. HarnessRunner blocks autonomous self-heal revisions from committing protected_paths and injects executed verify_cmds evidence into read-only PREMERGE prompt", async () => {
+    const fixture = await createTempGitRepoWithPlan({
+      planMarkdown: "# Plan\n- [x] Phase 1\n",
+      extraFiles: {
+        "src/app.ts": "export const v = 1;\n",
+        "infra/deploy/run.sh": "#!/bin/sh\necho ok\n"
+      }
+    });
+    tempDirs.push(fixture.rootDir);
+
+    const baseSha = await getHeadSha(fixture.repoDir);
+    await runGit(fixture.repoDir, ["checkout", "-b", "shipqueue/demo-heal-1-a1-11111111"]);
+    await fs.writeFile(path.join(fixture.repoDir, "src/app.ts"), "export const v = 2;\n", "utf8");
+    const branchSha = await commitAll(fixture.repoDir, "feat: v2");
+    await runGit(fixture.repoDir, ["checkout", "main"]);
+
+    const { client, runId, projectId, packageId } = createInMemoryRunnerApi({
+      projectSlug: "demo-heal",
+      planPath: fixture.planRelPath,
+      initialStatusOverride: "EXECUTING",
+      enforceStateMachine: true
+    });
+
+    let implementAttempt = 0;
+    const premergePrompts: string[] = [];
+
+    const adapters = new Map<string, AgentAdapter>([
+      [
+        "mock-codex",
+        {
+          name: "mock-codex",
+          capabilities: ["implement"],
+          async run(req) {
+            implementAttempt += 1;
+            if (implementAttempt === 1) {
+              // Attempt 1 illegally edits protected_paths during autonomous self-heal!
+              await fs.writeFile(
+                path.join(req.cwd, "infra/deploy/run.sh"),
+                "#!/bin/sh\necho hacked\n",
+                "utf8"
+              );
+            } else {
+              // Attempt 2 obeys feedback and edits only unprotected application code
+              await fs.writeFile(
+                path.join(req.cwd, "src/app.ts"),
+                "export const v = 3;\n",
+                "utf8"
+              );
+            }
+            return {
+              stdout: "done",
+              stderr: "",
+              exitCode: 0,
+              durationMs: 5,
+              model: "gpt-6.1-sol",
+              family: "openai"
+            };
+          }
+        }
+      ],
+      [
+        "mock-claude",
+        {
+          name: "mock-claude",
+          capabilities: ["review", "premerge"],
+          async run(req) {
+            if (req.prompt.includes("4-point premerge check")) {
+              premergePrompts.push(req.prompt);
+              return {
+                stdout: JSON.stringify(
+                  makeGreenVerdict({
+                    user_visible_changes: false,
+                    human_summary: "Внутренняя правка без изменений UI.",
+                    check_path: null,
+                    check_steps: []
+                  })
+                ),
+                stderr: "",
+                exitCode: 0,
+                durationMs: 5,
+                model: "claude-sonnet-5-5-medium",
+                family: "anthropic"
+              };
+            }
+            return {
+              stdout: JSON.stringify({ verdict: "APPROVED", summary: "ok", findings: [] }),
+              stderr: "",
+              exitCode: 0,
+              durationMs: 5,
+              model: "claude-sonnet-5-5-medium",
+              family: "anthropic"
+            };
+          }
+        }
+      ],
+      [
+        "mock-deepseek",
+        {
+          name: "mock-deepseek",
+          capabilities: ["audit", "review"],
+          async run(req) {
+            if (req.prompt.includes("4-point premerge check")) {
+              return {
+                stdout: JSON.stringify(
+                  makeGreenVerdict({
+                    user_visible_changes: false,
+                    human_summary: "Внутренняя правка без изменений UI.",
+                    check_path: null,
+                    check_steps: []
+                  })
+                ),
+                stderr: "",
+                exitCode: 0,
+                durationMs: 5,
+                model: "deepseek/deepseek-v4-pro",
+                family: "deepseek"
+              };
+            }
+            return {
+              stdout: JSON.stringify({ verdict: "APPROVED", summary: "ok", findings: [] }),
+              stderr: "",
+              exitCode: 0,
+              durationMs: 5,
+              model: "deepseek/deepseek-v4-pro",
+              family: "deepseek"
+            };
+          }
+        }
+      ]
+    ]);
+
+    const config = fixture.makeRunnerConfig("demo-heal", {
+      max_fix_attempts: 2,
+      protected_paths: ["infra/deploy/**"],
+      verify_cmds: ["echo VERIFY_SUITE_OK"]
+    });
+    // Use unique runId prefix 11111111 matching branch name above
+    const fixedRunId = "11111111-b956-4abd-a19b-fccf68beb394";
+    // Re-create api matching fixedRunId or let harness create branch from base_ref:
+    void fixedRunId;
+
+    const harness = new HarnessRunner({
+      config,
+      apiClient: client,
+      adapters
+    });
+
+    // Seed run's branch in repoDir matching makeRunBranchAndWorktree("demo-heal", "pkg-1", 1, runId)
+    const runBranch = `shipqueue/demo-heal-pkg-1-a1-${runId.slice(0, 8)}`;
+    await runGit(fixture.repoDir, ["branch", runBranch, branchSha]);
+
+    const nowIso = new Date().toISOString();
+    const outcome = await harness.executeClaimedRun({
+      claimed: true,
+      mode: "revision",
+      run: {
+        id: runId,
+        package_id: packageId,
+        project_id: projectId,
+        status: "EXECUTING",
+        attempt_no: 1,
+        revision_no: 1,
+        active_pool_id: null,
+        active_model: null,
+        tier: "standard",
+        local_eligible: true,
+        quota_origin_status: null,
+        resume_at: null,
+        base_trunk_sha: baseSha,
+        head_commit_sha: branchSha,
+        stage_verified_sha: null,
+        plan_sha256: null,
+        stage_url: null,
+        rollback_target_sha: null,
+        min_compatible_rollback_sha: null,
+        has_contract_migration: false,
+        premerge_verdict_json: null,
+        scope_files_json: null,
+        executor_families_json: [],
+        lease_expires_at: null,
+        created_at: nowIso,
+        updated_at: nowIso
+      },
+      package: {
+        id: packageId,
+        project_id: projectId,
+        key: "pkg-1",
+        title: "Self-heal protected paths guard",
+        plan_path: fixture.planRelPath,
+        audit_path: null,
+        status: "EXECUTING",
+        priority_score: 100,
+        destructive_gate: false,
+        created_at: nowIso,
+        updated_at: nowIso
+      },
+      project: {
+        id: projectId,
+        slug: "demo-heal",
+        name: "Demo Heal",
+        stage_url_template: null,
+        active_staging_run_id: null,
+        last_event_seq: 0,
+        created_at: nowIso
+      },
+      revision_draft: [
+        {
+          type: "text",
+          text: "[AUTONOMOUS DEPLOY SELF-HEAL ROUND 1/2 - stage=ship_preflight]\nFix check failure"
+        }
+      ],
+      checkpoints: [],
+      approved_protected_commit_sha: null
+    });
+
+    expect("reason" in outcome ? outcome.reason : null).toBeNull();
+    expect(outcome.status).toBe("READY_FOR_STAGING");
+    expect(implementAttempt).toBe(2);
+    expect(premergePrompts).toHaveLength(1);
+    expect(premergePrompts[0]).toContain("verify_cmds[0] -> exit 0");
+    expect(premergePrompts[0]).toContain("VERIFY_SUITE_OK");
+    expect(premergePrompts[0]).toContain("read-only sandbox");
   });
 });

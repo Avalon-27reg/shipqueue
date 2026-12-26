@@ -1110,6 +1110,8 @@ export class ShipQueueDaemon {
     });
 
     try {
+      heartbeat.start();
+
       const existingBranchCheck = await runGit(
         projectCfg.repo_path,
         ["show-ref", "--verify", "--quiet", `refs/heads/${branchName}`],
@@ -1158,7 +1160,6 @@ export class ShipQueueDaemon {
         signal: linkSignals(signal, heartbeat.signal),
         onSpawn: (pgid) => heartbeat.setActivePgid(pgid),
         beforeDeploy: async () => {
-          heartbeat.start();
           return this.runWorktreeSetupCmds(projectCfg, worktreePath, heartbeat, signal);
         },
         beforeLeaseRelease: () => heartbeat.stopAndWait()
@@ -1389,6 +1390,8 @@ export class ShipQueueDaemon {
     });
 
     try {
+      heartbeat.start();
+
       await createCleanWorktree({
         repoPath: projectCfg.repo_path,
         worktreePath,
@@ -1396,8 +1399,6 @@ export class ShipQueueDaemon {
         branchName,
         hasRemote: projectCfg.has_remote
       });
-
-      heartbeat.start();
 
       const setupRes = await this.runWorktreeSetupCmds(projectCfg, worktreePath, heartbeat, signal);
       if (!setupRes.ok) {
@@ -1851,11 +1852,14 @@ export class ShipQueueDaemon {
       }
     }
 
+    const activeRunIds = Array.from(this.activeRuns.keys());
+
     return {
       project_slugs: Object.keys(this.config.projects),
       lease_ttl_sec: this.config.runner.lease_ttl_sec,
       max_concurrent_runs: this.config.runner.max_concurrent_runs,
       ...(this.gitSha ? { runner_git_sha: this.gitSha } : {}),
+      ...(activeRunIds.length > 0 ? { exclude_run_ids: activeRunIds } : {}),
       ...(Object.keys(defaultAutoShipByProject).length > 0
         ? { default_auto_ship_by_project: defaultAutoShipByProject }
         : {}),
@@ -1953,9 +1957,12 @@ export class ShipQueueDaemon {
       if (!claimRes.claimed) break;
 
       const runId = claimRes.run.id;
-      if (this.activeRuns.has(runId)) break;
+      const priorRunPromise = this.activeRuns.get(runId);
 
-      const workerPromise = this.processClaimedWork(claimRes, signal)
+      const workerPromise: Promise<void> = (
+        priorRunPromise ? priorRunPromise.catch(() => undefined) : Promise.resolve()
+      )
+        .then(() => this.processClaimedWork(claimRes, signal))
         .then((res) => {
           this.logger.info(
             `Processed run ${res.runId} (mode=${res.mode}, status=${res.finalStatus})`
@@ -1970,11 +1977,17 @@ export class ShipQueueDaemon {
           );
         })
         .finally(() => {
-          this.activeRuns.delete(runId);
+          if (this.activeRuns.get(runId) === workerPromise) {
+            this.activeRuns.delete(runId);
+          }
         });
 
       this.activeRuns.set(runId, workerPromise);
       launchedRunIds.push(runId);
+      if (priorRunPromise) {
+        // Avoid spinning another claim against a server that ignored exclude_run_ids in this tick
+        break;
+      }
     }
 
     const cardsDispatched = await this.dispatchPendingCards();

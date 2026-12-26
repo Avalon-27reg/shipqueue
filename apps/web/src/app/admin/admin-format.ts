@@ -41,6 +41,8 @@ export interface RunActionsInput {
   stage_verified_sha: string | null;
   has_contract_migration: boolean;
   premerge_verdict_json: PremergeVerdict | null;
+  approved_protected_commit_sha?: string | null;
+  latest_error_reason?: string | null;
 }
 
 export interface AvailableRunActions {
@@ -133,11 +135,23 @@ export function getAvailableRunActions(
       context?.packageKey &&
       isSelfImprovePackage(context.projectSlug, context.packageKey)
   );
+  const isAlreadyApprovedProtected = Boolean(
+    run.head_commit_sha &&
+      run.approved_protected_commit_sha &&
+      run.approved_protected_commit_sha === run.head_commit_sha
+  );
+  const matchesProtectedBlockReason =
+    run.latest_error_reason === undefined
+      ? true
+      : typeof run.latest_error_reason === "string" &&
+        /PROTECTED_PATHS_MODIFIED/i.test(run.latest_error_reason);
   const canApproveProtected =
     !isSelfImprove &&
     s === "BLOCKED" &&
     canTransition(s, "VERIFYING") &&
-    Boolean(run.head_commit_sha);
+    Boolean(run.head_commit_sha) &&
+    !isAlreadyApprovedProtected &&
+    matchesProtectedBlockReason;
 
   const canPause = canTransition(s, "PAUSED");
 

@@ -1837,6 +1837,14 @@ export class HarnessRunner {
           const phaseStart = Date.now();
           const revStartHeadSha = await getHeadSha(worktreePath);
           const revStartBaseTrunkSha = baseTrunkSha;
+          const isAutoHealRevision = claimed.revision_draft.some(
+            (item) =>
+              Boolean(item) &&
+              typeof item === "object" &&
+              typeof (item as { text?: unknown }).text === "string" &&
+              ((item as { text: string }).text.includes("[AUTONOMOUS DEPLOY SELF-HEAL") ||
+                (item as { text: string }).text.includes("[AUTONOMOUS STAGE SELF-HEAL"))
+          );
           let lastErrorSig: string | null = null;
           let lastFeedback: string | null = null;
           let revisionApproved = false;
@@ -1847,6 +1855,9 @@ export class HarnessRunner {
 
             const revPrompt = [
               `Execute revision round #${revisionNo} (attempt ${attempt}).`,
+              isAutoHealRevision && projectCfg.protected_paths.length > 0
+                ? `CRITICAL: Do NOT modify any file matching protected_paths (${projectCfg.protected_paths.join(", ")}). Any touch to protected_paths will be automatically reverted.`
+                : "",
               workflowContext
                 ? `Repository context:\n${this.redactor.redactString(workflowContext)}`
                 : "",
@@ -1865,6 +1876,27 @@ export class HarnessRunner {
               allowEmpty: true
             });
             if (revAllowlistEarly) return revAllowlistEarly;
+
+            if (isAutoHealRevision && projectCfg.protected_paths.length > 0) {
+              const [committedDiffFiles, wtChangedFiles] = await Promise.all([
+                getDiffFiles(worktreePath, projectCfg.base_ref),
+                getWorkingTreeChangedFiles(worktreePath)
+              ]);
+              const allRevTouched = Array.from(new Set([...committedDiffFiles, ...wtChangedFiles]));
+              const touchedProt = matchProtectedPaths(allRevTouched, projectCfg.protected_paths);
+              if (
+                touchedProt.length > 0 &&
+                claimed.approved_protected_commit_sha !== revStartHeadSha
+              ) {
+                await runGit(worktreePath, ["reset", "--hard", revStartHeadSha], {
+                  allowFailure: true
+                });
+                await runGit(worktreePath, ["clean", "-fd"], { allowFailure: true });
+                headCommitSha = revStartHeadSha;
+                lastFeedback = `Autonomous self-heal is forbidden from editing protected_paths (${touchedProt.join(", ")}). Those changes were reverted; fix the issue strictly within non-protected files.`;
+                continue;
+              }
+            }
 
             const revBreachEarly = await checkAndDeferScopeBreach(
               worktreePath,
@@ -2246,6 +2278,8 @@ export class HarnessRunner {
         }
       }
 
+      let verifiedCommandsEvidenceSummary: string | null = null;
+
       // ================================================================
       // STAGE 3: VERIFYING (self-improve allowlist + protected_paths gate BEFORE verify_cmds/STAGING + sandboxed verify_cmds)
       // ================================================================
@@ -2299,11 +2333,13 @@ export class HarnessRunner {
             exitCode: number | null;
             output: string;
           } | null = null;
+          const passedCmdRecords: string[] = [];
           if (projectCfg.verify_cmds.length > 0) {
             failedCmd = await this.buildSemaphore.withPermit(async () => {
               for (let idx = 0; idx < projectCfg.verify_cmds.length; idx += 1) {
                 const cmd = projectCfg.verify_cmds[idx]!;
                 this.onVerifyCommandStart?.(cmd);
+                const cmdStarted = Date.now();
                 const res = await runInSandbox({
                   command: "/bin/sh",
                   args: ["-c", cmd],
@@ -2324,6 +2360,13 @@ export class HarnessRunner {
                     output: `${res.stdout}\n${res.stderr}`.trim()
                   };
                 }
+                const tail = this.redactor
+                  .redactString(`${res.stdout}\n${res.stderr}`.trim())
+                  .slice(-400)
+                  .replace(/\s+/g, " ");
+                passedCmdRecords.push(
+                  `- verify_cmds[${idx}] -> exit 0 (${Date.now() - cmdStarted}ms)${tail ? ` | output: ${tail}` : ""}`
+                );
               }
               return null;
             }, heartbeat.signal);
@@ -2331,6 +2374,10 @@ export class HarnessRunner {
 
           if (!failedCmd) {
             verifyAllPassed = true;
+            verifiedCommandsEvidenceSummary =
+              passedCmdRecords.length > 0
+                ? passedCmdRecords.join("\n")
+                : "- (no project verify_cmds configured)";
             break;
           }
 
@@ -2393,9 +2440,22 @@ export class HarnessRunner {
         const diffText = await getDiffText(worktreePath, projectCfg.base_ref);
         const premergeDiffFiles = await getDiffFiles(worktreePath, projectCfg.base_ref);
         const boundedPremergeDiff = formatBoundedDiffForPrompt(diffText, premergeDiffFiles);
+        const verifyEvidenceBlock = [
+          `Deterministic Harness Verification Evidence (already executed on HEAD ${headCommitSha ?? "HEAD"} immediately prior to this review):`,
+          "IMPORTANT SANDBOX NOTE: Your PREMERGE reviewer process runs inside an isolated read-only sandbox where shell command execution is disabled by security policy. Do NOT try to run shell commands and NEVER mark `regression.status` as \"unchecked\" merely because shell execution is forbidden in your read-only sandbox.",
+          "Executed project `verify_cmds` (all passed with exit code 0 before entering PREMERGE):",
+          verifiedCommandsEvidenceSummary ??
+            (projectCfg.verify_cmds.length > 0
+              ? projectCfg.verify_cmds
+                  .map((_, idx) => `- verify_cmds[${idx}] -> exit 0 (verified in STAGE 3: VERIFYING)`)
+                  .join("\n")
+              : "- (no project verify_cmds configured)"),
+          "Evaluate `regression` using the deterministic `verify_cmds` execution evidence above together with your static inspection of the diff, callers, and tests: set `status: \"pass\"` (citing the passed `verify_cmds` and inspected dependents/tests) when regression safety holds, or `status: \"fail\"` if you identify an uncovered regression or broken caller in the diff."
+        ].join("\n");
         const premergePrompt = [
           "Perform strict 4-point premerge check (regression, side_effects, think_ahead, compatibility) + floor_guard.",
           "Every item with status \"pass\" MUST include a non-empty evidence string.",
+          verifyEvidenceBlock,
           "Also include a concise Russian owner-facing `human_summary` (2-3 plain Russian sentences: what changed for the user and where to click on staging to verify, OR honestly state that it is an internal technical change with no visible UI impact), `user_visible_changes` (boolean: true if any user-facing UI/UX/endpoint behavior changes, false ONLY if strictly internal library/test/refactor), `check_path` (relative URL path starting with `/` to open on staging, or null), and `check_steps` (array of 2-5 concrete Russian acceptance checklist steps when user_visible_changes is true, or [] when false; each step has `title`, relative `path` or null, `instruction` telling the owner what to click/enter, and `expected` telling what should happen).",
           "Do NOT modify any files (read-only clone).",
           "Respond with STRICT JSON ONLY matching this exact schema (no extra keys):",
