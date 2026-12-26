@@ -49,9 +49,25 @@ export interface AdminPortalTabProps {
   onBackToBoard: () => void;
   initialRevealedBridgeSecret?: string | null;
   initialItems?: AdminPortalTriageItemDto[];
+  initialMergeCandidates?: AdminPortalTriageItemDto[];
   initialNotifications?: PortalNotificationSummaryDto[];
   initialStorageStats?: AdminPortalStorageStatsDto | null;
   initialConfig?: AdminPortalProjectConfigDto | null;
+  initialConfirmDeclineItemId?: string | null;
+  initialConfirmRotateSecret?: boolean;
+}
+
+export function selectDuplicateCandidates(
+  item: Pick<AdminPortalTriageItemDto, "id" | "project_id">,
+  candidates: readonly AdminPortalTriageItemDto[]
+): AdminPortalTriageItemDto[] {
+  return candidates.filter(
+    (other) =>
+      other.project_id === item.project_id &&
+      other.id !== item.id &&
+      other.moderation_status !== "declined" &&
+      other.moderation_status !== "duplicate"
+  );
 }
 
 interface PromoteFormState {
@@ -145,9 +161,12 @@ export function AdminPortalTab({
   onBackToBoard,
   initialRevealedBridgeSecret = null,
   initialItems = [],
+  initialMergeCandidates,
   initialNotifications = [],
   initialStorageStats = null,
-  initialConfig = null
+  initialConfig = null,
+  initialConfirmDeclineItemId = null,
+  initialConfirmRotateSecret = false
 }: AdminPortalTabProps) {
   const selectedProject = useMemo(
     () => projects.find((p) => p.id === selectedProjectId) ?? projects[0] ?? null,
@@ -190,6 +209,9 @@ export function AdminPortalTab({
 
   // Triage items, notifications & storage
   const [items, setItems] = useState<AdminPortalTriageItemDto[]>(initialItems);
+  const [mergeCandidates, setMergeCandidates] = useState<AdminPortalTriageItemDto[]>(
+    initialMergeCandidates ?? initialItems
+  );
   const [notifications, setNotifications] =
     useState<PortalNotificationSummaryDto[]>(initialNotifications);
   const [storageStats, setStorageStats] = useState<AdminPortalStorageStatsDto | null>(
@@ -203,13 +225,31 @@ export function AdminPortalTab({
   const [kindFilter, setKindFilter] = useState<PortalItemKind | "all">("all");
   const [severityFilter, setSeverityFilter] = useState<PortalItemSeverity | "all">("all");
 
-  // Per-item triage UI state
+  // Per-item triage UI state & destructive confirmations
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
   const [decisionNotes, setDecisionNotes] = useState<Record<string, string>>({});
   const [duplicateTargets, setDuplicateTargets] = useState<Record<string, string>>({});
   const [linkPackageTargets, setLinkPackageTargets] = useState<Record<string, string>>({});
   const [promoteForms, setPromoteForms] = useState<Record<string, PromoteFormState>>({});
+  const [confirmDeclineItemId, setConfirmDeclineItemId] = useState<string | null>(
+    initialConfirmDeclineItemId
+  );
+  const [confirmRotateSecret, setConfirmRotateSecret] = useState<boolean>(
+    initialConfirmRotateSecret
+  );
+  const [confirmResetTeamCode, setConfirmResetTeamCode] = useState<boolean>(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!lightboxUrl || typeof window === "undefined") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setLightboxUrl(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightboxUrl]);
 
   // Public roadmap card drafts
   const [cardDrafts, setCardDrafts] = useState<Record<string, PublicCardDraft>>({});
@@ -229,6 +269,8 @@ export function AdminPortalTab({
     setAutoPublishDraft(Boolean(selectedProject.portal_auto_publish_cards));
     setTaglineDraft(selectedProject.portal_tagline ?? "");
     setTeamCodeDraft("");
+    setConfirmRotateSecret(false);
+    setConfirmResetTeamCode(false);
   }, [
     selectedProject?.id,
     selectedProject?.queue_mode,
@@ -279,9 +321,28 @@ export function AdminPortalTab({
         notifications: PortalNotificationSummaryDto[];
         storage_stats: AdminPortalStorageStatsDto;
       };
-      setItems(data.items ?? []);
+      const nextItems = data.items ?? [];
+      setItems(nextItems);
       setNotifications(data.notifications ?? []);
       setStorageStats(data.storage_stats ?? null);
+
+      if (statusFilter === "all" && kindFilter === "all" && severityFilter === "all") {
+        setMergeCandidates(nextItems);
+      } else {
+        const candQs = new URLSearchParams();
+        if (!scopeAllProjects && selectedProject) {
+          candQs.set("project_id", selectedProject.id);
+        }
+        const candRes = await fetch(`/api/admin/portal/items?${candQs.toString()}`, {
+          cache: "no-store"
+        });
+        if (candRes.ok) {
+          const candData = (await candRes.json()) as { items?: AdminPortalTriageItemDto[] };
+          setMergeCandidates(candData.items ?? nextItems);
+        } else {
+          setMergeCandidates(nextItems);
+        }
+      }
     } finally {
       setLoadingItems(false);
     }
@@ -396,6 +457,8 @@ export function AdminPortalTab({
         setCopiedSecret(false);
       }
       setTeamCodeDraft("");
+      setConfirmRotateSecret(false);
+      setConfirmResetTeamCode(false);
       setInfoMsg(
         isRotate
           ? "Новый bridge_secret выпущен. Сохраните его сейчас — повторно он показан не будет."
@@ -455,6 +518,7 @@ export function AdminPortalTab({
         delete copy[item.id];
         return copy;
       });
+      setConfirmDeclineItemId((prev) => (prev === item.id ? null : prev));
       setInfoMsg(successLabel);
       await Promise.all([fetchPortalItems(), onRefreshOverview(), fetchProjectConfig()]);
     } catch {
@@ -640,8 +704,9 @@ export function AdminPortalTab({
               Портал идей, багов и живой очереди
             </h1>
             <p className="mt-0.5 text-xs text-[#5C5773]">
-              Настройка доступа `/p/[slug]`, ротация `bridge_secret`, разбор обращений и публикация
-              карточек
+              Настройка доступа <code className="font-mono-tabular">/p/[slug]</code>, ротация{" "}
+              <code className="font-mono-tabular">bridge_secret</code>, разбор обращений и
+              публикация карточек
             </p>
           </div>
 
@@ -867,28 +932,86 @@ export function AdminPortalTab({
 
               <div className="flex flex-wrap items-center gap-2">
                 {projectConfig?.has_team_code ? (
+                  confirmResetTeamCode ? (
+                    <div
+                      data-confirm-reset-team-code="true"
+                      className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[#F0C8CA] bg-[#FDEBEC] px-2.5 py-1 text-xs"
+                    >
+                      <span className="font-medium text-[#9F2F2D]">Сбросить код?</span>
+                      <button
+                        type="button"
+                        disabled={savingSettings}
+                        onClick={() => void handleSavePortalSettings({ team_code: null })}
+                        className="rounded bg-[#9F2F2D] px-2.5 py-1 font-medium text-[#FFFFFF] hover:bg-[#7F2321] disabled:opacity-50"
+                      >
+                        Подтвердить сброс
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmResetTeamCode(false)}
+                        className="rounded border border-[#E5E1F0] bg-[#FFFFFF] px-2 py-1 text-[#5C5773]"
+                      >
+                        Отмена
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={savingSettings}
+                      onClick={() => setConfirmResetTeamCode(true)}
+                      className="rounded-lg border border-[#F0C8CA] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#9F2F2D] hover:bg-[#FDEBEC] disabled:opacity-50"
+                    >
+                      Сбросить командный код
+                    </button>
+                  )
+                ) : null}
+
+                {projectConfig?.has_bridge_secret && confirmRotateSecret ? (
+                  <div
+                    data-confirm-rotate-secret="true"
+                    className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[#EDE0B5] bg-[#FBF3DB] px-2.5 py-1 text-xs"
+                  >
+                    <span className="font-medium text-[#8A5A00]">
+                      Старый ключ перестанет работать сразу.
+                    </span>
+                    <button
+                      type="button"
+                      disabled={rotatingSecret}
+                      onClick={() => void handleSavePortalSettings({ rotate_bridge_secret: true })}
+                      className="rounded bg-[#8A5A00] px-2.5 py-1 font-medium text-[#FFFFFF] hover:bg-[#6E4700] disabled:opacity-50"
+                    >
+                      {rotatingSecret ? "Выпуск..." : "Подтвердить ротацию"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRotateSecret(false)}
+                      className="rounded border border-[#E5E1F0] bg-[#FFFFFF] px-2 py-1 text-[#5C5773]"
+                    >
+                      Отмена
+                    </button>
+                  </div>
+                ) : (
                   <button
                     type="button"
-                    disabled={savingSettings}
-                    onClick={() => void handleSavePortalSettings({ team_code: null })}
-                    className="rounded-lg border border-[#F0C8CA] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#9F2F2D] hover:bg-[#FDEBEC] disabled:opacity-50"
+                    data-action="rotate-bridge-secret"
+                    disabled={rotatingSecret}
+                    onClick={() => {
+                      if (projectConfig?.has_bridge_secret) {
+                        setConfirmRotateSecret(true);
+                      } else {
+                        void handleSavePortalSettings({ rotate_bridge_secret: true });
+                      }
+                    }}
+                    className="rounded-lg border border-[#D7C6FC] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#5B1BC4] hover:border-[#7D30EF] disabled:opacity-50"
                   >
-                    Сбросить командный код
+                    {rotatingSecret
+                      ? "Выпуск..."
+                      : projectConfig?.has_bridge_secret
+                        ? "Ротировать bridge_secret"
+                        : "Выпустить bridge_secret"}
                   </button>
-                ) : null}
-                <button
-                  type="button"
-                  data-action="rotate-bridge-secret"
-                  disabled={rotatingSecret}
-                  onClick={() => void handleSavePortalSettings({ rotate_bridge_secret: true })}
-                  className="rounded-lg border border-[#D7C6FC] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#5B1BC4] hover:border-[#7D30EF] disabled:opacity-50"
-                >
-                  {rotatingSecret
-                    ? "Выпуск..."
-                    : projectConfig?.has_bridge_secret
-                      ? "Ротировать bridge_secret"
-                      : "Выпустить bridge_secret"}
-                </button>
+                )}
+
                 <button
                   type="button"
                   disabled={savingSettings}
@@ -989,12 +1112,14 @@ export function AdminPortalTab({
             {items.map((item) => {
               const itemProject = projects.find((p) => p.id === item.project_id);
               const projectPackages = itemProject?.packages ?? [];
-              const siblingItems = items.filter(
-                (other) => other.project_id === item.project_id && other.id !== item.id
+              const siblingItems = selectDuplicateCandidates(
+                item,
+                mergeCandidates.length > 0 ? mergeCandidates : items
               );
               const note = decisionNotes[item.id] ?? item.decision_note ?? "";
               const promote = promoteForms[item.id];
               const isBusy = busyItemId === item.id;
+              const isConfirmingDecline = confirmDeclineItemId === item.id;
 
               return (
                 <article
@@ -1149,16 +1274,7 @@ export function AdminPortalTab({
                     <button
                       type="button"
                       disabled={isBusy || note.trim().length < MIN_DECLINE_NOTE_LENGTH}
-                      onClick={() =>
-                        void handleTriageDecision(
-                          item,
-                          {
-                            action: "decline",
-                            decision_note: note.trim()
-                          },
-                          `Обращение #${item.public_number} отклонено`
-                        )
-                      }
+                      onClick={() => setConfirmDeclineItemId(item.id)}
                       title="Для отклонения укажите причину от 10 символов"
                       className="rounded-lg border border-[#F0C8CA] bg-[#FFFFFF] px-3 py-1.5 font-medium text-[#9F2F2D] hover:bg-[#FDEBEC] disabled:opacity-40"
                     >
@@ -1183,6 +1299,44 @@ export function AdminPortalTab({
                       {promote ? "Скрыть создание пакета" : "Создать пакет"}
                     </button>
                   </div>
+
+                  {isConfirmingDecline ? (
+                    <div
+                      data-confirm-decline={item.id}
+                      className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#F0C8CA] bg-[#FDEBEC] px-3.5 py-2.5 text-xs"
+                    >
+                      <span className="text-[#9F2F2D]">
+                        Отклонить обращение #{item.public_number}? Все прикреплённые скриншоты будут
+                        безвозвратно удалены.
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={isBusy || note.trim().length < MIN_DECLINE_NOTE_LENGTH}
+                          onClick={() =>
+                            void handleTriageDecision(
+                              item,
+                              {
+                                action: "decline",
+                                decision_note: note.trim()
+                              },
+                              `Обращение #${item.public_number} отклонено`
+                            )
+                          }
+                          className="rounded-lg bg-[#9F2F2D] px-3 py-1.5 font-medium text-[#FFFFFF] hover:bg-[#7F2321] disabled:opacity-40"
+                        >
+                          Подтвердить отказ
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeclineItemId(null)}
+                          className="rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-1.5 text-[#5C5773]"
+                        >
+                          Отмена
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
 
                   {/* Link to Package & Mark Duplicate inline pickers */}
                   <div className="mt-3 grid gap-2 border-t border-[#E5E1F0] pt-3 text-xs sm:grid-cols-2">
@@ -1315,6 +1469,23 @@ export function AdminPortalTab({
                           />
                         </label>
                         <label className="block space-y-1">
+                          <span className="block text-[#5C5773]">
+                            Короткое описание (витрина, необязательно)
+                          </span>
+                          <input
+                            type="text"
+                            value={promote.public_summary}
+                            onChange={(e) =>
+                              setPromoteForms((prev) => ({
+                                ...prev,
+                                [item.id]: { ...promote, public_summary: e.target.value }
+                              }))
+                            }
+                            placeholder="Что получат пользователи"
+                            className="w-full rounded-lg border border-[#E5E1F0] px-2.5 py-1.5"
+                          />
+                        </label>
+                        <label className="block space-y-1">
                           <span className="block text-[#5C5773]">Начальный статус</span>
                           <select
                             value={promote.initial_status}
@@ -1333,11 +1504,30 @@ export function AdminPortalTab({
                             <option value="QUEUED">QUEUED (сразу в очередь)</option>
                           </select>
                         </label>
+                        <label className="block space-y-1">
+                          <span className="block text-[#5C5773]">Приоритет в очереди</span>
+                          <input
+                            type="number"
+                            value={promote.priority_score}
+                            onChange={(e) =>
+                              setPromoteForms((prev) => ({
+                                ...prev,
+                                [item.id]: {
+                                  ...promote,
+                                  priority_score: Number.isFinite(Number(e.target.value))
+                                    ? Math.trunc(Number(e.target.value))
+                                    : 0
+                                }
+                              }))
+                            }
+                            className="font-mono-tabular w-full rounded-lg border border-[#E5E1F0] px-2.5 py-1.5"
+                          />
+                        </label>
                       </div>
                       <label className="block space-y-1">
                         <span className="block text-[#5C5773]">
-                          План (inline_plan_md, для runner-очереди нужна минимум 1 открытая фаза
-                          `- [ ]`)
+                          План (inline_plan_md, для runner-очереди нужна минимум 1 открытая фаза{" "}
+                          <code className="font-mono-tabular">- [ ]</code>)
                         </span>
                         <textarea
                           rows={3}
@@ -1391,7 +1581,12 @@ export function AdminPortalTab({
 
                         <button
                           type="button"
-                          disabled={isBusy || !promote.confirm_pii_checked}
+                          disabled={
+                            isBusy ||
+                            !promote.confirm_pii_checked ||
+                            !promote.package_key.trim() ||
+                            !promote.package_title.trim()
+                          }
                           onClick={() =>
                             void handleTriageDecision(
                               item,
@@ -1439,8 +1634,8 @@ export function AdminPortalTab({
               Публичные карточки очереди ({selectedProject.name})
             </h2>
             <p className="mt-0.5 text-xs text-[#5C5773]">
-              Технические пакеты `auto-incident-*` всегда скрыты. Черновик не виден пользователям,
-              пока вы не нажмёте «Опубликовать на витрину».
+              Технические пакеты <code className="font-mono-tabular">auto-incident-*</code> всегда
+              скрыты. Черновик не виден пользователям, пока вы не нажмёте «Опубликовать на витрину».
             </p>
           </div>
 

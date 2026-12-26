@@ -47,11 +47,16 @@ import {
 } from "../app/p/[slug]/portal-client";
 import {
   applyPiiMaskToDraft,
+  mergePortalDraftWithSaved,
   PortalSubmitModal
 } from "../app/p/[slug]/portal-submit-modal";
 import { PortalTeamGate } from "../app/p/[slug]/portal-team-gate";
 import { AdminDashboardClient } from "../app/admin/admin-dashboard-client";
-import { AdminPortalTab, type AdminPortalTriageItemDto } from "../app/admin/admin-portal-tab";
+import {
+  AdminPortalTab,
+  selectDuplicateCandidates,
+  type AdminPortalTriageItemDto
+} from "../app/admin/admin-portal-tab";
 import { AdminRunDetail } from "../app/admin/admin-run-detail";
 
 const BASE_PROJECT: PublicPortalProjectDto = {
@@ -498,5 +503,160 @@ describe("Phase 3 UI: /p/[slug] portal and /admin triage tab", () => {
     );
     expect(mineHtml).toContain("Привязать Telegram (30 мин)");
     expect(mineHtml).toContain("/api/portal/acme-crm/attachments/88888888-8888-4888-8888-888888888888");
+  });
+
+  it("7. preserves saved sessionStorage draft fields without wiping on open", () => {
+    const merged = mergePortalDraftWithSaved(
+      {
+        kind: "bug",
+        title: "",
+        body: "",
+        severity: "normal",
+        sourceScreen: "/deals",
+        sourceVersion: "v12"
+      },
+      {
+        kind: "idea",
+        title: "Сохранённый заголовок",
+        body: "Сохранённый текст",
+        severity: "blocker",
+        sourceScreen: "/old",
+        sourceVersion: "v11"
+      },
+      { explicitType: true, explicitFrom: true, explicitVersion: true }
+    );
+
+    expect(merged.kind).toBe("bug");
+    expect(merged.title).toBe("Сохранённый заголовок");
+    expect(merged.body).toBe("Сохранённый текст");
+    expect(merged.severity).toBe("blocker");
+    expect(merged.sourceScreen).toBe("/deals");
+    expect(merged.sourceVersion).toBe("v12");
+  });
+
+  it("8. provides cross-status canonical duplicate candidates and inline destructive confirmations in AdminPortalTab", () => {
+    const pendingBug: AdminPortalTriageItemDto = {
+      ...makePortalItem({
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        public_number: 5,
+        kind: "idea",
+        moderation_status: "pending_triage",
+        title: "Новая идея-дубль"
+      }),
+      project_id: BASE_PROJECT.id,
+      project_slug: BASE_PROJECT.slug,
+      project_name: BASE_PROJECT.name
+    };
+
+    const shippedCanonical: AdminPortalTriageItemDto = {
+      ...makePortalItem({
+        id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        public_number: 4,
+        kind: "idea",
+        moderation_status: "shipped",
+        title: "Уже выкаченная идея"
+      }),
+      project_id: BASE_PROJECT.id,
+      project_slug: BASE_PROJECT.slug,
+      project_name: BASE_PROJECT.name
+    };
+
+    const declinedItem: AdminPortalTriageItemDto = {
+      ...makePortalItem({
+        id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        public_number: 2,
+        kind: "idea",
+        moderation_status: "declined",
+        title: "Отклонённая идея"
+      }),
+      project_id: BASE_PROJECT.id,
+      project_slug: BASE_PROJECT.slug,
+      project_name: BASE_PROJECT.name
+    };
+
+    const candidates = selectDuplicateCandidates(pendingBug, [
+      pendingBug,
+      shippedCanonical,
+      declinedItem
+    ]);
+    expect(candidates.map((c) => c.id)).toEqual([shippedCanonical.id]);
+
+    const overviewProjects: AdminOverviewResponseDto["projects"] = [
+      {
+        id: BASE_PROJECT.id,
+        slug: BASE_PROJECT.slug,
+        name: BASE_PROJECT.name,
+        stage_url_template: null,
+        active_staging_run_id: null,
+        last_event_seq: 0,
+        queue_mode: "runner",
+        portal_access_mode: "team_bridge",
+        portal_auto_publish_cards: false,
+        portal_tagline: BASE_PROJECT.portal_tagline,
+        created_at: "2026-12-20T00:00:00.000Z",
+        packages: [makeDraftPackage()],
+        open_gates: []
+      }
+    ];
+
+    const html = renderToStaticMarkup(
+      React.createElement(AdminPortalTab, {
+        projects: overviewProjects,
+        selectedProjectId: BASE_PROJECT.id,
+        csrfToken: "csrf-test-token",
+        onSelectProjectId: () => undefined,
+        onRefreshOverview: async () => undefined,
+        onAuthExpired: () => undefined,
+        onBackToBoard: () => undefined,
+        initialItems: [pendingBug],
+        initialMergeCandidates: [pendingBug, shippedCanonical, declinedItem],
+        initialConfirmDeclineItemId: pendingBug.id,
+        initialConfirmRotateSecret: true,
+        initialConfig: {
+          has_bridge_secret: true,
+          bridge_secret_rotated_at: "2026-12-25T10:00:00.000Z",
+          has_team_code: true,
+          storage_stats: {
+            global_bytes: 0,
+            global_limit_bytes: 1024 * 1024 * 1024,
+            public_pending_bytes: 0,
+            public_pending_limit_bytes: 500 * 1024 * 1024,
+            project_bytes: 0,
+            project_limit_bytes: 200 * 1024 * 1024
+          },
+          notification_counts: { pending: 0, sending: 0, sent: 0, failed: 0 }
+        }
+      })
+    );
+
+    // Cross-status canonical item #4 is selectable even when pending_triage list only has #5
+    expect(html).toContain("#4 — Уже выкаченная идея");
+    expect(html).not.toContain("#2 — Отклонённая идея");
+    // Destructive confirmations render explicitly
+    expect(html).toContain(`data-confirm-decline="${pendingBug.id}"`);
+    expect(html).toContain("Подтвердить отказ");
+    expect(html).toContain('data-confirm-rotate-secret="true"');
+    expect(html).toContain("Подтвердить ротацию");
+    // No literal markdown backticks in UI prose
+    expect(html).not.toContain("`/p/[slug]`");
+    expect(html).not.toContain("`bridge_secret`");
+    expect(html).not.toContain("`auto-incident-*`");
+  });
+
+  it("9. renders confirmation guardrail for destructive manual transitions in AdminRunDetail", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(AdminRunDetail, {
+        pkg: makeDraftPackage({ status: "EXECUTING" }),
+        projectName: BASE_PROJECT.name,
+        projectSlug: BASE_PROJECT.slug,
+        csrfToken: "csrf-test-token",
+        initialPendingManualConfirm: "CANCELLED",
+        onActionCompleted: async () => undefined,
+        onAuthExpired: () => undefined
+      })
+    );
+
+    expect(html).toContain('data-confirm-manual-transition="CANCELLED"');
+    expect(html).toContain("Подтвердить отмену пакета");
   });
 });

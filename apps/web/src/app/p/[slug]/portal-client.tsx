@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   PortalItemKind,
   PortalItemSeverity,
@@ -169,6 +169,17 @@ export function PortalClient({
   const [loadingTelegramLink, setLoadingTelegramLink] = useState(false);
   const [copiedCommand, setCopiedCommand] = useState(false);
 
+  useEffect(() => {
+    if (!lightboxAttachment || typeof window === "undefined") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setLightboxAttachment(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightboxAttachment]);
+
   const project = roadmap.project;
   const showRoadmap = shouldShowRoadmapTab(project, roadmap.total_cards);
 
@@ -190,6 +201,10 @@ export function PortalClient({
           `/api/portal/${encodeURIComponent(project.slug)}/items?tab=ideas&sort=${sort}`,
           { cache: "no-store" }
         );
+        if (res.status === 401) {
+          setBannerError("Сессия портала истекла. Обновите страницу для повторного входа.");
+          return;
+        }
         if (res.ok) {
           const data = (await res.json()) as { items: PublicPortalItemDto[] };
           setIdeas(data.items ?? []);
@@ -206,6 +221,10 @@ export function PortalClient({
       `/api/portal/${encodeURIComponent(project.slug)}/items?tab=mine`,
       { cache: "no-store" }
     );
+    if (res.status === 401) {
+      setBannerError("Сессия портала истекла. Обновите страницу для повторного входа.");
+      return;
+    }
     if (res.ok) {
       const data = (await res.json()) as { items: PublicPortalItemDto[] };
       setMyItems(data.items ?? []);
@@ -217,6 +236,10 @@ export function PortalClient({
       `/api/portal/${encodeURIComponent(project.slug)}/roadmap`,
       { cache: "no-store" }
     );
+    if (res.status === 401) {
+      setBannerError("Сессия портала истекла. Обновите страницу для повторного входа.");
+      return;
+    }
     if (res.ok) {
       const data = (await res.json()) as PortalRoadmapPayload;
       setRoadmap(data);
@@ -245,6 +268,10 @@ export function PortalClient({
         }
       );
       if (!res.ok) {
+        if (res.status === 401) {
+          setBannerError("Сессия портала истекла. Обновите страницу для повторного входа.");
+          return;
+        }
         const body = (await res.json().catch(() => ({}))) as { error?: string };
         setBannerError(body.error ?? "Не удалось обновить голос.");
         return;
@@ -297,6 +324,10 @@ export function PortalClient({
         }
       );
       if (!res.ok) {
+        if (res.status === 401) {
+          setBannerError("Сессия портала истекла. Обновите страницу для повторного входа.");
+          return;
+        }
         const body = (await res.json().catch(() => ({}))) as { error?: string };
         setBannerError(body.error ?? "Не удалось выпустить токен подписки Telegram.");
         return;

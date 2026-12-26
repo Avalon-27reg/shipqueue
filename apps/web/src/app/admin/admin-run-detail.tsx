@@ -39,6 +39,7 @@ interface AdminRunDetailProps {
   csrfToken: string;
   initialActionError?: string | null;
   initialActionSuccess?: string | null;
+  initialPendingManualConfirm?: PackageRunStatus | null;
   onActionCompleted: () => Promise<void>;
   onAuthExpired: () => void;
 }
@@ -71,6 +72,7 @@ export function AdminRunDetail({
   csrfToken,
   initialActionError = null,
   initialActionSuccess = null,
+  initialPendingManualConfirm = null,
   onActionCompleted,
   onAuthExpired
 }: AdminRunDetailProps) {
@@ -95,10 +97,17 @@ export function AdminRunDetail({
   const [lightboxArtifact, setLightboxArtifact] = useState<PublicRunArtifactDto | null>(null);
   const [inlinePlanDraft, setInlinePlanDraft] = useState<string>(pkg.inline_plan_md ?? "");
   const [busyManualStatus, setBusyManualStatus] = useState<PackageRunStatus | null>(null);
+  const [pendingManualConfirm, setPendingManualConfirm] = useState<PackageRunStatus | null>(
+    initialPendingManualConfirm
+  );
 
   useEffect(() => {
     setInlinePlanDraft(pkg.inline_plan_md ?? "");
   }, [pkg.id, pkg.inline_plan_md]);
+
+  useEffect(() => {
+    setPendingManualConfirm(null);
+  }, [pkg.id, pkg.status]);
 
   useEffect(() => {
     setActionError(null);
@@ -359,6 +368,7 @@ export function AdminRunDetail({
         return;
       }
 
+      setPendingManualConfirm(null);
       setActionSuccess(`Статус пакета обновлён: ${STATUS_LABELS_RU[toStatus]}`);
       await onActionCompleted();
     } catch {
@@ -542,7 +552,13 @@ export function AdminRunDetail({
                     type="button"
                     data-manual-transition={targetStatus}
                     disabled={busyManualStatus !== null}
-                    onClick={() => void submitManualStatus(targetStatus)}
+                    onClick={() => {
+                      if (targetStatus === "CANCELLED" || targetStatus === "SHIPPED") {
+                        setPendingManualConfirm(targetStatus);
+                      } else {
+                        void submitManualStatus(targetStatus);
+                      }
+                    }}
                     className={
                       targetStatus === "CANCELLED"
                         ? "rounded-md border border-[#F0C8CA] bg-[#FFFFFF] px-3 py-2 text-xs font-medium text-[#9F2F2D] transition-colors hover:bg-[#FDEBEC] disabled:opacity-50"
@@ -557,6 +573,46 @@ export function AdminRunDetail({
                   </button>
                 ))}
               </div>
+
+              {pendingManualConfirm && manualTargets.includes(pendingManualConfirm) ? (
+                <div
+                  data-confirm-manual-transition={pendingManualConfirm}
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-3.5 py-2.5 text-xs ${
+                    pendingManualConfirm === "CANCELLED"
+                      ? "border-[#F0C8CA] bg-[#FDEBEC] text-[#9F2F2D]"
+                      : "border-[#CFE1CD] bg-[#EDF3EC] text-[#2E5A32]"
+                  }`}
+                >
+                  <span>
+                    {pendingManualConfirm === "CANCELLED"
+                      ? "Отменить пакет? Привязанные обращения портала будут отвязаны от очереди."
+                      : "Отметить пакет сделанным? Привязанные обращения закроются и отправят уведомления подписчикам."}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busyManualStatus !== null}
+                      onClick={() => void submitManualStatus(pendingManualConfirm)}
+                      className={`rounded-md px-3 py-1.5 font-medium text-[#FFFFFF] disabled:opacity-50 ${
+                        pendingManualConfirm === "CANCELLED"
+                          ? "bg-[#9F2F2D] hover:bg-[#7F2321]"
+                          : "bg-[#2E5A32] hover:bg-[#234526]"
+                      }`}
+                    >
+                      {pendingManualConfirm === "CANCELLED"
+                        ? "Подтвердить отмену пакета"
+                        : "Подтвердить выкат (Сделано)"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPendingManualConfirm(null)}
+                      className="rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-1.5 text-[#6B6862]"
+                    >
+                      Отмена
+                    </button>
+                  </div>
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>

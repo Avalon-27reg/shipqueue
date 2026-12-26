@@ -75,6 +75,46 @@ interface DraftStoragePayload {
   sourceVersion: string;
 }
 
+export function mergePortalDraftWithSaved(
+  current: DraftStoragePayload,
+  saved: Partial<DraftStoragePayload> | null,
+  options: {
+    explicitType?: boolean;
+    explicitFrom?: boolean;
+    explicitVersion?: boolean;
+  } = {}
+): DraftStoragePayload {
+  if (!saved) return current;
+  return {
+    kind:
+      !options.explicitType && (saved.kind === "bug" || saved.kind === "idea")
+        ? saved.kind
+        : current.kind,
+    title:
+      !current.title && typeof saved.title === "string" && saved.title.length > 0
+        ? saved.title
+        : current.title,
+    body:
+      !current.body && typeof saved.body === "string" && saved.body.length > 0
+        ? saved.body
+        : current.body,
+    severity:
+      saved.severity === "blocker" || saved.severity === "normal" || saved.severity === "minor"
+        ? saved.severity
+        : current.severity,
+    sourceScreen:
+      !options.explicitFrom && !current.sourceScreen && typeof saved.sourceScreen === "string"
+        ? saved.sourceScreen
+        : current.sourceScreen,
+    sourceVersion:
+      !options.explicitVersion &&
+      !current.sourceVersion &&
+      typeof saved.sourceVersion === "string"
+        ? saved.sourceVersion
+        : current.sourceVersion
+  };
+}
+
 function getDraftStorageKey(slug: string): string {
   return `sq_portal_draft_${slug}`;
 }
@@ -138,6 +178,8 @@ async function maybeCompressImageFile(file: File): Promise<File> {
     canvas.height = height;
     const ctx = canvas.getContext("2d");
     if (!ctx) return file;
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillRect(0, 0, width, height);
     ctx.drawImage(bitmap, 0, 0, width, height);
 
     const qualities = [0.85, 0.72, 0.58];
@@ -196,42 +238,43 @@ export function PortalSubmitModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [serverPiiKinds, setServerPiiKinds] = useState<PiiKind[]>([]);
+  const [draftHydrated, setDraftHydrated] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (!isOpen) return;
-    if (initialType) {
-      setKind(initialType);
+    if (!isOpen) {
+      setDraftHydrated(false);
+      return;
     }
     const saved = loadDraftFromSession(slug);
-    if (saved) {
-      if (!initialType && (saved.kind === "bug" || saved.kind === "idea")) {
-        setKind(saved.kind);
+    const merged = mergePortalDraftWithSaved(
+      {
+        kind: initialType ?? kind,
+        title: initialTitle || title,
+        body: initialBody || body,
+        severity,
+        sourceScreen: safeInitialFrom || sourceScreen,
+        sourceVersion: safeInitialVersion || sourceVersion
+      },
+      saved,
+      {
+        explicitType: Boolean(initialType),
+        explicitFrom: Boolean(safeInitialFrom),
+        explicitVersion: Boolean(safeInitialVersion)
       }
-      if (!initialTitle && typeof saved.title === "string" && saved.title.length > 0) {
-        setTitle(saved.title);
-      }
-      if (!initialBody && typeof saved.body === "string" && saved.body.length > 0) {
-        setBody(saved.body);
-      }
-      if (
-        saved.severity === "blocker" ||
-        saved.severity === "normal" ||
-        saved.severity === "minor"
-      ) {
-        setSeverity(saved.severity);
-      }
-      if (!safeInitialFrom && typeof saved.sourceScreen === "string") {
-        setSourceScreen(saved.sourceScreen);
-      }
-      if (!safeInitialVersion && typeof saved.sourceVersion === "string") {
-        setSourceVersion(saved.sourceVersion);
-      }
-    }
+    );
+    setKind(merged.kind);
+    setTitle(merged.title);
+    setBody(merged.body);
+    setSeverity(merged.severity);
+    setSourceScreen(merged.sourceScreen);
+    setSourceVersion(merged.sourceVersion);
+    setDraftHydrated(true);
+    // Hydrate once per modal open so saved sessionStorage drafts are never overwritten before load
   }, [isOpen, slug, initialType, initialTitle, initialBody, safeInitialFrom, safeInitialVersion]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || !draftHydrated) return;
     saveDraftToSession(slug, {
       kind,
       title,
@@ -240,7 +283,18 @@ export function PortalSubmitModal({
       sourceScreen,
       sourceVersion
     });
-  }, [isOpen, slug, kind, title, body, severity, sourceScreen, sourceVersion]);
+  }, [isOpen, draftHydrated, slug, kind, title, body, severity, sourceScreen, sourceVersion]);
+
+  useEffect(() => {
+    if (!isOpen || typeof window === "undefined") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isOpen, onClose]);
 
   const livePii = useMemo(() => {
     const t = detectPersonalData(title);
@@ -372,7 +426,9 @@ export function PortalSubmitModal({
       }
 
       if (!response.ok || !data.item) {
-        if (response.status === 415) {
+        if (response.status === 401) {
+          setError("Сессия портала истекла. Обновите страницу или войдите заново.");
+        } else if (response.status === 415) {
           setError("Неподдерживаемый формат изображения. Используйте PNG, JPEG или WebP.");
         } else if (response.status === 413) {
           setError("Превышен допустимый размер вложений (максимум 3 МБ на файл).");
