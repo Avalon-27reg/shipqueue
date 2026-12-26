@@ -70,9 +70,15 @@ node apps/runner/dist/cli.js project register \
 
 # Import an ordered package DAG (POST /api/cli/packages/import)
 node apps/runner/dist/cli.js import-packages packages/contracts/fixtures/packages-sample.json
+
+# Cancel a queued/draft package without an active run (unlinks any portal items)
+node apps/runner/dist/cli.js package cancel --project acme-app --key p1-feature
+
+# Mint a single-use 5-minute bridge ticket for a closed team_bridge portal
+node apps/runner/dist/cli.js portal mint-ticket --project acme-app --uid user_42 --role Manager --ttl 300
 ```
 
-Open `http://127.0.0.1:3200/admin` to monitor runs, provider quotas, staging screenshots, and release approvals.
+Open `http://127.0.0.1:3200/admin` to monitor runs, provider quotas, staging screenshots, portal triage, and release approvals.
 
 ## Multi-Model Router & Parallel Execution
 
@@ -127,6 +133,16 @@ The built-in `/admin` interface gives the project owner full operational visibil
   - **Durable global queue pause (`queue_paused`)**: Toggleable from the `/admin` header (`POST /api/admin/queue/pause`), CLI (`POST /api/cli/queue/pause`), or Telegram (`/pause [reason]` and `/resume`), halting new queue claims indefinitely without interrupting an already-running `SHIPPING` release.
   - **Telegram mobile commands**: `/status`, `/pending`, `/gates` (plus `/gates all`), `/pause`, `/resume`, `/cancel`, and `/help` (registered automatically via `setMyCommands`), plus targeted `AWAITING_OWNER_INPUT` replies and textual gate closures within Telegram's 64-byte callback limit.
 - **Incidents tab**: Live view of the Self-Improve incident queue (`open`, `fix_in_progress`, `ready_for_approval`, `applied`, `rolled_back`, `ignored`) with linked auto-fix packages and one-click ignore controls.
+- **Portal triage tab**: Create projects (`+ Project`), configure `queue_mode` (`runner` or `manual`), `portal_access_mode` (`disabled`, `public`, `team_bridge`), and `portal_auto_publish_cards`, issue or rotate one-time-visible `bridge_secret` keys, filter bug reports by severity (`blocker` / `normal` / `minor`), triage submissions (`approve_public`, `accept_private_bug`, `decline`, `mark_duplicate`, `link_to_package`, `promote_to_package`, `mark_item_shipped`), curate public roadmap cards, and monitor notification delivery and the `1 GiB` attachment storage budget.
+
+## Product Portal (`/p/[slug]`) & Menu Integration
+
+Every ShipQueue project — whether automated (`queue_mode = 'runner'`) or tracked manually (`queue_mode = 'manual'`) — can enable an editorial feedback portal and live delivery roadmap at `/p/<slug>`:
+
+- **Live queue (`Now / Next / Done / Paused`)**: Publishes owner-approved roadmap titles/summaries with deterministic queue positions (`priority_score DESC, created_at ASC, key ASC`), confirmed `shipped_at` dates, and neutral dependency badges while hiding internal `auto-incident-*` packages, `plan_path` values, and unpublished drafts.
+- **Ideas, voting & private bug reports**: Users submit ideas or bugs (with `blocker`/`normal`/`minor` severity and up to 3 structurally sanitized PNG/JPEG/WebP screenshots), upvote public ideas, and track their own submissions. Bugs default to `owner_only` visibility and `PiiGuard` prevents accidental submission of raw phone numbers, emails, SNILS, or passport numbers (with 1-click masking).
+- **Verified "Shipped" notifications**: Users can link Telegram notifications via a 30-minute one-time `/start sub_<token>` command in the **My submissions** tab; the runner daemon dispatches deduplicated "Shipped" notifications only after a confirmed release (`SHIPPED` + verified self-update).
+- **Drop-in menu integration**: Connect an **"Ideas & Bugs"** menu item from Next.js App Router, a static SPA, Python/Flask, or a Telegram bot using signed single-use `sq_ticket` tokens (`HMAC-SHA256`, `TTL <= 300s`). See [docs/portal-menu.md](./docs/portal-menu.md).
 
 ## Self-Improve Contour
 
@@ -151,9 +167,10 @@ pnpm check:oss-hygiene --full-history
 
 ## Documentation
 
+- [docs/portal-menu.md](./docs/portal-menu.md) — Canonical guide and 4 templates (Next.js App Router, static SPA, Python/Flask, Telegram bot) for wiring an "Ideas & Bugs" menu entry to `/p/[slug]`.
 - [docs/adapters.md](./docs/adapters.md) — AI agent adapters (`agy`, `opencode`, `codex`, `claude`), `provider_pools`, and trusted shell adapter (`SHIPQUEUE_OUTPUT`) contracts.
-- [docs/security.md](./docs/security.md) — Isolation boundaries, OS `sandbox_user`, `/admin` auth/CSRF/artifact hardening, and Self-Improve security controls.
-- [docs/schema-roadmap.md](./docs/schema-roadmap.md) — Incremental PostgreSQL schema evolution across waves.
+- [docs/security.md](./docs/security.md) — Isolation boundaries, OS `sandbox_user`, `/admin` auth/CSRF/artifact hardening, Self-Improve controls, and `/p/[slug]` portal security.
+- [docs/schema-roadmap.md](./docs/schema-roadmap.md) — Incremental PostgreSQL schema evolution across waves (including Wave 2 migration `0007`).
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — TDD workflow, isolated DB tests, floor-guard, OSS hygiene, and PR guidelines.
 - [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) — Dependency license policy and third-party attributions.
 - [shipqueue.config.example.yaml](./shipqueue.config.example.yaml) — Annotated trusted runner configuration template (keep real configs outside git with `0600` permissions).
