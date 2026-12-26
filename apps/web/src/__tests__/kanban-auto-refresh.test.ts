@@ -27,9 +27,14 @@ import {
   type BroadcastChannelLike,
   type LiveSyncState
 } from "../lib/live-refresh";
-import { AdminDashboardClient } from "../app/admin/admin-dashboard-client";
+import {
+  AdminDashboardClient,
+  buildAutoShipPolicySyncKey
+} from "../app/admin/admin-dashboard-client";
 import { AdminPortalTab, type AdminPortalTriageItemDto } from "../app/admin/admin-portal-tab";
 import { PortalClient } from "../app/p/[slug]/portal-client";
+import fs from "node:fs";
+import path from "node:path";
 
 const SAMPLE_PROJECT_ID = "11111111-1111-4111-8111-111111111111";
 const SAMPLE_PKG_ID = "22222222-2222-4222-8222-222222222222";
@@ -682,5 +687,64 @@ describe("Live Kanban & Main Page Auto-Refresh", () => {
     expect(shippedHtml).toContain('data-shipped-card-key="portal-idea-2"');
     expect(shippedHtml).toContain("PROD");
     expect(shippedHtml).not.toContain("Нужно твоё решение сейчас");
+  });
+
+  it("8. live overview refreshes do not reset Auto-Ship edit drafts or re-trigger non-silent AdminPortalTab fetches on unchanged project identity", () => {
+    // 1) Auto-Ship sync key must remain identical across cloned overview snapshots when policy values are unchanged
+    const key1 = buildAutoShipPolicySyncKey(SAMPLE_PROJECT_ID, {
+      mode: "auto_ship_patterns",
+      package_patterns: ["portal-*", "fix-*"],
+      auto_approve_expand_migrations: true
+    });
+    const key2 = buildAutoShipPolicySyncKey(SAMPLE_PROJECT_ID, {
+      mode: "auto_ship_patterns",
+      package_patterns: ["portal-*", "fix-*"],
+      auto_approve_expand_migrations: true
+    });
+    expect(key1).toBe(key2);
+
+    // Key MUST change if project switches or any policy field actually changes
+    expect(
+      buildAutoShipPolicySyncKey("99999999-9999-4999-8999-999999999999", {
+        mode: "auto_ship_patterns",
+        package_patterns: ["portal-*", "fix-*"],
+        auto_approve_expand_migrations: true
+      })
+    ).not.toBe(key1);
+    expect(
+      buildAutoShipPolicySyncKey(SAMPLE_PROJECT_ID, {
+        mode: "manual",
+        package_patterns: ["portal-*", "fix-*"],
+        auto_approve_expand_migrations: true
+      })
+    ).not.toBe(key1);
+    expect(
+      buildAutoShipPolicySyncKey(SAMPLE_PROJECT_ID, {
+        mode: "auto_ship_patterns",
+        package_patterns: ["portal-*"],
+        auto_approve_expand_migrations: true
+      })
+    ).not.toBe(key1);
+
+    // 2) Settings tab renders live sync indicator and Auto-Ship settings section cleanly
+    const settingsHtml = renderToStaticMarkup(
+      React.createElement(AdminDashboardClient, {
+        initialOverview: makeSampleOverview(),
+        initialCsrfToken: "csrf-settings-live",
+        initialTab: "settings"
+      })
+    );
+    expect(settingsHtml).toContain('data-settings-infra-view="true"');
+    expect(settingsHtml).toContain('data-live-sync-indicator="true"');
+
+    // 3) AdminPortalTab fetch callbacks must key on selectedProjectId (primitive), never on the volatile selectedProject object reference
+    const portalTabSrc = fs.readFileSync(
+      path.resolve(process.cwd(), "src/app/admin/admin-portal-tab.tsx"),
+      "utf8"
+    );
+    expect(portalTabSrc).not.toMatch(/\[\s*selectedProject\s*,\s*onAuthExpired\s*\]/);
+    expect(portalTabSrc).not.toMatch(
+      /\[\s*scopeAllProjects\s*,\s*selectedProject\s*,\s*statusFilter/
+    );
   });
 });

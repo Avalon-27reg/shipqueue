@@ -65,6 +65,18 @@ function resolveRunFreeTextAction(
   return "resume";
 }
 
+export function buildAutoShipPolicySyncKey(
+  projectId: string | null | undefined,
+  policy: ProjectAutoShipPolicy | null | undefined
+): string {
+  return JSON.stringify({
+    projectId: projectId ?? null,
+    mode: policy?.mode ?? "manual",
+    package_patterns: policy?.package_patterns ?? [],
+    auto_approve_expand_migrations: Boolean(policy?.auto_approve_expand_migrations)
+  });
+}
+
 export function AdminDashboardClient({
   initialOverview,
   initialCsrfToken,
@@ -341,14 +353,27 @@ export function AdminDashboardClient({
     [overview.projects, selectedProjectId]
   );
 
+  const selectedProjectPolicyMode: AutoShipPolicyMode =
+    selectedProject?.auto_ship_policy?.mode ?? "manual";
+  const selectedProjectPolicyPatternsJson = JSON.stringify(
+    selectedProject?.auto_ship_policy?.package_patterns ?? []
+  );
+  const selectedProjectPolicyExpand = Boolean(
+    selectedProject?.auto_ship_policy?.auto_approve_expand_migrations
+  );
+
   const selectedProjectPolicy: ProjectAutoShipPolicy = useMemo(
-    () =>
-      selectedProject?.auto_ship_policy ?? {
-        mode: "manual",
-        package_patterns: [],
-        auto_approve_expand_migrations: false
-      },
-    [selectedProject]
+    () => ({
+      mode: selectedProjectPolicyMode,
+      package_patterns: JSON.parse(selectedProjectPolicyPatternsJson) as string[],
+      auto_approve_expand_migrations: selectedProjectPolicyExpand
+    }),
+    [selectedProjectPolicyMode, selectedProjectPolicyPatternsJson, selectedProjectPolicyExpand]
+  );
+
+  const autoShipPolicySyncKey = buildAutoShipPolicySyncKey(
+    selectedProject?.id,
+    selectedProjectPolicy
   );
 
   useEffect(() => {
@@ -356,7 +381,7 @@ export function AdminDashboardClient({
     setAutoShipModeDraft(selectedProjectPolicy.mode);
     setAutoShipPatternsDraft(selectedProjectPolicy.package_patterns.join(", "));
     setAutoShipExpandDraft(selectedProjectPolicy.auto_approve_expand_migrations);
-  }, [selectedProject?.id, selectedProjectPolicy]);
+  }, [autoShipPolicySyncKey, selectedProjectPolicy]);
 
   useEffect(() => {
     if (!selectedProject) {

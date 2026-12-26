@@ -299,15 +299,17 @@ export function AdminPortalTab({
     selectedProject?.portal_tagline
   ]);
 
+  const selectedProjectIdResolved = selectedProject?.id ?? null;
+
   const configReqSeqRef = useRef<number>(0);
   const itemsReqSeqRef = useRef<number>(0);
 
   const fetchProjectConfig = useCallback(
     async (options?: { signal?: AbortSignal }): Promise<boolean> => {
-      if (!selectedProject) return true;
+      if (!selectedProjectIdResolved) return true;
       const reqSeq = ++configReqSeqRef.current;
       const result = await fetchLiveJson<AdminPortalProjectConfigDto>(
-        `/api/admin/projects/${encodeURIComponent(selectedProject.id)}/portal`,
+        `/api/admin/projects/${encodeURIComponent(selectedProjectIdResolved)}/portal`,
         { signal: options?.signal }
       );
       if (!result.ok) {
@@ -325,7 +327,7 @@ export function AdminPortalTab({
       }
       return true;
     },
-    [selectedProject, onAuthExpired]
+    [selectedProjectIdResolved, onAuthExpired]
   );
 
   const fetchPortalItems = useCallback(
@@ -336,8 +338,8 @@ export function AdminPortalTab({
       }
       try {
         const qs = new URLSearchParams();
-        if (!scopeAllProjects && selectedProject) {
-          qs.set("project_id", selectedProject.id);
+        if (!scopeAllProjects && selectedProjectIdResolved) {
+          qs.set("project_id", selectedProjectIdResolved);
         }
         if (statusFilter !== "all") qs.set("status", statusFilter);
         if (kindFilter !== "all") qs.set("kind", kindFilter);
@@ -368,8 +370,8 @@ export function AdminPortalTab({
           setMergeCandidates(nextItems);
         } else {
           const candQs = new URLSearchParams();
-          if (!scopeAllProjects && selectedProject) {
-            candQs.set("project_id", selectedProject.id);
+          if (!scopeAllProjects && selectedProjectIdResolved) {
+            candQs.set("project_id", selectedProjectIdResolved);
           }
           const candResult = await fetchLiveJson<{ items?: AdminPortalTriageItemDto[] }>(
             `/api/admin/portal/items?${candQs.toString()}`,
@@ -390,7 +392,14 @@ export function AdminPortalTab({
         }
       }
     },
-    [scopeAllProjects, selectedProject, statusFilter, kindFilter, severityFilter, onAuthExpired]
+    [
+      scopeAllProjects,
+      selectedProjectIdResolved,
+      statusFilter,
+      kindFilter,
+      severityFilter,
+      onAuthExpired
+    ]
   );
 
   useEffect(() => {
