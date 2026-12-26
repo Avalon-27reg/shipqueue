@@ -163,6 +163,8 @@ function sanitizePng(input: Uint8Array): SanitizeImageResult {
         return { ok: false, code: "CORRUPT_IMAGE", error: "Invalid PNG dimensions" };
       }
       sawIhdr = true;
+    } else if (chunkType === "IHDR") {
+      return { ok: false, code: "CORRUPT_IMAGE", error: "Duplicate PNG IHDR chunk" };
     }
 
     if (chunkType === "IDAT") {
@@ -306,6 +308,9 @@ function sanitizeJpeg(input: Uint8Array): SanitizeImageResult {
 
     if (marker === 0xda) {
       // SOS (Start of Scan) - supports both baseline and multi-scan progressive JPEGs
+      if (!sawSof) {
+        return { ok: false, code: "CORRUPT_IMAGE", error: "JPEG SOS encountered before SOF" };
+      }
       if (segLen < 6) {
         return { ok: false, code: "CORRUPT_IMAGE", error: "Invalid JPEG SOS header length" };
       }
@@ -512,6 +517,7 @@ function sanitizeWebp(input: Uint8Array): SanitizeImageResult {
   const riffEnd = 8 + declaredRiffSize;
   let strippedMetadata = riffEnd < input.length;
   let offset = 12;
+  let sawVp8x = false;
   let hasImageData = false;
   const keptChunks: Array<{ fourcc: string; payload: Uint8Array }> = [];
 
@@ -534,6 +540,10 @@ function sanitizeWebp(input: Uint8Array): SanitizeImageResult {
       let payloadCopy: Uint8Array = new Uint8Array(input.subarray(payloadStart, payloadEnd));
 
       if (fourcc === "VP8X") {
+        if (sawVp8x || keptChunks.length > 0) {
+          return { ok: false, code: "CORRUPT_IMAGE", error: "Duplicate or misplaced WebP VP8X chunk" };
+        }
+        sawVp8x = true;
         if (payloadCopy.length !== 10) {
           return { ok: false, code: "CORRUPT_IMAGE", error: "WebP VP8X chunk must be 10 bytes" };
         }

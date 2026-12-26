@@ -404,11 +404,12 @@ describe("PiiGuard: detectPersonalData & maskPersonalData", () => {
     expect(phoneMasked.masked).toBe("Позвоните клиенту [ТЕЛЕФОН СКРЫТ] срочно");
 
     const altPhones = maskPersonalData(
-      "Тел: 8 (912) 345-67-89, 8 (495) 123-45-67, +7 (812) 555-01-99, 89991112233 и +1-555-234-5678"
+      "Тел: 8 (912) 345-67-89, 8 (495) 123-45-67, 8-900-123-4567, +7 (812) 555-01-99, 89991112233 и +1-555-234-5678"
     );
     expect(altPhones.hasPii).toBe(true);
     expect(altPhones.masked).not.toContain("912");
     expect(altPhones.masked).not.toContain("495");
+    expect(altPhones.masked).not.toContain("123-4567");
     expect(altPhones.masked).not.toContain("812");
     expect(altPhones.masked).not.toContain("89991112233");
     expect(altPhones.masked).not.toContain("555-234-5678");
@@ -734,6 +735,38 @@ describe("sanitizeImageBuffer: structural allowlist sanitizer for PNG, JPEG, Web
     const corruptWebpRes = sanitizeImageBuffer(corruptWebp);
     expect(corruptWebpRes.ok).toBe(false);
     if (!corruptWebpRes.ok) expect(corruptWebpRes.code).toBe("CORRUPT_IMAGE");
+
+    // Duplicate PNG IHDR chunk must be rejected
+    const dupIhdrData = Buffer.alloc(13);
+    dupIhdrData.writeUInt32BE(1, 0);
+    dupIhdrData.writeUInt32BE(1, 4);
+    dupIhdrData[8] = 8;
+    dupIhdrData[9] = 2;
+    const dupIhdrPng = buildSyntheticPng([{ type: "IHDR", data: dupIhdrData }]);
+    const dupIhdrRes = sanitizeImageBuffer(dupIhdrPng);
+    expect(dupIhdrRes.ok).toBe(false);
+    if (!dupIhdrRes.ok) expect(dupIhdrRes.code).toBe("CORRUPT_IMAGE");
+
+    // JPEG with SOS before SOF must be rejected
+    const sosBeforeSofJpeg = Buffer.concat([
+      Buffer.from([0xff, 0xd8]),
+      makeJpegSegment(0xda, Buffer.from([0x01, 0x01, 0x00, 0x00, 0x00, 0x00])),
+      Buffer.from([0x12, 0x34, 0xff, 0xd9])
+    ]);
+    const sosBeforeSofRes = sanitizeImageBuffer(sosBeforeSofJpeg);
+    expect(sosBeforeSofRes.ok).toBe(false);
+    if (!sosBeforeSofRes.ok) expect(sosBeforeSofRes.code).toBe("CORRUPT_IMAGE");
+
+    // Duplicate WebP VP8X chunk must be rejected
+    const validVp8x = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    const dupVp8xWebp = buildSyntheticWebp([
+      { fourcc: "VP8X", payload: validVp8x },
+      { fourcc: "VP8X", payload: validVp8x },
+      { fourcc: "VP8L", payload: Buffer.from([0x2f, 0x00, 0x00, 0x00, 0x00]) }
+    ]);
+    const dupVp8xRes = sanitizeImageBuffer(dupVp8xWebp);
+    expect(dupVp8xRes.ok).toBe(false);
+    if (!dupVp8xRes.ok) expect(dupVp8xRes.code).toBe("CORRUPT_IMAGE");
   });
 });
 

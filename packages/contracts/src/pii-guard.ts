@@ -35,7 +35,7 @@ const PHONE_INTL_RE =
 
 // Russian national phone starting with 7 or 8 with formatting separators or parens (11 digits)
 const PHONE_RU_FORMATTED_RE =
-  /(?<![A-Za-z0-9_+-])[78](?:[\s.-]+\(?\d{3}\)?[\s.-]+\d{3}[\s.-]+\d{2}[\s.-]+\d{2}|\s*\(\d{3}\)\s*\d{3}[\s.-]?\d{2}[\s.-]?\d{2})(?![A-Za-z0-9_])/g;
+  /(?<![A-Za-z0-9_+-])[78](?:[\s.-]+\(?\d{3}\)?[\s.-]+\d{3}[\s.-]+\d{2}[\s.-]?\d{2}|\s*\(\d{3}\)\s*\d{3}[\s.-]?\d{2}[\s.-]?\d{2})(?![A-Za-z0-9_])/g;
 
 // Bare 11-digit Russian mobile number (79XXXXXXXXX / 89XXXXXXXXX), isolated from hex/long numeric tokens.
 // Intentionally limited to mobile prefixes (79.../89...) when unformatted so bare 11-digit order/reference

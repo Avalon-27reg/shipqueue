@@ -3,6 +3,7 @@ import { eq, sql } from "drizzle-orm";
 import {
   appendRunEventTx,
   completePortalItemsOnPackageShipTx,
+  completeShipTransaction,
   createDbClient,
   getTestDatabaseUrl,
   nextPortalItemNumberTx,
@@ -16,6 +17,7 @@ import {
   projectPortalSecrets,
   projects,
   runs,
+  systemState,
   unlinkPortalItemsOnPackageCancelTx
 } from "../index.js";
 
@@ -463,5 +465,110 @@ describe("Wave 2 Phase 1 DB schema, constraints, FOR NO KEY UPDATE, and portal t
     expect(restoredPub?.moderationStatus).toBe("approved_public");
     expect(restoredPriv?.linkedPackageId).toBeNull();
     expect(restoredPriv?.moderationStatus).toBe("owner_only_accepted");
+  });
+
+  it("completeShipTransaction sets shipped_at and completes portal items on normal ship, but defers both when pendingSelfUpdate is set", async () => {
+    const project = await createProjectFixture("complete-ship-portal");
+    const pkgNormal = await createPackageFixture(project.id, "PKG-SHIP-NORM");
+    const pkgSelfUpd = await createPackageFixture(project.id, "PKG-SHIP-SELF");
+
+    const [runNormal] = await db
+      .insert(runs)
+      .values({ packageId: pkgNormal.id, projectId: project.id, status: "SHIPPING" })
+      .returning();
+    const [itemNormal] = await db
+      .insert(portalItems)
+      .values({
+        projectId: project.id,
+        publicNumber: 1,
+        kind: "idea",
+        title: "Normal ship idea",
+        body: "Should ship immediately",
+        visibility: "public",
+        moderationStatus: "linked_to_queue",
+        linkedPackageId: pkgNormal.id,
+        authorVoterHash: "voter-ship-norm"
+      })
+      .returning();
+
+    await completeShipTransaction(db, {
+      runId: runNormal!.id,
+      projectId: project.id,
+      packageId: pkgNormal.id
+    });
+
+    const [pkgNormalAfter] = await db
+      .select()
+      .from(packages)
+      .where(eq(packages.id, pkgNormal.id));
+    const [itemNormalAfter] = await db
+      .select()
+      .from(portalItems)
+      .where(eq(portalItems.id, itemNormal!.id));
+    expect(pkgNormalAfter?.status).toBe("SHIPPED");
+    expect(pkgNormalAfter?.shippedAt).not.toBeNull();
+    expect(itemNormalAfter?.moderationStatus).toBe("shipped");
+
+    // Now test pendingSelfUpdate deferral (save/restore any pre-existing system_state row)
+    const [prevState] = await db
+      .select()
+      .from(systemState)
+      .where(eq(systemState.key, "pending_self_update"));
+
+    try {
+      const [runSelf] = await db
+        .insert(runs)
+        .values({ packageId: pkgSelfUpd.id, projectId: project.id, status: "SHIPPING" })
+        .returning();
+      const [itemSelf] = await db
+        .insert(portalItems)
+        .values({
+          projectId: project.id,
+          publicNumber: 2,
+          kind: "bug",
+          title: "Self-update deferred bug",
+          body: "Must stay linked_to_queue until verified",
+          visibility: "owner_only",
+          moderationStatus: "linked_to_queue",
+          linkedPackageId: pkgSelfUpd.id,
+          authorVoterHash: "voter-ship-self"
+        })
+        .returning();
+
+      await completeShipTransaction(db, {
+        runId: runSelf!.id,
+        projectId: project.id,
+        packageId: pkgSelfUpd.id,
+        pendingSelfUpdate: {
+          prev_sha: "a".repeat(40),
+          new_sha: "b".repeat(40),
+          release_dir: "/tmp/release-b"
+        }
+      });
+
+      const [pkgSelfAfter] = await db
+        .select()
+        .from(packages)
+        .where(eq(packages.id, pkgSelfUpd.id));
+      const [itemSelfAfter] = await db
+        .select()
+        .from(portalItems)
+        .where(eq(portalItems.id, itemSelf!.id));
+      expect(pkgSelfAfter?.status).toBe("SHIPPED");
+      expect(pkgSelfAfter?.shippedAt).toBeNull();
+      expect(itemSelfAfter?.moderationStatus).toBe("linked_to_queue");
+    } finally {
+      if (prevState) {
+        await db
+          .insert(systemState)
+          .values(prevState)
+          .onConflictDoUpdate({
+            target: systemState.key,
+            set: { valueJson: prevState.valueJson, updatedAt: prevState.updatedAt }
+          });
+      } else {
+        await db.delete(systemState).where(eq(systemState.key, "pending_self_update"));
+      }
+    }
   });
 });
