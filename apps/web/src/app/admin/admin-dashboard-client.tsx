@@ -93,6 +93,7 @@ export function AdminDashboardClient({
   const [busyMovePackageId, setBusyMovePackageId] = useState<string | null>(null);
   const [editingSummaryPkgId, setEditingSummaryPkgId] = useState<string | null>(null);
   const [summaryDraft, setSummaryDraft] = useState<string>("");
+  const [backlogInitialFilter, setBacklogInitialFilter] = useState<"all" | "shipped">("all");
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerInfo, setBannerInfo] = useState<string | null>(null);
   const [editingAutoShip, setEditingAutoShip] = useState(false);
@@ -227,7 +228,13 @@ export function AdminDashboardClient({
     return () => clearInterval(tick);
   }, [overview.active_runs.length]);
 
-  const { top10: top10Cards, backlog: backlogCards } = useMemo(
+  const {
+    top10: top10Cards,
+    backlog: backlogCards,
+    recentShipped: recentShippedCards,
+    allShipped: allShippedCards,
+    totalShippedCount
+  } = useMemo(
     () => partitionPlansForBoard(overview.projects, projectFilterId),
     [overview.projects, projectFilterId]
   );
@@ -1569,13 +1576,19 @@ export function AdminDashboardClient({
             {/* MAIN FIRST SCREEN: KANBAN TOP-10 (or separate Backlog Tab) */}
             {activeTab === "backlog" ? (
               <BacklogPlansView
+                key={backlogInitialFilter}
                 backlogCards={backlogCards}
+                allShippedCards={allShippedCards}
+                initialFilterMode={backlogInitialFilter}
                 top10Count={top10Cards.length}
                 busyMovePackageId={busyMovePackageId}
                 onSelectCard={(projId, pkgId) => selectCardAndScroll(projId, pkgId)}
                 onPromoteToTop10={(pkgId, mode) => handleReorderPosition(pkgId, mode)}
                 onMoveColumn={handleMoveColumn}
-                onBackToKanban={() => setActiveTab("board")}
+                onBackToKanban={() => {
+                  setBacklogInitialFilter("all");
+                  setActiveTab("board");
+                }}
               />
             ) : (
               <section
@@ -1646,6 +1659,8 @@ export function AdminDashboardClient({
 
                 <Top10KanbanView
                   cards={top10Cards}
+                  recentShippedCards={recentShippedCards}
+                  totalShippedCount={totalShippedCount}
                   backlogCount={backlogCards.length}
                   showProjectBadge={overview.projects.length > 1 && projectFilterId === "all"}
                   selectedPackageId={selectedPackage?.id ?? null}
@@ -1655,7 +1670,14 @@ export function AdminDashboardClient({
                   onReorderPosition={handleReorderPosition}
                   onReorderList={handleReorderList}
                   onMoveColumn={handleMoveColumn}
-                  onOpenBacklogTab={() => setActiveTab("backlog")}
+                  onOpenBacklogTab={() => {
+                    setBacklogInitialFilter("all");
+                    setActiveTab("backlog");
+                  }}
+                  onOpenShippedArchive={() => {
+                    setBacklogInitialFilter("shipped");
+                    setActiveTab("backlog");
+                  }}
                 />
               </section>
             )}

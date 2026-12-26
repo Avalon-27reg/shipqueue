@@ -319,6 +319,39 @@ describe("Top-10 Kanban, plan outcome summaries, preserve_existing_priority & mo
     expect(backlogHtml).toContain("plan-11");
     expect(backlogHtml).toContain("готовый модуль самообслуживания №11");
     expect(backlogHtml).toContain("В Топ-10");
+
+    // 7. Even when 12+ active plans remain in the queue, SHIPPED plans still appear in the "В проде" column on the main Kanban board!
+    const shippedProj = {
+      ...ourProj,
+      packages: [
+        ...ourProj.packages,
+        ...Array.from({ length: 6 }, (_, idx) => ({
+          ...ourProj.packages[0]!,
+          id: crypto.randomUUID(),
+          key: `shipped-rel-${idx + 1}`,
+          title: `Выкаченный релиз №${idx + 1}`,
+          status: "SHIPPED" as const,
+          shipped_at: new Date(Date.now() - idx * 60_000).toISOString(),
+          latest_run: null
+        }))
+      ]
+    };
+    const withShippedHtml = renderToStaticMarkup(
+      React.createElement(AdminDashboardClient, {
+        initialOverview: {
+          ...scopedOverview,
+          projects: [shippedProj]
+        },
+        initialCsrfToken: csrfToken
+      })
+    );
+    // Active Top-10 stays capped at 10 cards, while "В проде" column shows the 5 most recent SHIPPED releases + total count 6
+    const activeTop10Matches = withShippedHtml.match(/data-kanban-card-key="/g) ?? [];
+    expect(activeTop10Matches).toHaveLength(10);
+    const shippedColMatches = withShippedHtml.match(/data-shipped-card-key="/g) ?? [];
+    expect(shippedColMatches).toHaveLength(5);
+    expect(withShippedHtml).toContain('data-shipped-card-key="shipped-rel-1"');
+    expect(withShippedHtml).toContain("Все в проде (6)");
   });
 
   it("preserves package_dependencies on preserve_existing_priority re-import, hides paused package gates from urgent block, and renders free-text answer inputs on every urgent question", async () => {

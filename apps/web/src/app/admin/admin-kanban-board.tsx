@@ -19,6 +19,7 @@ import {
 } from "./admin-format";
 
 export const TOP_KANBAN_LIMIT = 10;
+export const RECENT_SHIPPED_KANBAN_LIMIT = 5;
 
 const LIVE_WORKING_STATUSES = new Set<PackageRunStatus>([
   "AUDITING",
@@ -50,12 +51,6 @@ export interface FlattenedBoardCard {
   autoShipCovered: boolean;
 }
 
-function statusGroupRank(status: PackageRunStatus): number {
-  if (status === "CANCELLED") return 3;
-  if (status === "SHIPPED") return 2;
-  return 1;
-}
-
 export function resolvePlanOutcomeText(pkg: AdminPackageItemDto): string {
   const explicit = pkg.outcome_summary?.trim();
   if (explicit) return explicit;
@@ -77,12 +72,30 @@ export function formatLiveElapsed(updatedAtIso: string, nowMs: number): string {
   return `${hrs} ч ${remMin} м`;
 }
 
+function resolveShippedTimestampMs(pkg: AdminPackageItemDto): number {
+  const candidates = [
+    pkg.shipped_at,
+    pkg.latest_run?.updated_at,
+    pkg.updated_at,
+    pkg.created_at
+  ];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const parsed = Date.parse(raw);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  return 0;
+}
+
 export function partitionPlansForBoard(
   projects: readonly AdminProjectOverviewDto[],
   projectFilterId: string
 ): {
   top10: FlattenedBoardCard[];
   backlog: FlattenedBoardCard[];
+  recentShipped: FlattenedBoardCard[];
+  allShipped: FlattenedBoardCard[];
+  totalShippedCount: number;
 } {
   const sourceProjects =
     projectFilterId === "all"
@@ -114,27 +127,45 @@ export function partitionPlansForBoard(
     }
   }
 
-  allCards.sort((a, b) => {
-    const groupDiff = statusGroupRank(a.effectiveStatus) - statusGroupRank(b.effectiveStatus);
-    if (groupDiff !== 0) return groupDiff;
-    if (b.pkg.priority_score !== a.pkg.priority_score) {
-      return b.pkg.priority_score - a.pkg.priority_score;
-    }
-    if (a.isLiveWorking !== b.isLiveWorking) {
-      return a.isLiveWorking ? -1 : 1;
-    }
-    const createdDiff = Date.parse(a.pkg.created_at) - Date.parse(b.pkg.created_at);
-    if (!Number.isNaN(createdDiff) && createdDiff !== 0) return createdDiff;
-    return a.pkg.key.localeCompare(b.pkg.key);
-  });
+  const activeNonShipped = allCards
+    .filter((c) => c.effectiveStatus !== "SHIPPED" && c.effectiveStatus !== "CANCELLED")
+    .sort((a, b) => {
+      if (b.pkg.priority_score !== a.pkg.priority_score) {
+        return b.pkg.priority_score - a.pkg.priority_score;
+      }
+      if (a.isLiveWorking !== b.isLiveWorking) {
+        return a.isLiveWorking ? -1 : 1;
+      }
+      const createdDiff = Date.parse(a.pkg.created_at) - Date.parse(b.pkg.created_at);
+      if (!Number.isNaN(createdDiff) && createdDiff !== 0) return createdDiff;
+      return a.pkg.key.localeCompare(b.pkg.key);
+    });
 
-  const nonCancelled = allCards.filter((c) => c.effectiveStatus !== "CANCELLED");
+  const allShipped = allCards
+    .filter((c) => c.effectiveStatus === "SHIPPED")
+    .sort((a, b) => {
+      const timeDiff = resolveShippedTimestampMs(b.pkg) - resolveShippedTimestampMs(a.pkg);
+      if (timeDiff !== 0) return timeDiff;
+      return a.pkg.key.localeCompare(b.pkg.key);
+    });
+
   const cancelled = allCards.filter((c) => c.effectiveStatus === "CANCELLED");
 
-  const top10 = nonCancelled.slice(0, TOP_KANBAN_LIMIT);
-  const backlog = [...nonCancelled.slice(TOP_KANBAN_LIMIT), ...cancelled];
+  const top10 = activeNonShipped.slice(0, TOP_KANBAN_LIMIT);
+  const recentShipped = allShipped.slice(0, RECENT_SHIPPED_KANBAN_LIMIT);
+  const backlog = [
+    ...activeNonShipped.slice(TOP_KANBAN_LIMIT),
+    ...allShipped.slice(RECENT_SHIPPED_KANBAN_LIMIT),
+    ...cancelled
+  ];
 
-  return { top10, backlog };
+  return {
+    top10,
+    backlog,
+    recentShipped,
+    allShipped,
+    totalShippedCount: allShipped.length
+  };
 }
 
 export function LiveConveyorBanner({
@@ -226,6 +257,8 @@ export function LiveConveyorBanner({
 
 interface Top10KanbanViewProps {
   cards: readonly FlattenedBoardCard[];
+  recentShippedCards?: readonly FlattenedBoardCard[];
+  totalShippedCount?: number;
   backlogCount: number;
   showProjectBadge: boolean;
   selectedPackageId: string | null;
@@ -239,10 +272,13 @@ interface Top10KanbanViewProps {
   onReorderList: (draggedPackageId: string, orderedIds: string[]) => Promise<void>;
   onMoveColumn: (packageId: string, targetColumn: KanbanColumnId) => Promise<void>;
   onOpenBacklogTab: () => void;
+  onOpenShippedArchive?: () => void;
 }
 
 export function Top10KanbanView({
   cards,
+  recentShippedCards,
+  totalShippedCount,
   backlogCount,
   showProjectBadge,
   selectedPackageId,
@@ -252,7 +288,8 @@ export function Top10KanbanView({
   onReorderPosition,
   onReorderList,
   onMoveColumn,
-  onOpenBacklogTab
+  onOpenBacklogTab,
+  onOpenShippedArchive
 }: Top10KanbanViewProps) {
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverColId, setDragOverColId] = useState<string | null>(null);
@@ -330,7 +367,7 @@ export function Top10KanbanView({
         ) : null}
       </div>
 
-      {cards.length === 0 ? (
+      {cards.length === 0 && (recentShippedCards?.length ?? 0) === 0 ? (
         <div className="rounded-xl border border-dashed border-[#CFC9E2] bg-[#F8F7FC] py-10 text-center text-sm text-[#5C5773]">
           На главной доске пока нет активных планов
         </div>
@@ -338,7 +375,13 @@ export function Top10KanbanView({
         <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
           {KANBAN_COLUMNS.map((col) => {
             const colId = col.id as KanbanColumnId;
-            const colCards = cards.filter((c) => col.statuses.includes(c.effectiveStatus));
+            const isShippedCol = col.id === "shipped";
+            const colCards = isShippedCol
+              ? recentShippedCards ?? cards.filter((c) => col.statuses.includes(c.effectiveStatus))
+              : cards.filter((c) => col.statuses.includes(c.effectiveStatus));
+            const columnBadgeCount = isShippedCol
+              ? totalShippedCount ?? colCards.length
+              : colCards.length;
             const isDropTarget = dragOverColId === col.id;
 
             return (
@@ -366,24 +409,27 @@ export function Top10KanbanView({
                   <h3 className="text-xs font-semibold text-[#171522]">{col.label}</h3>
                   <span
                     className={`font-mono-tabular rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
-                      colCards.length > 0
-                        ? "bg-[#EBE1FF] text-[#5B1BC4]"
-                        : "bg-[#FFFFFF] text-[#87829E]"
+                      isShippedCol && columnBadgeCount > 0
+                        ? "bg-[#EDF3EC] text-[#2E5A32]"
+                        : columnBadgeCount > 0
+                          ? "bg-[#EBE1FF] text-[#5B1BC4]"
+                          : "bg-[#FFFFFF] text-[#87829E]"
                     }`}
                   >
-                    {colCards.length}
+                    {columnBadgeCount}
                   </span>
                 </div>
 
                 <div className="mt-2.5 flex-1 space-y-2.5">
                   {colCards.length === 0 ? (
                     <div className="flex h-20 items-center justify-center rounded-xl border border-dashed border-[#E5E1F0] px-2 text-center text-[11px] text-[#87829E]">
-                      Перетащите карточку сюда
+                      {isShippedCol ? "Пока нет выкаченных планов" : "Перетащите карточку сюда"}
                     </div>
                   ) : (
                     colCards.map((card) => {
                       const { pkg, project, effectiveStatus, isLiveWorking, autoShipCovered } = card;
-                      const rank = rankByPkgId.get(pkg.id) ?? 1;
+                      const rank = rankByPkgId.get(pkg.id);
+                      const isShippedCard = effectiveStatus === "SHIPPED";
                       const isSelected = selectedPackageId === pkg.id;
                       const isBusy = busyMovePackageId === pkg.id;
                       const isDragOverCard = dragOverCardId === pkg.id;
@@ -410,18 +456,24 @@ export function Top10KanbanView({
                                   : "border-[#E5E1F0] bg-[#FFFFFF] hover:border-[#B79CFA]"
                           } ${draggedId === pkg.id ? "opacity-55 scale-[0.99]" : ""}`}
                         >
-                          {/* Top row: Rank #1..#10 + Project + Move Controls */}
+                          {/* Top row: Rank #1..#10 (or Shipped badge) + Project + Move Controls */}
                           <div className="flex items-center justify-between gap-1.5">
                             <div className="flex min-w-0 items-center gap-1.5">
-                              <span
-                                className={`font-mono-tabular shrink-0 rounded-md border px-1.5 py-0.5 text-[10.5px] font-semibold ${
-                                  rank <= 3
-                                    ? "border-[#D7C6FC] bg-[#F5F0FF] text-[#5B1BC4]"
-                                    : "border-[#E5E1F0] bg-[#F8F7FC] text-[#5C5773]"
-                                }`}
-                              >
-                                #{rank}
-                              </span>
+                              {isShippedCard ? (
+                                <span className="font-mono-tabular shrink-0 rounded-md border border-[#CFE1CD] bg-[#EDF3EC] px-1.5 py-0.5 text-[10.5px] font-semibold text-[#2E5A32]">
+                                  PROD
+                                </span>
+                              ) : (
+                                <span
+                                  className={`font-mono-tabular shrink-0 rounded-md border px-1.5 py-0.5 text-[10.5px] font-semibold ${
+                                    (rank ?? 1) <= 3
+                                      ? "border-[#D7C6FC] bg-[#F5F0FF] text-[#5B1BC4]"
+                                      : "border-[#E5E1F0] bg-[#F8F7FC] text-[#5C5773]"
+                                  }`}
+                                >
+                                  #{rank ?? 1}
+                                </span>
+                              )}
                               {showProjectBadge ? (
                                 <span className="truncate rounded bg-[#F2F0F9] px-1.5 py-0.5 text-[10.5px] font-medium text-[#5C5773]">
                                   {project.name}
@@ -429,43 +481,45 @@ export function Top10KanbanView({
                               ) : null}
                             </div>
 
-                            <div
-                              className="flex shrink-0 items-center gap-0.5"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <button
-                                type="button"
-                                title="Поднять выше по приоритету"
-                                aria-label="Поднять план выше"
-                                disabled={isBusy || rank === 1}
-                                onClick={() => void onReorderPosition(pkg.id, "up")}
-                                className="rounded border border-[#E5E1F0] bg-[#FFFFFF] px-1.5 py-0.5 text-[11px] font-medium text-[#5C5773] transition-colors hover:border-[#7D30EF] hover:text-[#7D30EF] disabled:opacity-35"
+                            {!isShippedCard ? (
+                              <div
+                                className="flex shrink-0 items-center gap-0.5"
+                                onClick={(e) => e.stopPropagation()}
                               >
-                                ↑
-                              </button>
-                              <button
-                                type="button"
-                                title="Опустить ниже по приоритету"
-                                aria-label="Опустить план ниже"
-                                disabled={isBusy}
-                                onClick={() => void onReorderPosition(pkg.id, "down")}
-                                className="rounded border border-[#E5E1F0] bg-[#FFFFFF] px-1.5 py-0.5 text-[11px] font-medium text-[#5C5773] transition-colors hover:border-[#7D30EF] hover:text-[#7D30EF] disabled:opacity-35"
-                              >
-                                ↓
-                              </button>
-                              {rank > 1 ? (
                                 <button
                                   type="button"
-                                  title="Поставить максимальный приоритет (#1)"
-                                  aria-label="Максимальный приоритет"
-                                  disabled={isBusy}
-                                  onClick={() => void onReorderPosition(pkg.id, "max")}
-                                  className="rounded border border-[#D7C6FC] bg-[#F5F0FF] px-1.5 py-0.5 text-[10px] font-semibold text-[#5B1BC4] transition-colors hover:bg-[#7D30EF] hover:text-[#FFFFFF] disabled:opacity-35"
+                                  title="Поднять выше по приоритету"
+                                  aria-label="Поднять план выше"
+                                  disabled={isBusy || rank === 1}
+                                  onClick={() => void onReorderPosition(pkg.id, "up")}
+                                  className="rounded border border-[#E5E1F0] bg-[#FFFFFF] px-1.5 py-0.5 text-[11px] font-medium text-[#5C5773] transition-colors hover:border-[#7D30EF] hover:text-[#7D30EF] disabled:opacity-35"
                                 >
-                                  Топ
+                                  ↑
                                 </button>
-                              ) : null}
-                            </div>
+                                <button
+                                  type="button"
+                                  title="Опустить ниже по приоритету"
+                                  aria-label="Опустить план ниже"
+                                  disabled={isBusy}
+                                  onClick={() => void onReorderPosition(pkg.id, "down")}
+                                  className="rounded border border-[#E5E1F0] bg-[#FFFFFF] px-1.5 py-0.5 text-[11px] font-medium text-[#5C5773] transition-colors hover:border-[#7D30EF] hover:text-[#7D30EF] disabled:opacity-35"
+                                >
+                                  ↓
+                                </button>
+                                {(rank ?? 1) > 1 ? (
+                                  <button
+                                    type="button"
+                                    title="Поставить максимальный приоритет (#1)"
+                                    aria-label="Максимальный приоритет"
+                                    disabled={isBusy}
+                                    onClick={() => void onReorderPosition(pkg.id, "max")}
+                                    className="rounded border border-[#D7C6FC] bg-[#F5F0FF] px-1.5 py-0.5 text-[10px] font-semibold text-[#5B1BC4] transition-colors hover:bg-[#7D30EF] hover:text-[#FFFFFF] disabled:opacity-35"
+                                  >
+                                    Топ
+                                  </button>
+                                ) : null}
+                              </div>
+                            ) : null}
                           </div>
 
                           {/* Title + Key */}
@@ -604,34 +658,51 @@ export function Top10KanbanView({
                       return (
                         <div
                           key={pkg.id}
-                          draggable
-                          data-kanban-card-key={pkg.key}
+                          draggable={!isShippedCard}
+                          data-kanban-card-key={!isShippedCard ? pkg.key : undefined}
+                          data-shipped-card-key={isShippedCard ? pkg.key : undefined}
                           data-package-key={pkg.key}
                           data-package-status={effectiveStatus}
                           data-live-card={isLiveWorking ? "true" : undefined}
-                          onDragStart={(e) => {
-                            setDraggedId(pkg.id);
-                            e.dataTransfer.effectAllowed = "move";
-                            e.dataTransfer.setData("text/plain", pkg.id);
-                          }}
-                          onDragEnd={() => {
-                            setDraggedId(null);
-                            setDragOverColId(null);
-                            setDragOverCardId(null);
-                          }}
-                          onDragOver={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            if (dragOverCardId !== pkg.id) setDragOverCardId(pkg.id);
-                          }}
-                          onDrop={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            void handleDropOnCard(pkg.id, colId);
-                          }}
-                          className={`cursor-grab active:cursor-grabbing ${
-                            isLiveWorking ? "sq-live-card" : ""
-                          }`}
+                          onDragStart={
+                            !isShippedCard
+                              ? (e) => {
+                                  setDraggedId(pkg.id);
+                                  e.dataTransfer.effectAllowed = "move";
+                                  e.dataTransfer.setData("text/plain", pkg.id);
+                                }
+                              : undefined
+                          }
+                          onDragEnd={
+                            !isShippedCard
+                              ? () => {
+                                  setDraggedId(null);
+                                  setDragOverColId(null);
+                                  setDragOverCardId(null);
+                                }
+                              : undefined
+                          }
+                          onDragOver={
+                            !isShippedCard
+                              ? (e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  if (dragOverCardId !== pkg.id) setDragOverCardId(pkg.id);
+                                }
+                              : undefined
+                          }
+                          onDrop={
+                            !isShippedCard
+                              ? (e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  void handleDropOnCard(pkg.id, colId);
+                                }
+                              : undefined
+                          }
+                          className={`${
+                            isShippedCard ? "cursor-pointer" : "cursor-grab active:cursor-grabbing"
+                          } ${isLiveWorking ? "sq-live-card" : ""}`}
                         >
                           {isLiveWorking ? <div className="sq-live-card-ring" /> : null}
                           {cardInner}
@@ -639,6 +710,16 @@ export function Top10KanbanView({
                       );
                     })
                   )}
+
+                  {isShippedCol && columnBadgeCount > colCards.length ? (
+                    <button
+                      type="button"
+                      onClick={() => (onOpenShippedArchive ?? onOpenBacklogTab)()}
+                      className="w-full rounded-xl border border-[#CFE1CD] bg-[#EDF3EC]/75 px-2.5 py-1.5 text-center text-[11px] font-medium text-[#2E5A32] transition-colors hover:bg-[#EDF3EC]"
+                    >
+                      Все в проде ({columnBadgeCount}) →
+                    </button>
+                  ) : null}
                 </div>
               </div>
             );
@@ -651,6 +732,8 @@ export function Top10KanbanView({
 
 interface BacklogPlansViewProps {
   backlogCards: readonly FlattenedBoardCard[];
+  allShippedCards?: readonly FlattenedBoardCard[];
+  initialFilterMode?: "all" | "queued" | "shipped" | "cancelled";
   top10Count: number;
   busyMovePackageId: string | null;
   onSelectCard: (projectId: string, packageId: string) => void;
@@ -661,6 +744,8 @@ interface BacklogPlansViewProps {
 
 export function BacklogPlansView({
   backlogCards,
+  allShippedCards,
+  initialFilterMode = "all",
   top10Count,
   busyMovePackageId,
   onSelectCard,
@@ -669,11 +754,15 @@ export function BacklogPlansView({
   onBackToKanban
 }: BacklogPlansViewProps) {
   const [query, setQuery] = useState("");
-  const [filterMode, setFilterMode] = useState<"all" | "queued" | "shipped" | "cancelled">("all");
+  const [filterMode, setFilterMode] = useState<"all" | "queued" | "shipped" | "cancelled">(
+    initialFilterMode
+  );
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return backlogCards.filter((c) => {
+    const sourceCards =
+      filterMode === "shipped" && allShippedCards ? allShippedCards : backlogCards;
+    return sourceCards.filter((c) => {
       if (filterMode === "queued" && (c.effectiveStatus === "SHIPPED" || c.effectiveStatus === "CANCELLED")) {
         return false;
       }
