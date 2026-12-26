@@ -280,13 +280,32 @@ describe("Top-10 Kanban, plan outcome summaries, preserve_existing_priority & mo
     // Main page is Kanban by default and shows strictly the first 10 plans!
     expect(mainHtml).toContain('data-kanban-board="top10"');
     expect(mainHtml).toContain("Остальные планы (2)");
+    expect(mainHtml).toContain("Настройки и инфраструктура");
     expect(mainHtml).toContain("мгновенная оплата счёта в один клик");
     expect(mainHtml).toContain("data-live-work-banner");
     expect(mainHtml).toContain('data-live-card="true"');
+    // Infrastructure and auto-ship settings are NOT on the main Kanban tab!
+    expect(mainHtml).not.toContain("Пулы моделей и квоты");
+    expect(mainHtml).not.toContain("Настроить автовыкат");
+    expect(mainHtml).not.toContain("Лента событий проекта");
     // Plans #11 and #12 by priority (plan-10 and plan-11) are NOT on the main Top-10 board
     const renderedCardMatches = mainHtml.match(/data-kanban-card-key="/g) ?? [];
     expect(renderedCardMatches).toHaveLength(10);
     expect(mainHtml).not.toContain('data-kanban-card-key="plan-11"');
+
+    // Separate Settings & Infrastructure tab renders auto-ship settings, provider pools, and events log
+    const settingsHtml = renderToStaticMarkup(
+      React.createElement(AdminDashboardClient, {
+        initialOverview: scopedOverview,
+        initialCsrfToken: csrfToken,
+        initialTab: "settings"
+      })
+    );
+    expect(settingsHtml).toContain('data-settings-infra-view="true"');
+    expect(settingsHtml).toContain("Пулы моделей и квоты");
+    expect(settingsHtml).toContain("Режим выката в прод:");
+    expect(settingsHtml).toContain("Настроить автовыкат");
+    expect(settingsHtml).toContain("Лента событий проекта");
 
     // Separate Backlog tab renders the remaining 2 plans with their outcome summaries and promote button
     const backlogHtml = renderToStaticMarkup(
@@ -300,6 +319,111 @@ describe("Top-10 Kanban, plan outcome summaries, preserve_existing_priority & mo
     expect(backlogHtml).toContain("plan-11");
     expect(backlogHtml).toContain("готовый модуль самообслуживания №11");
     expect(backlogHtml).toContain("В Топ-10");
+  });
+
+  it("preserves package_dependencies on preserve_existing_priority re-import, hides paused package gates from urgent block, and renders free-text answer inputs on every urgent question", async () => {
+    const depSlug = `kanban-deps-${crypto.randomBytes(4).toString("hex")}`;
+    try {
+      await registerProjectPost(
+        makeCliReq("/api/cli/projects/register", { slug: depSlug, name: "Deps Guard Project" })
+      );
+
+      const imp1 = await importPackagesPost(
+        makeCliReq("/api/cli/packages/import", {
+          project_slug: depSlug,
+          packages: [
+            {
+              key: "step-1",
+              title: "Шаг 1",
+              plan_path: "plans/step-1.md",
+              priority_score: 100,
+              external_gates: [
+                {
+                  label: "Срочный вопрос по шагу 1",
+                  description: "Нужен выбор до старта шага 1",
+                  default_decision: "Использовать стандартный шлюз",
+                  options: ["Стандартный шлюз", "Резервный шлюз"]
+                }
+              ]
+            },
+            {
+              key: "step-2",
+              title: "Шаг 2 после шага 1",
+              plan_path: "plans/step-2.md",
+              priority_score: 50,
+              depends_on: ["step-1"],
+              external_gates: [
+                {
+                  label: "Дальний вопрос по шагу 2",
+                  default_decision: "Подтвердить в самом конце"
+                }
+              ]
+            }
+          ]
+        })
+      );
+      expect(imp1.status).toBe(200);
+
+      // Re-import step-2 with preserve_existing_priority: true WITHOUT passing depends_on -> dependencies MUST survive!
+      const syncRes = await importPackagesPost(
+        makeCliReq("/api/cli/packages/import", {
+          project_slug: depSlug,
+          preserve_existing_priority: true,
+          packages: [
+            {
+              key: "step-2",
+              title: "Шаг 2 после шага 1",
+              outcome_summary: "Финальный перенос архива только после шага 1",
+              plan_path: "plans/step-2.md",
+              priority_score: 10
+            }
+          ]
+        })
+      );
+      expect(syncRes.status).toBe(200);
+
+      const ovRes = await adminOverviewGet(
+        makeAdminReq("GET", "/api/admin/overview", cookieHeader, csrfToken)
+      );
+      const ov = (await ovRes.json()) as AdminOverviewResponseDto;
+      const proj = ov.projects.find((p) => p.slug === depSlug)!;
+      const step2Gate = proj.open_gates.find((g) => g.package_key === "step-2")!;
+      expect(step2Gate.waiting_on_keys).toEqual(["step-1"]);
+      expect(step2Gate.is_blocking_now).toBe(false);
+
+      const step1Pkg = proj.packages.find((p) => p.key === "step-1")!;
+      const boardHtml = renderToStaticMarkup(
+        React.createElement(AdminDashboardClient, {
+          initialOverview: { ...ov, projects: [proj], active_runs: [] },
+          initialCsrfToken: csrfToken
+        })
+      );
+      // Urgent block renders recommendation AND explicit free-text answer input!
+      expect(boardHtml).toContain("Нужно твоё решение сейчас (1)");
+      expect(boardHtml).toContain("Принять рекомендацию");
+      expect(boardHtml).toContain('data-free-text-answer="true"');
+      expect(boardHtml).toContain("Свой ответ свободным текстом");
+
+      // Putting step-1 on PAUSED removes its gate from urgent "Нужно твоё решение сейчас"!
+      const pauseRes = await adminPackageMovePost(
+        makeAdminReq("POST", "/api/admin/packages/move", cookieHeader, csrfToken, {
+          package_id: step1Pkg.id,
+          action: "move_column",
+          target_column: "attention"
+        })
+      );
+      expect(pauseRes.status).toBe(200);
+
+      const ovAfterPauseRes = await adminOverviewGet(
+        makeAdminReq("GET", "/api/admin/overview", cookieHeader, csrfToken)
+      );
+      const ovAfterPause = (await ovAfterPauseRes.json()) as AdminOverviewResponseDto;
+      const projAfterPause = ovAfterPause.projects.find((p) => p.slug === depSlug)!;
+      const step1GateAfterPause = projAfterPause.open_gates.find((g) => g.package_key === "step-1")!;
+      expect(step1GateAfterPause.is_blocking_now).toBe(false);
+    } finally {
+      await db.delete(projects).where(eq(projects.slug, depSlug));
+    }
   });
 
   it("claims highest priority_score QUEUED package globally across multiple projects regardless of project UUID order", async () => {

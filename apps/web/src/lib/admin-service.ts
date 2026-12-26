@@ -397,8 +397,10 @@ export async function getAdminOverview(
       !ownerPkg ||
       NON_BLOCKABLE_STATUSES.has(ownerPkg.status) ||
       Boolean(ownerLatestRun && NON_BLOCKABLE_STATUSES.has(ownerLatestRun.status));
+    const isPaused =
+      ownerPkg?.status === "PAUSED" || ownerLatestRun?.status === "PAUSED";
     const isBlockingNow =
-      !isNonBlockable && baseDto.status === "pending" && waitingOnKeys.length === 0;
+      !isNonBlockable && !isPaused && baseDto.status === "pending" && waitingOnKeys.length === 0;
     const list = gatesByPackage.get(g.packageId) ?? [];
     list.push({
       ...baseDto,

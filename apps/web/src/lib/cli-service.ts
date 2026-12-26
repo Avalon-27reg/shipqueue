@@ -283,9 +283,15 @@ export async function importPackages(
     for (const key of knownKeys) {
       const inc = incomingByKey.get(key);
       if (inc) {
+        const keepExistingDeps =
+          Boolean(input.preserve_existing_priority) &&
+          existingDepMap.has(key) &&
+          inc.depends_on.length === 0;
         dagNodes.push({
           key,
-          depends_on: inc.depends_on.filter((d) => knownKeys.has(d))
+          depends_on: keepExistingDeps
+            ? (existingDepMap.get(key) ?? [])
+            : inc.depends_on.filter((d) => knownKeys.has(d))
         });
       } else {
         dagNodes.push({
@@ -395,8 +401,15 @@ export async function importPackages(
       const pkg = keyToPackage.get(item.key);
       if (!pkg) continue;
 
-      // Replace previous package_dependencies so DB state matches the DAG validated above
-      await tx.delete(packageDependencies).where(eq(packageDependencies.packageId, pkg.id));
+      const keepExistingDeps =
+        Boolean(input.preserve_existing_priority) &&
+        existingDepMap.has(item.key) &&
+        item.depends_on.length === 0;
+
+      if (!keepExistingDeps) {
+        // Replace previous package_dependencies so DB state matches the DAG validated above
+        await tx.delete(packageDependencies).where(eq(packageDependencies.packageId, pkg.id));
+      }
 
       interface NormalizedGateSpec {
         label: string;

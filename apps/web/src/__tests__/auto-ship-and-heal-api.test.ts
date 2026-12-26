@@ -277,17 +277,24 @@ describe("Auto-ship track policy (/admin UI + system_state) and autonomous ship 
       ...ovJson,
       projects: ovProj ? [ovProj] : []
     };
-    const adminHtml = renderToStaticMarkup(
+    const adminSettingsHtml = renderToStaticMarkup(
+      React.createElement(AdminDashboardClient, {
+        initialOverview: singleProjOverview,
+        initialCsrfToken: csrfTokenHeader,
+        initialTab: "settings"
+      })
+    );
+    const adminBoardHtml = renderToStaticMarkup(
       React.createElement(AdminDashboardClient, {
         initialOverview: singleProjOverview,
         initialCsrfToken: csrfTokenHeader
       })
     );
-    expect(adminHtml).toContain("Режим выката в прод:");
-    expect(adminHtml).toContain("track1-*, track2-*");
-    expect(adminHtml).toContain("Настроить автовыкат");
-    expect(adminHtml).toContain("Автовыкат");
-    expect(adminHtml).toContain("Ручной гейт");
+    expect(adminSettingsHtml).toContain("Режим выката в прод:");
+    expect(adminSettingsHtml).toContain("track1-*, track2-*");
+    expect(adminSettingsHtml).toContain("Настроить автовыкат");
+    expect(adminBoardHtml).toContain("Автовыкат");
+    expect(adminBoardHtml).toContain("Ручной гейт");
 
     // Runner claims promoted SHIPPING run and receives owner_approved_expand_migrations = true
     const claimRes = await claimPost(

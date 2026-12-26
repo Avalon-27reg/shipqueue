@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import type {
   AutoShipPolicyMode,
+  PackageRunStatus,
   ProjectAutoShipPolicy,
   PublicRunEventDto
 } from "@shipqueue/contracts";
@@ -14,6 +15,7 @@ import {
   collectOwnerActionItems,
   formatCooldownRemaining,
   formatTimeShort,
+  getAvailableRunActions,
   getIncidentBadgeClasses,
   getProviderBadgeClasses,
   getStatusBadgeClasses,
@@ -34,7 +36,7 @@ import {
 } from "./admin-kanban-board";
 import { AdminRunDetail } from "./admin-run-detail";
 
-export type AdminBoardTab = "board" | "backlog" | "incidents";
+export type AdminBoardTab = "board" | "backlog" | "settings" | "incidents";
 
 interface AdminDashboardClientProps {
   initialOverview: AdminOverviewResponseDto;
@@ -45,6 +47,15 @@ interface AdminDashboardClientProps {
 
 const POLL_INTERVAL_MS = 3_000;
 const MAX_LOCAL_EVENTS = 250;
+
+function resolveRunFreeTextAction(
+  status: PackageRunStatus
+): "submit_owner_input" | "request_revision" | "resume" | "retry" {
+  if (status === "AWAITING_OWNER_INPUT") return "submit_owner_input";
+  if (status === "AWAITING_ACCEPTANCE") return "request_revision";
+  if (status === "FAILED") return "retry";
+  return "resume";
+}
 
 export function AdminDashboardClient({
   initialOverview,
@@ -68,8 +79,12 @@ export function AdminDashboardClient({
   const [probingAll, setProbingAll] = useState(false);
   const [busyGateId, setBusyGateId] = useState<string | null>(null);
   const [gateNotes, setGateNotes] = useState<Record<string, string>>({});
+  const [runReplyNotes, setRunReplyNotes] = useState<Record<string, string>>({});
+  const [busyRunDecisionId, setBusyRunDecisionId] = useState<string | null>(null);
   const [togglingQueuePause, setTogglingQueuePause] = useState(false);
-  const [activeTab, setActiveTab] = useState<AdminBoardTab>(initialTab);
+  const [activeTab, setActiveTab] = useState<AdminBoardTab>(
+    initialTab === "incidents" ? "settings" : initialTab
+  );
   const [incidents, setIncidents] = useState<AdminIncidentListItemDto[]>([]);
   const [loadingIncidents, setLoadingIncidents] = useState(false);
   const [busyIncidentId, setBusyIncidentId] = useState<string | null>(null);
@@ -183,7 +198,7 @@ export function AdminDashboardClient({
   }, [handleAuthExpired]);
 
   useEffect(() => {
-    if (activeTab === "incidents") {
+    if (activeTab === "settings") {
       void refreshIncidents();
     }
   }, [activeTab, refreshIncidents]);
@@ -191,7 +206,7 @@ export function AdminDashboardClient({
   useEffect(() => {
     const timer = setInterval(() => {
       void refreshOverview();
-      if (activeTab === "incidents") {
+      if (activeTab === "settings") {
         void refreshIncidents();
       }
       const pid = activeProjectIdRef.current;
@@ -202,7 +217,6 @@ export function AdminDashboardClient({
     return () => clearInterval(timer);
   }, [refreshOverview, refreshIncidents, fetchNewEvents, activeTab]);
 
-  // Smooth 1s elapsed timer tick while streams are actively working
   useEffect(() => {
     if (overview.active_runs.length === 0) return;
     const tick = setInterval(() => {
@@ -216,10 +230,13 @@ export function AdminDashboardClient({
     [overview.projects, projectFilterId]
   );
 
-  const ownerActionItems = useMemo(
-    () => collectOwnerActionItems(overview.projects),
-    [overview.projects]
-  );
+  const ownerActionItems = useMemo(() => {
+    const scopedProjects =
+      projectFilterId === "all"
+        ? overview.projects
+        : overview.projects.filter((p) => p.id === projectFilterId);
+    return collectOwnerActionItems(scopedProjects);
+  }, [overview.projects, projectFilterId]);
 
   const selectedProject = useMemo(
     () => overview.projects.find((p) => p.id === selectedProjectId) ?? overview.projects[0] ?? null,
@@ -346,6 +363,52 @@ export function AdminDashboardClient({
     }
   }
 
+  async function handleQuickRunDecision(
+    runId: string,
+    action: string,
+    extra: Record<string, unknown> = {},
+    successText = "Решение отправлено конвейеру"
+  ) {
+    setBusyRunDecisionId(runId);
+    setBannerError(null);
+    setBannerInfo(null);
+    try {
+      const res = await fetch("/api/admin/runs/decide", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-csrf-token": csrfToken
+        },
+        body: JSON.stringify({
+          run_id: runId,
+          action,
+          idempotency_key: `web-urgent-${runId}-${action}-${Date.now()}`,
+          ...extra
+        })
+      });
+      if (res.status === 401) {
+        handleAuthExpired();
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setBannerError(data.error ?? "Не удалось отправить решение");
+        return;
+      }
+      setRunReplyNotes((prev) => {
+        const copy = { ...prev };
+        delete copy[runId];
+        return copy;
+      });
+      setBannerInfo(successText);
+      await refreshOverview();
+    } catch {
+      setBannerError("Ошибка сети при отправке решения");
+    } finally {
+      setBusyRunDecisionId(null);
+    }
+  }
+
   async function handleSaveAutoShipPolicy() {
     if (!selectedProject) return;
     setSavingAutoShip(true);
@@ -402,15 +465,37 @@ export function AdminDashboardClient({
     [selectedProject, selectedPackageId]
   );
 
-  const blockingNowGates = useMemo(
-    () => (selectedProject?.open_gates ?? []).filter(isAdminGateBlockingNow),
-    [selectedProject]
-  );
+  const blockingNowGates = useMemo(() => {
+    const scopedProjects =
+      projectFilterId === "all"
+        ? overview.projects
+        : overview.projects.filter((p) => p.id === projectFilterId);
+    return scopedProjects.flatMap((proj) =>
+      (proj.open_gates ?? [])
+        .filter(isAdminGateBlockingNow)
+        .map((g) => ({
+          ...g,
+          project_name: overview.projects.length > 1 ? proj.name : undefined
+        }))
+    );
+  }, [overview.projects, projectFilterId]);
 
-  const futureGates = useMemo(
-    () => (selectedProject?.open_gates ?? []).filter((g) => !isAdminGateBlockingNow(g)),
-    [selectedProject]
-  );
+  const futureGates = useMemo(() => {
+    const scopedProjects =
+      projectFilterId === "all"
+        ? overview.projects
+        : overview.projects.filter((p) => p.id === projectFilterId);
+    return scopedProjects.flatMap((proj) =>
+      (proj.open_gates ?? [])
+        .filter((g) => !isAdminGateBlockingNow(g))
+        .map((g) => ({
+          ...g,
+          project_name: overview.projects.length > 1 ? proj.name : undefined
+        }))
+    );
+  }, [overview.projects, projectFilterId]);
+
+  const totalUrgentDecisionsCount = blockingNowGates.length + ownerActionItems.length;
 
   const onlineRunnersCount = useMemo(
     () => overview.runners.filter((r) => r.online).length,
@@ -530,11 +615,11 @@ export function AdminDashboardClient({
     }
   }
 
-  async function handleSatisfyGate(gate: AdminExternalGateDto) {
+  async function handleSatisfyGate(gate: AdminExternalGateDto, forceUseDefault = false) {
     setBusyGateId(gate.id);
     setBannerError(null);
     setBannerInfo(null);
-    const note = (gateNotes[gate.id] ?? "").trim();
+    const note = forceUseDefault ? "" : (gateNotes[gate.id] ?? "").trim();
     const hasDefaultDecision = Boolean(
       gate.default_decision && gate.default_decision.trim().length > 0
     );
@@ -568,7 +653,7 @@ export function AdminDashboardClient({
         delete copy[gate.id];
         return copy;
       });
-      setBannerInfo("Внешний гейт закрыт");
+      setBannerInfo("Решение сохранено и гейт закрыт");
       await refreshOverview();
     } catch {
       setBannerError("Ошибка сети при подтверждении гейта");
@@ -650,7 +735,7 @@ export function AdminDashboardClient({
               </div>
             </div>
 
-            {/* Primary Navigation Tabs: Main Kanban Top-10 vs Backlog vs Incidents */}
+            {/* Primary Navigation Tabs */}
             <nav aria-label="Разделы доски" className="ml-1 flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
@@ -689,18 +774,26 @@ export function AdminDashboardClient({
 
               <button
                 type="button"
-                data-tab="incidents"
-                onClick={() => setActiveTab((t) => (t === "incidents" ? "board" : "incidents"))}
+                data-tab="settings"
+                onClick={() => setActiveTab("settings")}
                 className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors ${
-                  activeTab === "incidents"
+                  activeTab === "settings"
                     ? "border-[#7D30EF] bg-[#7D30EF] text-[#FFFFFF]"
                     : "border-[#E5E1F0] bg-[#F8F7FC] text-[#171522] hover:border-[#7D30EF]"
                 }`}
               >
-                <span className={activeTab === "incidents" ? "text-[#EBE1FF]" : "text-[#5C5773]"}>
-                  Инциденты:
-                </span>
-                <span className="font-mono-tabular font-semibold">{overview.incidents_count}</span>
+                <span>Настройки и инфраструктура</span>
+                {overview.incidents_count > 0 ? (
+                  <span
+                    className={`font-mono-tabular rounded px-1.5 py-0.5 text-[10.5px] font-semibold ${
+                      activeTab === "settings"
+                        ? "bg-[#5B1BC4] text-[#FFFFFF]"
+                        : "bg-[#FBF3DB] text-[#8A5A00]"
+                    }`}
+                  >
+                    {overview.incidents_count}
+                  </span>
+                ) : null}
               </button>
             </nav>
           </div>
@@ -786,28 +879,282 @@ export function AdminDashboardClient({
           </div>
         ) : null}
 
-        {activeTab === "incidents" ? (
-          <section
-            aria-label="Инциденты Self-Improve"
-            className="rounded-2xl border border-[#E5E1F0] bg-[#FFFFFF] p-5"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E1F0] pb-3">
-              <div>
-                <h2 className="text-sm font-semibold text-[#171522]">
-                  Системные инциденты (Self-Improve)
-                </h2>
-                <p className="text-xs text-[#5C5773]">
-                  Повторяющиеся сбои парсеров и квот, дедуплицированные по сигнатуре
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
+        {/* SEPARATE SETTINGS & INFRASTRUCTURE TAB */}
+        {activeTab === "settings" ? (
+          <div data-settings-infra-view="true" className="space-y-5">
+            {/* 1. Project Auto-Ship Settings & Conveyor Mode */}
+            <section
+              aria-label="Настройки автовыката проектов"
+              className="rounded-2xl border border-[#E5E1F0] bg-[#FFFFFF] p-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E1F0] pb-4">
+                <div>
+                  <h1 className="text-base font-semibold text-[#171522]">
+                    Настройки выката проектов и конвейера
+                  </h1>
+                  <p className="mt-0.5 text-xs text-[#5C5773]">
+                    Выберите проект для настройки правил автоматического выката в прод и миграций БД
+                  </p>
+                </div>
                 <button
                   type="button"
                   onClick={() => setActiveTab("board")}
-                  className="rounded-xl border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#171522] hover:border-[#7D30EF]"
+                  className="rounded-xl border border-[#D7C6FC] bg-[#F5F0FF] px-3.5 py-1.5 text-xs font-medium text-[#5B1BC4] transition-colors hover:bg-[#7D30EF] hover:text-[#FFFFFF]"
                 >
-                  Назад к канбану
+                  ← На главный Канбан
                 </button>
+              </div>
+
+              <div className="mt-4 flex flex-wrap items-center gap-2">
+                {overview.projects.map((proj) => {
+                  const isSel = selectedProject?.id === proj.id;
+                  return (
+                    <button
+                      key={proj.id}
+                      type="button"
+                      onClick={() => setSelectedProjectId(proj.id)}
+                      className={`rounded-xl border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                        isSel
+                          ? "border-[#7D30EF] bg-[#7D30EF] text-[#FFFFFF]"
+                          : "border-[#E5E1F0] bg-[#F8F7FC] text-[#171522] hover:border-[#7D30EF]"
+                      }`}
+                    >
+                      {proj.name} ({proj.packages.length})
+                    </button>
+                  );
+                })}
+              </div>
+
+              {selectedProject ? (
+                <div
+                  data-project-autoship-panel={selectedProject.slug}
+                  className="mt-4 rounded-xl border border-[#E5E1F0] bg-[#F8F7FC] p-4"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs text-[#5C5773]">
+                      <span className="mr-1.5 rounded bg-[#EBE1FF] px-1.5 py-0.5 text-[11px] font-medium text-[#5B1BC4]">
+                        {selectedProject.name}
+                      </span>
+                      <span className="font-medium text-[#171522]">Режим выката в прод: </span>
+                      {selectedProjectPolicy.mode === "auto_ship_all" ? (
+                        <span>
+                          Автовыкат всех зелёных пакетов
+                          {selectedProjectPolicy.auto_approve_expand_migrations
+                            ? " · expand-миграции авто"
+                            : ""}
+                        </span>
+                      ) : selectedProjectPolicy.mode === "auto_ship_patterns" ? (
+                        <span>
+                          Автовыкат по маскам{" "}
+                          <span className="font-mono-tabular text-[#171522]">
+                            {selectedProjectPolicy.package_patterns.join(", ") || "не заданы"}
+                          </span>
+                          {selectedProjectPolicy.auto_approve_expand_migrations
+                            ? " · expand-миграции авто"
+                            : ""}
+                        </span>
+                      ) : selectedProjectPolicy.mode === "auto_ship_safe" ? (
+                        <span>Только внутренние пакеты без UI и SQL (auto_ship_safe)</span>
+                      ) : (
+                        <span>Ручная приёмка владельцем на стенде</span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      data-action="toggle-edit-autoship"
+                      onClick={() => setEditingAutoShip((v) => !v)}
+                      className="rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#171522] transition-colors hover:border-[#7D30EF]"
+                    >
+                      {editingAutoShip ? "Скрыть настройки" : "Настроить автовыкат"}
+                    </button>
+                  </div>
+
+                  {editingAutoShip ? (
+                    <div className="mt-3 space-y-3 border-t border-[#E5E1F0] pt-3 text-xs">
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <label className="block space-y-1">
+                          <span className="block text-[#5C5773]">Режим при зелёных проверках</span>
+                          <select
+                            value={autoShipModeDraft}
+                            onChange={(e) =>
+                              setAutoShipModeDraft(e.target.value as AutoShipPolicyMode)
+                            }
+                            className="w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5 text-xs text-[#171522]"
+                          >
+                            <option value="manual">Ручная приёмка всех пакетов</option>
+                            <option value="auto_ship_safe">
+                              Автовыкат только внутренних пакетов (без UI и SQL)
+                            </option>
+                            <option value="auto_ship_patterns">
+                              Автовыкат выбранных треков по маскам пакетов
+                            </option>
+                            <option value="auto_ship_all">
+                              Автовыкат всех зелёных пакетов проекта
+                            </option>
+                          </select>
+                        </label>
+
+                        {autoShipModeDraft === "auto_ship_patterns" ? (
+                          <label className="block space-y-1">
+                            <span className="block text-[#5C5773]">
+                              Маски пакетов через запятую (например track1-*, track2-*)
+                            </span>
+                            <input
+                              type="text"
+                              value={autoShipPatternsDraft}
+                              onChange={(e) => setAutoShipPatternsDraft(e.target.value)}
+                              placeholder="track1-*, track2-*"
+                              className="font-mono-tabular w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5 text-xs text-[#171522]"
+                            />
+                          </label>
+                        ) : null}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <label className="inline-flex items-center gap-2 text-[#171522]">
+                          <input
+                            type="checkbox"
+                            checked={autoShipExpandDraft}
+                            onChange={(e) => setAutoShipExpandDraft(e.target.checked)}
+                            className="rounded border-[#E5E1F0]"
+                          />
+                          <span>
+                            Автоматически накатывать безопасные expand-миграции БД (с бэкапом перед
+                            накатом, пакеты с destructive_gate всегда ждут ручного подтверждения)
+                          </span>
+                        </label>
+
+                        <button
+                          type="button"
+                          disabled={savingAutoShip}
+                          onClick={() => void handleSaveAutoShipPolicy()}
+                          className="rounded-lg bg-[#7D30EF] px-3.5 py-1.5 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#5B1BC4] disabled:opacity-50"
+                        >
+                          {savingAutoShip ? "Сохранение..." : "Сохранить режим"}
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </section>
+
+            {/* 2. Provider Pools & Quotas + Runners */}
+            <section
+              aria-label="Пулы моделей, квоты и раннеры"
+              className="rounded-2xl border border-[#E5E1F0] bg-[#FFFFFF] p-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E1F0] pb-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-[#171522]">Пулы моделей и квоты</h2>
+                  <p className="text-xs text-[#5C5773]">
+                    Состояние квот по каждому пулу, раннеры ({onlineRunnersCount} онлайн) и
+                    управление авто-переключением
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={probingAll}
+                  onClick={handleProbeAllProviders}
+                  className="rounded-xl border border-[#E5E1F0] bg-[#F8F7FC] px-3.5 py-2 text-xs font-medium text-[#171522] transition-colors hover:border-[#7D30EF] disabled:opacity-50"
+                >
+                  {probingAll ? "Отправка..." : "Перепроверить квоты"}
+                </button>
+              </div>
+
+              {overview.providers.length === 0 ? (
+                <p className="mt-4 text-xs text-[#5C5773]">
+                  Провайдеры появятся после первого опроса квот раннером
+                </p>
+              ) : (
+                <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  {overview.providers.map((pool) => {
+                    const cooldownText = formatCooldownRemaining(pool.cooldown_until, nowMs);
+                    const isDisabled = pool.status === "disabled";
+                    return (
+                      <div
+                        key={pool.pool_id}
+                        data-provider-pool={pool.pool_id}
+                        className="flex min-w-0 flex-col justify-between overflow-hidden rounded-xl border border-[#E5E1F0] bg-[#F8F7FC] p-4"
+                      >
+                        <div>
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="font-mono-tabular truncate text-sm font-medium text-[#171522]">
+                                {pool.pool_id}
+                              </p>
+                              <p className="text-xs text-[#5C5773]">
+                                {pool.family} · {pool.adapter}
+                              </p>
+                            </div>
+                            <span
+                              data-provider-status={pool.status}
+                              className={`shrink-0 rounded border px-2 py-0.5 text-[11px] font-medium ${getProviderBadgeClasses(
+                                pool.status
+                              )}`}
+                            >
+                              {PROVIDER_STATUS_LABELS_RU[pool.status]}
+                            </span>
+                          </div>
+
+                          <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
+                            <div className="rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5">
+                              <span className="block text-[11px] text-[#87829E]">Окно 5ч</span>
+                              <span className="font-mono-tabular text-sm font-medium text-[#171522]">
+                                {pool.remaining_5h_pct != null ? `${pool.remaining_5h_pct}%` : "-"}
+                              </span>
+                            </div>
+                            <div className="rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5">
+                              <span className="block text-[11px] text-[#87829E]">Неделя</span>
+                              <span className="font-mono-tabular text-sm font-medium text-[#171522]">
+                                {pool.remaining_weekly_pct != null
+                                  ? `${pool.remaining_weekly_pct}%`
+                                  : "-"}
+                              </span>
+                            </div>
+                          </div>
+
+                          {cooldownText ? (
+                            <p className="mt-2 font-mono-tabular text-xs text-[#8A5A00]">
+                              Сброс через: {cooldownText}
+                            </p>
+                          ) : null}
+                        </div>
+
+                        <div className="mt-3 flex items-center justify-between border-t border-[#E5E1F0] pt-3">
+                          <span className="font-mono-tabular text-[11px] text-[#87829E]">
+                            Проба: {formatTimeShort(pool.last_probe_at)}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={busyPoolId === pool.pool_id}
+                            onClick={() => handleToggleProvider(pool.pool_id)}
+                            className="rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1 text-xs font-medium text-[#171522] transition-colors hover:border-[#7D30EF] disabled:opacity-50"
+                          >
+                            {isDisabled ? "Вкл" : "Выкл"}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* 3. Self-Improve Incidents */}
+            <section
+              aria-label="Инциденты Self-Improve"
+              className="rounded-2xl border border-[#E5E1F0] bg-[#FFFFFF] p-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E1F0] pb-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-[#171522]">
+                    Системные инциденты (Self-Improve): {overview.incidents_count}
+                  </h2>
+                  <p className="text-xs text-[#5C5773]">
+                    Повторяющиеся сбои парсеров и квот, дедуплицированные по сигнатуре
+                  </p>
+                </div>
                 <button
                   type="button"
                   disabled={loadingIncidents}
@@ -817,84 +1164,124 @@ export function AdminDashboardClient({
                   {loadingIncidents ? "Обновление..." : "Обновить"}
                 </button>
               </div>
-            </div>
 
-            {incidents.length === 0 ? (
-              <p className="py-8 text-center text-sm text-[#5C5773]">
-                Зарегистрированных инцидентов пока нет
-              </p>
-            ) : (
-              <div className="mt-4 overflow-x-auto rounded-xl border border-[#E5E1F0]">
-                <table className="w-full border-collapse text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-[#E5E1F0] bg-[#F8F7FC] text-[#5C5773]">
-                      <th className="px-3 py-2 font-medium">Сигнатура</th>
-                      <th className="px-3 py-2 font-medium">Категория</th>
-                      <th className="px-3 py-2 font-medium">Повторы</th>
-                      <th className="px-3 py-2 font-medium">Статус</th>
-                      <th className="px-3 py-2 font-medium">Фикс-пакет</th>
-                      <th className="px-3 py-2 font-medium">Последний раз</th>
-                      <th className="px-3 py-2 text-right font-medium">Действие</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#E5E1F0]">
-                    {incidents.map((inc) => (
-                      <tr key={inc.id} data-incident-id={inc.id} className="bg-[#FFFFFF]">
-                        <td className="font-mono-tabular max-w-[280px] truncate px-3 py-2.5 text-[#171522]">
-                          {inc.signature}
-                        </td>
-                        <td className="font-mono-tabular px-3 py-2.5 text-[#5C5773]">
-                          {inc.category}
-                        </td>
-                        <td className="font-mono-tabular px-3 py-2.5 font-medium text-[#171522]">
-                          {inc.occurrences}
-                        </td>
-                        <td className="px-3 py-2.5">
-                          <span
-                            className={`inline-flex rounded border px-1.5 py-0.5 text-[11px] font-medium ${getIncidentBadgeClasses(
-                              inc.status
-                            )}`}
-                          >
-                            {INCIDENT_STATUS_LABELS_RU[inc.status]}
-                          </span>
-                        </td>
-                        <td className="px-3 py-2.5">
-                          {inc.fix_package_id ? (
-                            <button
-                              type="button"
-                              onClick={() => handleJumpToFixPackage(inc.fix_package_id!)}
-                              className="font-mono-tabular text-[#5B1BC4] underline hover:text-[#171522]"
-                            >
-                              {inc.fix_package_key ?? inc.fix_package_id.slice(0, 8)}
-                            </button>
-                          ) : (
-                            <span className="text-[#87829E]">-</span>
-                          )}
-                        </td>
-                        <td className="font-mono-tabular px-3 py-2.5 text-[#87829E]">
-                          {formatTimeShort(inc.last_seen_at)}
-                        </td>
-                        <td className="px-3 py-2.5 text-right">
-                          {inc.status !== "ignored" && inc.status !== "applied" ? (
-                            <button
-                              type="button"
-                              disabled={busyIncidentId === inc.id}
-                              onClick={() => void handleIgnoreIncident(inc.id)}
-                              className="rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1 text-xs font-medium text-[#171522] transition-colors hover:border-[#7D30EF] disabled:opacity-50"
-                            >
-                              {busyIncidentId === inc.id ? "..." : "Игнорировать"}
-                            </button>
-                          ) : (
-                            <span className="text-[#87829E]">-</span>
-                          )}
-                        </td>
+              {incidents.length === 0 ? (
+                <p className="py-6 text-center text-sm text-[#5C5773]">
+                  Зарегистрированных инцидентов пока нет
+                </p>
+              ) : (
+                <div className="mt-4 overflow-x-auto rounded-xl border border-[#E5E1F0]">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-[#E5E1F0] bg-[#F8F7FC] text-[#5C5773]">
+                        <th className="px-3 py-2 font-medium">Сигнатура</th>
+                        <th className="px-3 py-2 font-medium">Категория</th>
+                        <th className="px-3 py-2 font-medium">Повторы</th>
+                        <th className="px-3 py-2 font-medium">Статус</th>
+                        <th className="px-3 py-2 font-medium">Фикс-пакет</th>
+                        <th className="px-3 py-2 font-medium">Последний раз</th>
+                        <th className="px-3 py-2 text-right font-medium">Действие</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody className="divide-y divide-[#E5E1F0]">
+                      {incidents.map((inc) => (
+                        <tr key={inc.id} data-incident-id={inc.id} className="bg-[#FFFFFF]">
+                          <td className="font-mono-tabular max-w-[280px] truncate px-3 py-2.5 text-[#171522]">
+                            {inc.signature}
+                          </td>
+                          <td className="font-mono-tabular px-3 py-2.5 text-[#5C5773]">
+                            {inc.category}
+                          </td>
+                          <td className="font-mono-tabular px-3 py-2.5 font-medium text-[#171522]">
+                            {inc.occurrences}
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <span
+                              className={`inline-flex rounded border px-1.5 py-0.5 text-[11px] font-medium ${getIncidentBadgeClasses(
+                                inc.status
+                              )}`}
+                            >
+                              {INCIDENT_STATUS_LABELS_RU[inc.status]}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2.5">
+                            {inc.fix_package_id ? (
+                              <button
+                                type="button"
+                                onClick={() => handleJumpToFixPackage(inc.fix_package_id!)}
+                                className="font-mono-tabular text-[#5B1BC4] underline hover:text-[#171522]"
+                              >
+                                {inc.fix_package_key ?? inc.fix_package_id.slice(0, 8)}
+                              </button>
+                            ) : (
+                              <span className="text-[#87829E]">-</span>
+                            )}
+                          </td>
+                          <td className="font-mono-tabular px-3 py-2.5 text-[#87829E]">
+                            {formatTimeShort(inc.last_seen_at)}
+                          </td>
+                          <td className="px-3 py-2.5 text-right">
+                            {inc.status !== "ignored" && inc.status !== "applied" ? (
+                              <button
+                                type="button"
+                                disabled={busyIncidentId === inc.id}
+                                onClick={() => void handleIgnoreIncident(inc.id)}
+                                className="rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1 text-xs font-medium text-[#171522] transition-colors hover:border-[#7D30EF] disabled:opacity-50"
+                              >
+                                {busyIncidentId === inc.id ? "..." : "Игнорировать"}
+                              </button>
+                            ) : (
+                              <span className="text-[#87829E]">-</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            {/* 4. Live Project Events Log */}
+            <section
+              aria-label="Лента событий проекта"
+              className="rounded-2xl border border-[#E5E1F0] bg-[#FFFFFF] p-5"
+            >
+              <div className="flex items-center justify-between border-b border-[#E5E1F0] pb-2">
+                <h3 className="text-sm font-semibold text-[#171522]">
+                  Лента событий проекта ({selectedProject?.name ?? "-"})
+                </h3>
+                <span className="font-mono-tabular text-xs text-[#87829E]">
+                  {events.length} записей
+                </span>
               </div>
-            )}
-          </section>
+              <div className="mt-3 max-h-[380px] space-y-2 overflow-y-auto pr-1">
+                {events.length === 0 ? (
+                  <p className="py-4 text-center text-xs text-[#87829E]">
+                    Событий по проекту пока нет
+                  </p>
+                ) : (
+                  [...events].reverse().map((ev) => (
+                    <div
+                      key={ev.seq}
+                      data-event-seq={ev.seq}
+                      className="rounded-xl border border-[#E5E1F0] bg-[#F8F7FC] px-3 py-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono-tabular font-medium text-[#171522]">
+                          #{ev.seq} · {ev.event_type}
+                        </span>
+                        <span className="font-mono-tabular text-[11px] text-[#87829E]">
+                          {formatTimeShort(ev.created_at)}
+                        </span>
+                      </div>
+                      <p className="mt-1 break-words text-[#5C5773]">{ev.message}</p>
+                    </div>
+                  ))
+                )}
+              </div>
+            </section>
+          </div>
         ) : (
           <>
             {/* Live Work Animation Banner */}
@@ -907,40 +1294,60 @@ export function AdminDashboardClient({
               }}
             />
 
-            {/* Compact Owner Action Alert Strip when any package awaits human confirmation */}
-            {ownerActionItems.length > 0 ? (
+            {/* UNIFIED URGENT DECISIONS BLOCK: Every question has Recommendation + Free-Text Answer Field */}
+            {totalUrgentDecisionsCount > 0 ? (
               <section
-                aria-label="Ждёт твоего решения"
-                className="rounded-2xl border border-[#D7C6FC] bg-[#FFFFFF] p-4"
+                aria-label="Нужно твоё решение сейчас"
+                className="rounded-2xl border border-[#EDE0B5] bg-[#FBF3DB]/55 p-4 sm:p-5"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h2 className="text-sm font-semibold text-[#171522]">
-                      Ждёт твоего решения ({ownerActionItems.length})
-                    </h2>
-                    <p className="text-xs text-[#5C5773]">
-                      Нажмите на карточку, чтобы открыть чек-лист стенда или подтвердить шаг ниже
-                    </p>
-                  </div>
-                </div>
-                <div className="mt-3 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                <h2 className="text-sm font-semibold text-[#171522]">
+                  Нужно твоё решение сейчас ({totalUrgentDecisionsCount})
+                </h2>
+                <p className="mt-0.5 text-xs text-[#5C5773]">
+                  По каждому вопросу можно принять рекомендацию в 1 клик или написать свой ответ
+                  свободным текстом
+                </p>
+
+                <div className="mt-3 space-y-3">
+                  {/* 1. Blocking-now External Gates */}
+                  {blockingNowGates.map((gate) => (
+                    <AdminGateCard
+                      key={gate.id}
+                      gate={gate}
+                      noteValue={gateNotes[gate.id] ?? ""}
+                      onNoteChange={(next) =>
+                        setGateNotes((prev) => ({ ...prev, [gate.id]: next }))
+                      }
+                      onSubmit={() => void handleSatisfyGate(gate, false)}
+                      onAcceptRecommendation={() => void handleSatisfyGate(gate, true)}
+                      isBusy={busyGateId === gate.id}
+                    />
+                  ))}
+
+                  {/* 2. Run-level Owner Questions / Decisions (each with recommendation + free-text answer!) */}
                   {ownerActionItems.map((item) => {
                     const isSelected =
                       selectedProject?.id === item.project.id &&
                       selectedPackage?.id === item.pkg.id;
                     const run = item.pkg.latest_run;
+                    const runId = run?.id ?? item.pkg.id;
+                    const isBusyRun = busyRunDecisionId === runId;
+                    const replyText = runReplyNotes[runId] ?? "";
                     const stageUrl = resolveAdminStageUrl(
                       run?.stage_url,
                       run?.premerge_verdict_json?.check_path ?? null
                     );
+                    const runActions = getAvailableRunActions(run, {
+                      projectSlug: item.project.slug,
+                      packageKey: item.pkg.key
+                    });
+                    const openQs = run?.open_questions ?? [];
 
                     return (
                       <div
                         key={item.pkg.id}
-                        className={`rounded-xl border p-3.5 transition-colors ${
-                          isSelected
-                            ? "border-[#7D30EF] bg-[#F5F0FF]/55"
-                            : "border-[#E5E1F0] bg-[#F8F7FC] hover:border-[#7D30EF]"
+                        className={`rounded-xl border bg-[#FFFFFF] p-4 text-xs transition-colors ${
+                          isSelected ? "border-[#7D30EF]" : "border-[#E5E1F0]"
                         }`}
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -949,38 +1356,159 @@ export function AdminDashboardClient({
                             <span className="font-mono-tabular">{item.pkg.key}</span>
                           </span>
                           <span
-                            className={`rounded border px-2 py-0.5 text-[10.5px] font-medium ${getStatusBadgeClasses(
+                            className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${getStatusBadgeClasses(
                               item.status
                             )}`}
                           >
                             {STATUS_LABELS_RU[item.status]}
                           </span>
                         </div>
-                        <p className="mt-1 text-xs font-semibold text-[#171522]">{item.pkg.title}</p>
-                        <p className="mt-1 text-[11px] text-[#5C5773]">{item.hint}</p>
-                        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+
+                        <p className="mt-1.5 text-sm font-semibold text-[#171522]">
+                          {item.pkg.title}
+                        </p>
+                        <p className="mt-1 text-xs text-[#5C5773]">{item.hint}</p>
+
+                        {openQs.length > 0 ? (
+                          <ol className="mt-2 list-decimal space-y-1 rounded-lg border border-[#EDE0B5] bg-[#FBF3DB]/40 py-2 pr-3 pl-7 text-xs text-[#171522]">
+                            {openQs.map((q, idx) => (
+                              <li key={`${idx}-${q.slice(0, 20)}`}>{q}</li>
+                            ))}
+                          </ol>
+                        ) : null}
+
+                        {/* Recommended 1-click actions */}
+                        <div className="mt-3 flex flex-wrap items-center gap-2">
+                          {run && runActions.canApproveProtected ? (
+                            <button
+                              type="button"
+                              disabled={isBusyRun}
+                              onClick={() =>
+                                void handleQuickRunDecision(
+                                  run.id,
+                                  "approve_protected_paths",
+                                  { expected_commit_sha: run.head_commit_sha },
+                                  "Рекомендация принята: защищённые пути одобрены"
+                                )
+                              }
+                              className="rounded-lg bg-[#7D30EF] px-3.5 py-1.5 text-xs font-medium text-[#FFFFFF] hover:bg-[#5B1BC4] disabled:opacity-50"
+                            >
+                              Рекомендация: одобрить защищённые пути
+                            </button>
+                          ) : null}
+
+                          {run && runActions.canApproveExpand ? (
+                            <button
+                              type="button"
+                              disabled={isBusyRun}
+                              onClick={() =>
+                                void handleQuickRunDecision(
+                                  run.id,
+                                  "apply_expand_migrations",
+                                  {},
+                                  "Рекомендация принята: безопасные миграции разрешены"
+                                )
+                              }
+                              className="rounded-lg bg-[#7D30EF] px-3.5 py-1.5 text-xs font-medium text-[#FFFFFF] hover:bg-[#5B1BC4] disabled:opacity-50"
+                            >
+                              Рекомендация: разрешить миграции и выкат
+                            </button>
+                          ) : null}
+
+                          {run && runActions.canShip ? (
+                            <button
+                              type="button"
+                              disabled={isBusyRun}
+                              onClick={() =>
+                                void handleQuickRunDecision(
+                                  run.id,
+                                  "ship",
+                                  { expected_commit_sha: run.head_commit_sha },
+                                  "Пакет отправлен на выкат в прод"
+                                )
+                              }
+                              className="rounded-lg bg-[#7D30EF] px-3.5 py-1.5 text-xs font-medium text-[#FFFFFF] hover:bg-[#5B1BC4] disabled:opacity-50"
+                            >
+                              Рекомендация: выкатить в прод
+                            </button>
+                          ) : null}
+
+                          {run && runActions.canResume && !runActions.canApproveProtected ? (
+                            <button
+                              type="button"
+                              disabled={isBusyRun}
+                              onClick={() =>
+                                void handleQuickRunDecision(
+                                  run.id,
+                                  "resume",
+                                  {},
+                                  "Запуск возобновлён"
+                                )
+                              }
+                              className="rounded-lg bg-[#7D30EF] px-3.5 py-1.5 text-xs font-medium text-[#FFFFFF] hover:bg-[#5B1BC4] disabled:opacity-50"
+                            >
+                              Рекомендация: возобновить работу
+                            </button>
+                          ) : null}
+
                           <button
                             type="button"
                             onClick={() => selectCardAndScroll(item.project.id, item.pkg.id)}
-                            className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors ${
-                              isSelected
-                                ? "bg-[#7D30EF] text-[#FFFFFF]"
-                                : "border border-[#7D30EF] bg-[#FFFFFF] text-[#5B1BC4] hover:bg-[#7D30EF] hover:text-[#FFFFFF]"
-                            }`}
+                            className="rounded-lg border border-[#E5E1F0] bg-[#F8F7FC] px-3 py-1.5 text-xs font-medium text-[#171522] hover:border-[#7D30EF]"
                           >
-                            {isSelected ? "Открыто ниже" : "Открыть решение"}
+                            {isSelected ? "Подробности открыты ниже" : "Открыть детали и чек-лист"}
                           </button>
+
                           {stageUrl ? (
                             <a
                               href={stageUrl}
                               target="_blank"
                               rel="noreferrer"
-                              className="rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1 text-xs font-medium text-[#171522] transition-colors hover:border-[#7D30EF]"
+                              className="rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#171522] hover:border-[#7D30EF]"
                             >
                               Открыть стенд
                             </a>
                           ) : null}
                         </div>
+
+                        {/* Free-text answer field on every run question */}
+                        {run ? (
+                          <div className="mt-3 rounded-xl border border-[#E5E1F0] bg-[#F8F7FC] p-2.5">
+                            <label className="block text-[11px] font-semibold text-[#171522]">
+                              Свой ответ свободным текстом:
+                            </label>
+                            <div className="mt-1.5 flex flex-col gap-2 sm:flex-row sm:items-start">
+                              <textarea
+                                rows={2}
+                                data-free-text-answer="true"
+                                value={replyText}
+                                onChange={(e) =>
+                                  setRunReplyNotes((prev) => ({
+                                    ...prev,
+                                    [runId]: e.target.value
+                                  }))
+                                }
+                                placeholder="Напишите своими словами ответ агенту, правки или особые условия продолжения"
+                                className="w-full flex-1 rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-2 text-base sm:text-xs text-[#171522] placeholder-[#87829E] outline-none focus:border-[#7D30EF]"
+                              />
+                              <button
+                                type="button"
+                                disabled={isBusyRun || replyText.trim().length === 0}
+                                onClick={() =>
+                                  void handleQuickRunDecision(
+                                    run.id,
+                                    resolveRunFreeTextAction(item.status),
+                                    { comment: replyText.trim() },
+                                    "Ваш ответ передан агенту"
+                                  )
+                                }
+                                className="shrink-0 rounded-lg bg-[#171522] px-3.5 py-2 text-xs font-medium text-[#FFFFFF] hover:bg-[#2F2B42] disabled:opacity-40"
+                              >
+                                {isBusyRun ? "Отправка..." : "Отправить свой ответ"}
+                              </button>
+                            </div>
+                          </div>
+                        ) : null}
                       </div>
                     );
                   })}
@@ -1066,122 +1594,6 @@ export function AdminDashboardClient({
                   </div>
                 </div>
 
-                {selectedProject ? (
-                  <div
-                    data-project-autoship-panel={selectedProject.slug}
-                    className="mt-3 rounded-xl border border-[#E5E1F0] bg-[#F8F7FC] px-4 py-2.5"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="text-xs text-[#5C5773]">
-                        <span className="mr-1.5 rounded bg-[#EBE1FF] px-1.5 py-0.5 text-[11px] font-medium text-[#5B1BC4]">
-                          {selectedProject.name}
-                        </span>
-                        <span className="font-medium text-[#171522]">Режим выката в прод: </span>
-                        {selectedProjectPolicy.mode === "auto_ship_all" ? (
-                          <span>
-                            Автовыкат всех зелёных пакетов
-                            {selectedProjectPolicy.auto_approve_expand_migrations
-                              ? " · expand-миграции авто"
-                              : ""}
-                          </span>
-                        ) : selectedProjectPolicy.mode === "auto_ship_patterns" ? (
-                          <span>
-                            Автовыкат по маскам{" "}
-                            <span className="font-mono-tabular text-[#171522]">
-                              {selectedProjectPolicy.package_patterns.join(", ") || "не заданы"}
-                            </span>
-                            {selectedProjectPolicy.auto_approve_expand_migrations
-                              ? " · expand-миграции авто"
-                              : ""}
-                          </span>
-                        ) : selectedProjectPolicy.mode === "auto_ship_safe" ? (
-                          <span>Только внутренние пакеты без UI и SQL (auto_ship_safe)</span>
-                        ) : (
-                          <span>Ручная приёмка владельцем на стенде</span>
-                        )}
-                      </div>
-                      <button
-                        type="button"
-                        data-action="toggle-edit-autoship"
-                        onClick={() => setEditingAutoShip((v) => !v)}
-                        className="rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1 text-xs font-medium text-[#171522] transition-colors hover:border-[#7D30EF]"
-                      >
-                        {editingAutoShip ? "Скрыть настройки" : "Настроить автовыкат"}
-                      </button>
-                    </div>
-
-                    {editingAutoShip ? (
-                      <div className="mt-3 space-y-3 border-t border-[#E5E1F0] pt-3 text-xs">
-                        <div className="grid gap-3 sm:grid-cols-2">
-                          <label className="block space-y-1">
-                            <span className="block text-[#5C5773]">
-                              Режим при зелёных проверках
-                            </span>
-                            <select
-                              value={autoShipModeDraft}
-                              onChange={(e) =>
-                                setAutoShipModeDraft(e.target.value as AutoShipPolicyMode)
-                              }
-                              className="w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5 text-xs text-[#171522]"
-                            >
-                              <option value="manual">Ручная приёмка всех пакетов</option>
-                              <option value="auto_ship_safe">
-                                Автовыкат только внутренних пакетов (без UI и SQL)
-                              </option>
-                              <option value="auto_ship_patterns">
-                                Автовыкат выбранных треков по маскам пакетов
-                              </option>
-                              <option value="auto_ship_all">
-                                Автовыкат всех зелёных пакетов проекта
-                              </option>
-                            </select>
-                          </label>
-
-                          {autoShipModeDraft === "auto_ship_patterns" ? (
-                            <label className="block space-y-1">
-                              <span className="block text-[#5C5773]">
-                                Маски пакетов через запятую (например track1-*, track2-*)
-                              </span>
-                              <input
-                                type="text"
-                                value={autoShipPatternsDraft}
-                                onChange={(e) => setAutoShipPatternsDraft(e.target.value)}
-                                placeholder="track1-*, track2-*"
-                                className="font-mono-tabular w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5 text-xs text-[#171522]"
-                              />
-                            </label>
-                          ) : null}
-                        </div>
-
-                        <div className="flex flex-wrap items-center justify-between gap-3">
-                          <label className="inline-flex items-center gap-2 text-[#171522]">
-                            <input
-                              type="checkbox"
-                              checked={autoShipExpandDraft}
-                              onChange={(e) => setAutoShipExpandDraft(e.target.checked)}
-                              className="rounded border-[#E5E1F0]"
-                            />
-                            <span>
-                              Автоматически накатывать безопасные expand-миграции БД (с бэкапом
-                              перед накатом, пакеты с destructive_gate всегда ждут ручного
-                              подтверждения)
-                            </span>
-                          </label>
-
-                          <button
-                            type="button"
-                            disabled={savingAutoShip}
-                            onClick={() => void handleSaveAutoShipPolicy()}
-                            className="rounded-lg bg-[#7D30EF] px-3 py-1.5 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#5B1BC4] disabled:opacity-50"
-                          >
-                            {savingAutoShip ? "Сохранение..." : "Сохранить режим"}
-                          </button>
-                        </div>
-                      </div>
-                    ) : null}
-                  </div>
-                ) : null}
-
                 <Top10KanbanView
                   cards={top10Cards}
                   backlogCount={backlogCards.length}
@@ -1197,36 +1609,6 @@ export function AdminDashboardClient({
                 />
               </section>
             )}
-
-            {/* Blocking-now External Gates for selected project */}
-            {selectedProject && blockingNowGates.length > 0 ? (
-              <section
-                aria-label="Нужно твоё решение сейчас"
-                className="rounded-2xl border border-[#EDE0B5] bg-[#FBF3DB]/55 p-4 sm:p-5"
-              >
-                <h2 className="text-sm font-semibold text-[#171522]">
-                  Нужно твоё решение сейчас ({blockingNowGates.length})
-                </h2>
-                <p className="mt-0.5 text-xs text-[#5C5773]">
-                  Очередь дошла до этих пакетов - выбери готовый вариант или прими рекомендацию в 1
-                  клик
-                </p>
-                <div className="mt-3 space-y-2.5">
-                  {blockingNowGates.map((gate) => (
-                    <AdminGateCard
-                      key={gate.id}
-                      gate={gate}
-                      noteValue={gateNotes[gate.id] ?? ""}
-                      onNoteChange={(next) =>
-                        setGateNotes((prev) => ({ ...prev, [gate.id]: next }))
-                      }
-                      onSubmit={() => void handleSatisfyGate(gate)}
-                      isBusy={busyGateId === gate.id}
-                    />
-                  ))}
-                </div>
-              </section>
-            ) : null}
 
             {/* Selected Plan Outcome Editor + Full Inspection Desk */}
             {selectedProject && selectedPackage ? (
@@ -1313,7 +1695,7 @@ export function AdminDashboardClient({
             ) : null}
 
             {/* Calm collapsed future forks downstream in the queue */}
-            {selectedProject && futureGates.length > 0 ? (
+            {futureGates.length > 0 ? (
               <details
                 data-future-gates-section
                 className="rounded-2xl border border-[#E5E1F0] bg-[#FFFFFF]"
@@ -1341,161 +1723,14 @@ export function AdminDashboardClient({
                       onNoteChange={(next) =>
                         setGateNotes((prev) => ({ ...prev, [gate.id]: next }))
                       }
-                      onSubmit={() => void handleSatisfyGate(gate)}
+                      onSubmit={() => void handleSatisfyGate(gate, false)}
+                      onAcceptRecommendation={() => void handleSatisfyGate(gate, true)}
                       isBusy={busyGateId === gate.id}
                     />
                   ))}
                 </div>
               </details>
             ) : null}
-
-            {/* Collapsed Infrastructure: Provider pools, quotas, live events */}
-            <details className="rounded-2xl border border-[#E5E1F0] bg-[#FFFFFF]">
-              <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-3 px-5 py-4 text-sm font-medium text-[#171522]">
-                <span>Инфраструктура: пулы моделей, квоты и лог событий</span>
-                <span className="font-mono-tabular text-xs font-normal text-[#5C5773]">
-                  Пулов: {overview.providers.length} · Потоков: {overview.active_runs.length} ·
-                  Событий: {events.length}
-                </span>
-              </summary>
-
-              <div className="space-y-6 border-t border-[#E5E1F0] p-5">
-                <div>
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <h2 className="text-sm font-medium text-[#171522]">Пулы моделей и квоты</h2>
-                      <p className="text-xs text-[#5C5773]">
-                        Состояние квот по каждому пулу и управление авто-переключением
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={probingAll}
-                      onClick={handleProbeAllProviders}
-                      className="rounded-xl border border-[#E5E1F0] bg-[#F8F7FC] px-3.5 py-2 text-xs font-medium text-[#171522] transition-colors hover:border-[#7D30EF] disabled:opacity-50"
-                    >
-                      {probingAll ? "Отправка..." : "Перепроверить квоты"}
-                    </button>
-                  </div>
-
-                  {overview.providers.length === 0 ? (
-                    <p className="mt-3 text-xs text-[#5C5773]">
-                      Провайдеры появятся после первого опроса квот раннером
-                    </p>
-                  ) : (
-                    <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                      {overview.providers.map((pool) => {
-                        const cooldownText = formatCooldownRemaining(pool.cooldown_until, nowMs);
-                        const isDisabled = pool.status === "disabled";
-                        return (
-                          <div
-                            key={pool.pool_id}
-                            data-provider-pool={pool.pool_id}
-                            className="flex min-w-0 flex-col justify-between overflow-hidden rounded-xl border border-[#E5E1F0] bg-[#F8F7FC] p-4"
-                          >
-                            <div>
-                              <div className="flex items-start justify-between gap-2">
-                                <div className="min-w-0">
-                                  <p className="font-mono-tabular truncate text-sm font-medium text-[#171522]">
-                                    {pool.pool_id}
-                                  </p>
-                                  <p className="text-xs text-[#5C5773]">
-                                    {pool.family} · {pool.adapter}
-                                  </p>
-                                </div>
-                                <span
-                                  data-provider-status={pool.status}
-                                  className={`shrink-0 rounded border px-2 py-0.5 text-[11px] font-medium ${getProviderBadgeClasses(
-                                    pool.status
-                                  )}`}
-                                >
-                                  {PROVIDER_STATUS_LABELS_RU[pool.status]}
-                                </span>
-                              </div>
-
-                              <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
-                                <div className="rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5">
-                                  <span className="block text-[11px] text-[#87829E]">Окно 5ч</span>
-                                  <span className="font-mono-tabular text-sm font-medium text-[#171522]">
-                                    {pool.remaining_5h_pct != null
-                                      ? `${pool.remaining_5h_pct}%`
-                                      : "-"}
-                                  </span>
-                                </div>
-                                <div className="rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5">
-                                  <span className="block text-[11px] text-[#87829E]">Неделя</span>
-                                  <span className="font-mono-tabular text-sm font-medium text-[#171522]">
-                                    {pool.remaining_weekly_pct != null
-                                      ? `${pool.remaining_weekly_pct}%`
-                                      : "-"}
-                                  </span>
-                                </div>
-                              </div>
-
-                              {cooldownText ? (
-                                <p className="mt-2 font-mono-tabular text-xs text-[#8A5A00]">
-                                  Сброс через: {cooldownText}
-                                </p>
-                              ) : null}
-                            </div>
-
-                            <div className="mt-3 flex items-center justify-between border-t border-[#E5E1F0] pt-3">
-                              <span className="font-mono-tabular text-[11px] text-[#87829E]">
-                                Проба: {formatTimeShort(pool.last_probe_at)}
-                              </span>
-                              <button
-                                type="button"
-                                disabled={busyPoolId === pool.pool_id}
-                                onClick={() => handleToggleProvider(pool.pool_id)}
-                                className="rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1 text-xs font-medium text-[#171522] transition-colors hover:border-[#7D30EF] disabled:opacity-50"
-                              >
-                                {isDisabled ? "Вкл" : "Выкл"}
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-
-                <div>
-                  <div className="flex items-center justify-between border-b border-[#E5E1F0] pb-2">
-                    <h3 className="text-sm font-medium text-[#171522]">
-                      Лента событий проекта ({selectedProject?.name ?? "-"})
-                    </h3>
-                    <span className="font-mono-tabular text-xs text-[#87829E]">
-                      {events.length} записей
-                    </span>
-                  </div>
-                  <div className="mt-3 max-h-[340px] space-y-2 overflow-y-auto pr-1">
-                    {events.length === 0 ? (
-                      <p className="py-4 text-center text-xs text-[#87829E]">
-                        Событий по проекту пока нет
-                      </p>
-                    ) : (
-                      [...events].reverse().map((ev) => (
-                        <div
-                          key={ev.seq}
-                          data-event-seq={ev.seq}
-                          className="rounded-xl border border-[#E5E1F0] bg-[#F8F7FC] px-3 py-2 text-xs"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-mono-tabular font-medium text-[#171522]">
-                              #{ev.seq} · {ev.event_type}
-                            </span>
-                            <span className="font-mono-tabular text-[11px] text-[#87829E]">
-                              {formatTimeShort(ev.created_at)}
-                            </span>
-                          </div>
-                          <p className="mt-1 break-words text-[#5C5773]">{ev.message}</p>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </div>
-              </div>
-            </details>
           </>
         )}
       </main>
