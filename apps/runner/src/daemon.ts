@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -113,6 +114,7 @@ export interface ShipQueueDaemonOptions {
   fetchImpl?: typeof fetch;
   pollIntervalMs?: number;
   maxSentCardKeys?: number;
+  sentCardsPersistencePath?: string | null;
   secretsToRedact?: readonly string[];
   logger?: DaemonLogger;
   bootId?: string;
@@ -232,6 +234,7 @@ export class ShipQueueDaemon {
   private readonly telegramClient: TelegramBotClient | null;
   private readonly telegramBridge: TelegramAcceptanceBridge | null;
   private readonly sentCardKeys = new Map<string, number>();
+  private readonly sentCardsPersistencePath: string | null;
   private readonly pendingDirectAck = new Set<string>();
   private readonly activeRuns = new Map<string, Promise<void>>();
   private readonly maxSentCardKeys: number;
@@ -246,6 +249,13 @@ export class ShipQueueDaemon {
     this.pollIntervalMs = options.pollIntervalMs ?? 5_000;
     this.quotaProbeIntervalMs = 60_000;
     this.maxSentCardKeys = Math.max(1, options.maxSentCardKeys ?? DEFAULT_MAX_SENT_CARD_KEYS);
+    this.sentCardsPersistencePath =
+      options.sentCardsPersistencePath !== undefined
+        ? options.sentCardsPersistencePath
+        : options.config.runner.agent_home
+          ? path.join(options.config.runner.agent_home, "telegram-sent-cards.json")
+          : null;
+    this.loadPersistedSentCardKeys();
     this.bootId = options.bootId ?? crypto.randomUUID();
     let moduleDir = process.cwd();
     try {
@@ -502,6 +512,50 @@ export class ShipQueueDaemon {
     return this.config.telegram?.allowed_chat_ids ?? [];
   }
 
+  private loadPersistedSentCardKeys(): void {
+    if (!this.sentCardsPersistencePath) return;
+    if (!fsSync.existsSync(this.sentCardsPersistencePath)) return;
+    try {
+      const raw = fsSync.readFileSync(this.sentCardsPersistencePath, "utf8");
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return;
+      for (const entry of parsed) {
+        if (
+          Array.isArray(entry) &&
+          typeof entry[0] === "string" &&
+          entry[0].length > 0 &&
+          typeof entry[1] === "number" &&
+          Number.isFinite(entry[1])
+        ) {
+          this.sentCardKeys.set(entry[0], entry[1]);
+        }
+      }
+      while (this.sentCardKeys.size > this.maxSentCardKeys) {
+        const oldestKey = this.sentCardKeys.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.sentCardKeys.delete(oldestKey);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn(`Failed to load persisted Telegram dedup state: ${msg}`);
+    }
+  }
+
+  private persistSentCardKeys(): void {
+    if (!this.sentCardsPersistencePath) return;
+    try {
+      const dir = path.dirname(this.sentCardsPersistencePath);
+      fsSync.mkdirSync(dir, { recursive: true });
+      const tmpPath = `${this.sentCardsPersistencePath}.tmp-${process.pid}`;
+      const entries = Array.from(this.sentCardKeys.entries());
+      fsSync.writeFileSync(tmpPath, JSON.stringify(entries), "utf8");
+      fsSync.renameSync(tmpPath, this.sentCardsPersistencePath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn(`Failed to persist Telegram dedup state: ${msg}`);
+    }
+  }
+
   private rememberSentCardKey(key: string): void {
     if (this.sentCardKeys.has(key)) {
       this.sentCardKeys.delete(key);
@@ -512,6 +566,7 @@ export class ShipQueueDaemon {
       if (oldestKey === undefined) break;
       this.sentCardKeys.delete(oldestKey);
     }
+    this.persistSentCardKeys();
   }
 
   private async sanitizeAllowedScreenshotPath(rawPath: unknown): Promise<string | undefined> {
@@ -1677,7 +1732,11 @@ export class ShipQueueDaemon {
     const chatIds = this.getAllowedChatIds();
     if (chatIds.length === 0) return false;
 
-    if (item.run.status === "WAITING_QUOTA") {
+    if (
+      item.run.status === "WAITING_QUOTA" ||
+      item.run.status === "PAUSED" ||
+      item.package.status === "PAUSED"
+    ) {
       return false;
     }
 
@@ -1781,7 +1840,6 @@ export class ShipQueueDaemon {
           break;
 
         case "PAUSED_RECOVERY":
-        case "PAUSED":
         case "PAUSED_BUDGET":
         case "BLOCKED":
         case "CONFLICT_BLOCKED":
@@ -1811,6 +1869,9 @@ export class ShipQueueDaemon {
     await this.notifyWaitingQuotaCards(cards).catch(() => undefined);
     let dispatched = 0;
     for (const item of cards) {
+      if (item.run.status === "PAUSED" || item.package.status === "PAUSED") {
+        continue;
+      }
       const sent = await this.dispatchCardItem(item);
       if (sent) dispatched += 1;
 

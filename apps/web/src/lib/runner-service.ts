@@ -141,7 +141,6 @@ export const PENDING_CARD_STATUSES: readonly PackageRunStatus[] = [
   "AWAITING_ACCEPTANCE",
   "AWAITING_OWNER_MIGRATION",
   "PAUSED_RECOVERY",
-  "PAUSED",
   "PAUSED_BUDGET",
   "BLOCKED",
   "CONFLICT_BLOCKED",
@@ -3142,8 +3141,8 @@ export async function listPendingCards(
       PENDING_CARD_STATUSES.map((s) => sql`${s}`),
       sql`, `
     )})
-      AND latest.status NOT IN ('SHIPPED', 'CANCELLED')
-      AND p.status NOT IN ('SHIPPED', 'CANCELLED')
+      AND latest.status NOT IN ('SHIPPED', 'CANCELLED', 'PAUSED')
+      AND p.status NOT IN ('SHIPPED', 'CANCELLED', 'PAUSED')
       AND (latest.runner_id IS NULL OR latest.runner_id = ${runnerId})
     ORDER BY latest.updated_at ASC
     LIMIT ${PENDING_CARDS_LIMIT}

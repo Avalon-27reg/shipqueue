@@ -760,6 +760,41 @@ describe("Phase 0B core audit runner fixes (P0-3..P0-6, P1-1, P1-2, P1-8, P1-13,
     currentEventId = 10; // evicted earlier because capacity is 2 (holds 11 and 12)
     const countEvicted = await daemon.dispatchPendingCards();
     expect(countEvicted).toBe(1);
+
+    // Restart check: a fresh ShipQueueDaemon sharing the same agent_home reloads persisted sentCardKeys and does NOT re-spam!
+    const restartedDaemon = new ShipQueueDaemon({
+      config,
+      apiClient,
+      telegramClient: tg.client,
+      maxSentCardKeys: 2
+    });
+    const countAfterRestart = await restartedDaemon.dispatchPendingCards();
+    expect(countAfterRestart).toBe(0);
+
+    // Deliberately PAUSED packages/runs never auto-spam Telegram notifications
+    const pausedDaemon = new ShipQueueDaemon({
+      config,
+      apiClient: {
+        ...apiClient,
+        async getPendingCards() {
+          const base = makeCard();
+          return {
+            cards: [
+              {
+                ...base,
+                run: { ...base.run, id: "99999999-9999-4999-8999-999999999999", status: "PAUSED" },
+                package: { ...base.package, status: "PAUSED" }
+              }
+            ],
+            pending_gates: []
+          };
+        }
+      },
+      telegramClient: tg.client,
+      sentCardsPersistencePath: null
+    });
+    const pausedCount = await pausedDaemon.dispatchPendingCards();
+    expect(pausedCount).toBe(0);
   });
 
   it("7. (P0-4) prod-adapter routes pure CREATE INDEX CONCURRENTLY to SHIPQUEUE_MIGRATION_NO_TX_FILES and rejects mixed CONCURRENTLY + ADD COLUMN", async () => {
