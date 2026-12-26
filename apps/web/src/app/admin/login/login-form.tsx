@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
+import { ThemeToggle } from "../../../components/theme-toggle";
 
 export function AdminLoginForm() {
   const router = useRouter();
@@ -69,6 +70,9 @@ export function AdminLoginForm() {
 
   return (
     <main className="mx-auto flex min-h-screen max-w-md flex-col justify-center px-4 py-16 sm:px-6">
+      <div className="mb-4 flex justify-end">
+        <ThemeToggle compact />
+      </div>
       <div className="rounded-2xl border border-[#E5E1F0] bg-[#FFFFFF] p-6 shadow-[0_8px_30px_rgba(23,21,34,0.04)] sm:p-8">
         <div className="flex items-center gap-2.5">
           <span className="grid h-7 w-7 place-items-center rounded-lg bg-[#7D30EF] text-xs font-semibold text-white">

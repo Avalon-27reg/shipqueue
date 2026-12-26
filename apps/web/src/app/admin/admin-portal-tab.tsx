@@ -138,15 +138,29 @@ function getBucketLabelRu(bucket: ReturnType<typeof derivePortalBucket>): string
 
 function buildDefaultPromoteForm(item: AdminPortalTriageItemDto): PromoteFormState {
   const keyPrefix = item.kind === "bug" ? "portal-bug" : "portal-idea";
+  const cleanBody = item.body.trim();
   return {
     package_key: `${keyPrefix}-${item.public_number}`,
     package_title: item.title.slice(0, 160),
     public_title: item.title.slice(0, 160),
-    public_summary: "",
-    inline_plan_md: `# ${item.title}\n\n- [ ] Фаза 1. Реализация и проверка`,
-    initial_status: "DRAFT",
-    priority_score: item.severity === "blocker" ? 100 : 10,
-    publish_public_card: false,
+    public_summary: item.kind === "idea" ? cleanBody.slice(0, 240) : "",
+    inline_plan_md: [
+      `# ${item.title}`,
+      "",
+      `> **Что получим по итогу:** ${item.title}`,
+      "",
+      cleanBody ? `## Контекст обращения #${item.public_number}\n${cleanBody}\n` : "",
+      "## Фаза 1. Реализация и модульные тесты - [ ]",
+      `- Реализовать задачу по обращению #${item.public_number} и покрыть изменения тестами.`,
+      "",
+      "## Фаза 2. Проверка сборки и регрессии - [ ]",
+      "- Прогнать проверку типов, линтер, сборку и тесты проекта."
+    ]
+      .filter(Boolean)
+      .join("\n"),
+    initial_status: "QUEUED",
+    priority_score: item.severity === "blocker" ? 100 : item.kind === "bug" ? 60 : 50,
+    publish_public_card: item.kind === "idea",
     confirm_pii_checked: false
   };
 }
@@ -220,7 +234,7 @@ export function AdminPortalTab({
   const [loadingItems, setLoadingItems] = useState(false);
   const [scopeAllProjects, setScopeAllProjects] = useState(false);
   const [statusFilter, setStatusFilter] = useState<PortalModerationStatus | "all">(
-    "pending_triage"
+    "all"
   );
   const [kindFilter, setKindFilter] = useState<PortalItemKind | "all">("all");
   const [severityFilter, setSeverityFilter] = useState<PortalItemSeverity | "all">("all");
@@ -693,401 +707,184 @@ export function AdminPortalTab({
         </section>
       ) : null}
 
-      {/* 1. Header, Project Switcher & + Проект */}
-      <section
-        aria-label="Управление проектами и настройками портала"
-        className="rounded-2xl border border-[#E5E1F0] bg-[#FFFFFF] p-5"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E1F0] pb-4">
-          <div>
-            <h1 className="text-base font-semibold text-[#171522]">
-              Портал идей, багов и живой очереди
-            </h1>
-            <p className="mt-0.5 text-xs text-[#5C5773]">
-              Настройка доступа <code className="font-mono-tabular">/p/[slug]</code>, ротация{" "}
-              <code className="font-mono-tabular">bridge_secret</code>, разбор обращений и
-              публикация карточек
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              data-action="toggle-create-project"
-              onClick={() => setShowCreateProject((v) => !v)}
-              className="rounded-xl bg-[#7D30EF] px-3.5 py-2 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#5B1BC4]"
-            >
-              + Проект
-            </button>
-            <button
-              type="button"
-              onClick={onBackToBoard}
-              className="rounded-xl border border-[#D7C6FC] bg-[#F5F0FF] px-3.5 py-2 text-xs font-medium text-[#5B1BC4] transition-colors hover:bg-[#7D30EF] hover:text-[#FFFFFF]"
-            >
-              ← На главный Канбан
-            </button>
-          </div>
-        </div>
-
-        {/* + Проект modal/inline form */}
-        {showCreateProject ? (
-          <form
-            onSubmit={(e) => void handleCreateProject(e)}
-            className="mt-4 space-y-3 rounded-xl border border-[#D7C6FC] bg-[#F8F7FC] p-4 text-xs"
-          >
-            <h2 className="text-sm font-semibold text-[#171522]">Новый проект</h2>
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <label className="block space-y-1">
-                <span className="block text-[#5C5773]">Slug (латиница, цифры, дефис)</span>
-                <input
-                  type="text"
-                  required
-                  value={newSlug}
-                  onChange={(e) => setNewSlug(e.target.value)}
-                  placeholder="acme-crm"
-                  className="font-mono-tabular w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-2 text-xs text-[#171522]"
-                />
-              </label>
-              <label className="block space-y-1">
-                <span className="block text-[#5C5773]">Название проекта</span>
-                <input
-                  type="text"
-                  required
-                  value={newName}
-                  onChange={(e) => setNewName(e.target.value)}
-                  placeholder="Acme CRM"
-                  className="w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-2 text-xs text-[#171522]"
-                />
-              </label>
-              <label className="block space-y-1">
-                <span className="block text-[#5C5773]">Режим очереди (queue_mode)</span>
-                <select
-                  value={newQueueMode}
-                  onChange={(e) => setNewQueueMode(e.target.value as ProjectQueueMode)}
-                  className="w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-2 text-xs text-[#171522]"
-                >
-                  <option value="runner">Авто-раннер (runner)</option>
-                  <option value="manual">Ручной режим (manual)</option>
-                </select>
-              </label>
-              <label className="block space-y-1">
-                <span className="block text-[#5C5773]">Доступ к порталу</span>
-                <select
-                  value={newAccessMode}
-                  onChange={(e) => setNewAccessMode(e.target.value as PortalAccessMode)}
-                  className="w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-2 text-xs text-[#171522]"
-                >
-                  <option value="disabled">Отключён (disabled)</option>
-                  <option value="public">Публичный (public)</option>
-                  <option value="team_bridge">Командный (team_bridge)</option>
-                </select>
-              </label>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-4">
-                <input
-                  type="text"
-                  value={newTagline}
-                  onChange={(e) => setNewTagline(e.target.value)}
-                  placeholder="Подзаголовок портала (необязательно)"
-                  className="w-72 rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-2 text-xs text-[#171522]"
-                />
-                <label className="inline-flex items-center gap-2 text-[#171522]">
-                  <input
-                    type="checkbox"
-                    checked={newAutoPublish}
-                    onChange={(e) => setNewAutoPublish(e.target.checked)}
-                  />
-                  <span>Автопубликация карточек очереди</span>
-                </label>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowCreateProject(false)}
-                  className="rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-1.5 text-xs text-[#5C5773]"
-                >
-                  Отмена
-                </button>
-                <button
-                  type="submit"
-                  disabled={creatingProject || !newSlug.trim() || !newName.trim()}
-                  className="rounded-lg bg-[#7D30EF] px-4 py-1.5 text-xs font-medium text-[#FFFFFF] hover:bg-[#5B1BC4] disabled:opacity-50"
-                >
-                  {creatingProject ? "Создание..." : "Создать проект"}
-                </button>
-              </div>
-            </div>
-          </form>
-        ) : null}
-
-        {/* Project pills */}
-        <div className="mt-4 flex flex-wrap items-center gap-2">
-          {projects.map((proj) => {
-            const isSel = selectedProject?.id === proj.id;
-            return (
-              <button
-                key={proj.id}
-                type="button"
-                onClick={() => onSelectProjectId(proj.id)}
-                className={`rounded-xl border px-3.5 py-1.5 text-xs font-medium transition-colors ${
-                  isSel
-                    ? "border-[#7D30EF] bg-[#7D30EF] text-[#FFFFFF]"
-                    : "border-[#E5E1F0] bg-[#F8F7FC] text-[#171522] hover:border-[#7D30EF]"
-                }`}
-              >
-                {proj.name}{" "}
-                <span className={isSel ? "text-[#EBE1FF]" : "text-[#87829E]"}>
-                  ({proj.portal_access_mode ?? "disabled"})
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Portal Settings for Selected Project */}
-        {selectedProject ? (
-          <div className="mt-4 space-y-4 rounded-xl border border-[#E5E1F0] bg-[#F8F7FC] p-4 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-semibold text-[#171522]">
-                  Настройки портала «{selectedProject.name}»
-                </span>
-                <span className="font-mono-tabular rounded bg-[#FFFFFF] px-2 py-0.5 text-[11px] text-[#5C5773]">
-                  /p/{selectedProject.slug}
-                </span>
-              </div>
-              {accessModeDraft !== "disabled" ? (
-                <a
-                  href={`/p/${encodeURIComponent(selectedProject.slug)}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="rounded-lg border border-[#D7C6FC] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#5B1BC4] hover:border-[#7D30EF]"
-                >
-                  Открыть портал ↗
-                </a>
-              ) : null}
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <label className="block space-y-1">
-                <span className="block text-[#5C5773]">Режим очереди (queue_mode)</span>
-                <select
-                  value={queueModeDraft}
-                  onChange={(e) => setQueueModeDraft(e.target.value as ProjectQueueMode)}
-                  className="w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-2 text-xs text-[#171522]"
-                >
-                  <option value="runner">Авто-раннер (runner)</option>
-                  <option value="manual">Ручной режим (manual)</option>
-                </select>
-              </label>
-
-              <label className="block space-y-1">
-                <span className="block text-[#5C5773]">Режим доступа (portal_access_mode)</span>
-                <select
-                  value={accessModeDraft}
-                  onChange={(e) => setAccessModeDraft(e.target.value as PortalAccessMode)}
-                  className="w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-2 text-xs text-[#171522]"
-                >
-                  <option value="disabled">Отключён (disabled)</option>
-                  <option value="public">Публичный (public)</option>
-                  <option value="team_bridge">Командный (team_bridge)</option>
-                </select>
-              </label>
-
-              <label className="block space-y-1">
-                <span className="block text-[#5C5773]">Подзаголовок портала</span>
-                <input
-                  type="text"
-                  value={taglineDraft}
-                  onChange={(e) => setTaglineDraft(e.target.value)}
-                  placeholder="Идеи, баги и живая очередь"
-                  className="w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-2 text-xs text-[#171522]"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <span className="block text-[#5C5773]">
-                  Командный код ({projectConfig?.has_team_code ? "установлен" : "не задан"})
-                </span>
-                <input
-                  type="password"
-                  value={teamCodeDraft}
-                  onChange={(e) => setTeamCodeDraft(e.target.value)}
-                  placeholder="Новый код (необязательно)"
-                  className="w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-2 text-xs text-[#171522]"
-                />
-              </label>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E5E1F0] pt-3">
-              <label className="inline-flex items-center gap-2 text-[#171522]">
-                <input
-                  type="checkbox"
-                  checked={autoPublishDraft}
-                  onChange={(e) => setAutoPublishDraft(e.target.checked)}
-                />
-                <span>Автопубликация карточек очереди (portal_auto_publish_cards)</span>
-              </label>
-
-              <div className="flex flex-wrap items-center gap-2">
-                {projectConfig?.has_team_code ? (
-                  confirmResetTeamCode ? (
-                    <div
-                      data-confirm-reset-team-code="true"
-                      className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[#F0C8CA] bg-[#FDEBEC] px-2.5 py-1 text-xs"
-                    >
-                      <span className="font-medium text-[#9F2F2D]">Сбросить код?</span>
-                      <button
-                        type="button"
-                        disabled={savingSettings}
-                        onClick={() => void handleSavePortalSettings({ team_code: null })}
-                        className="rounded bg-[#9F2F2D] px-2.5 py-1 font-medium text-[#FFFFFF] hover:bg-[#7F2321] disabled:opacity-50"
-                      >
-                        Подтвердить сброс
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmResetTeamCode(false)}
-                        className="rounded border border-[#E5E1F0] bg-[#FFFFFF] px-2 py-1 text-[#5C5773]"
-                      >
-                        Отмена
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={savingSettings}
-                      onClick={() => setConfirmResetTeamCode(true)}
-                      className="rounded-lg border border-[#F0C8CA] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#9F2F2D] hover:bg-[#FDEBEC] disabled:opacity-50"
-                    >
-                      Сбросить командный код
-                    </button>
-                  )
-                ) : null}
-
-                {projectConfig?.has_bridge_secret && confirmRotateSecret ? (
-                  <div
-                    data-confirm-rotate-secret="true"
-                    className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[#EDE0B5] bg-[#FBF3DB] px-2.5 py-1 text-xs"
-                  >
-                    <span className="font-medium text-[#8A5A00]">
-                      Старый ключ перестанет работать сразу.
-                    </span>
-                    <button
-                      type="button"
-                      disabled={rotatingSecret}
-                      onClick={() => void handleSavePortalSettings({ rotate_bridge_secret: true })}
-                      className="rounded bg-[#8A5A00] px-2.5 py-1 font-medium text-[#FFFFFF] hover:bg-[#6E4700] disabled:opacity-50"
-                    >
-                      {rotatingSecret ? "Выпуск..." : "Подтвердить ротацию"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmRotateSecret(false)}
-                      className="rounded border border-[#E5E1F0] bg-[#FFFFFF] px-2 py-1 text-[#5C5773]"
-                    >
-                      Отмена
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    data-action="rotate-bridge-secret"
-                    disabled={rotatingSecret}
-                    onClick={() => {
-                      if (projectConfig?.has_bridge_secret) {
-                        setConfirmRotateSecret(true);
-                      } else {
-                        void handleSavePortalSettings({ rotate_bridge_secret: true });
-                      }
-                    }}
-                    className="rounded-lg border border-[#D7C6FC] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#5B1BC4] hover:border-[#7D30EF] disabled:opacity-50"
-                  >
-                    {rotatingSecret
-                      ? "Выпуск..."
-                      : projectConfig?.has_bridge_secret
-                        ? "Ротировать bridge_secret"
-                        : "Выпустить bridge_secret"}
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  disabled={savingSettings}
-                  onClick={() => void handleSavePortalSettings()}
-                  className="rounded-lg bg-[#7D30EF] px-4 py-1.5 text-xs font-medium text-[#FFFFFF] hover:bg-[#5B1BC4] disabled:opacity-50"
-                >
-                  {savingSettings ? "Сохранение..." : "Сохранить настройки"}
-                </button>
-              </div>
-            </div>
-          </div>
-        ) : null}
-      </section>
-
-      {/* 2. Triage Inbox */}
+      {/* 1. Clean Triage Inbox FIRST (Projects + Segmented Tabs: Все / На разборе / Идеи / Баги / В работе / Сделано) */}
       <section
         aria-label="Триаж обращений портала"
         className="rounded-2xl border border-[#E5E1F0] bg-[#FFFFFF] p-5"
       >
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5E1F0] pb-4">
           <div>
-            <h2 className="text-sm font-semibold text-[#171522]">
-              Триаж обращений ({items.length})
-            </h2>
-            <p className="text-xs text-[#5C5773]">
-              Одобрение идей, приём багов, слияние дубликатов, привязка к пакетам и создание новых
-              пакетов
+            <h1 className="text-base font-semibold text-[#171522]">
+              Идеи и баги ({items.length})
+            </h1>
+            <p className="mt-0.5 text-xs text-[#5C5773]">
+              Выберите вкладку ниже или отправьте обращение сразу в очередь разработки одной кнопкой
             </p>
           </div>
-          <button
-            type="button"
-            disabled={loadingItems}
-            onClick={() => void fetchPortalItems()}
-            className="rounded-xl border border-[#E5E1F0] bg-[#F8F7FC] px-3 py-1.5 text-xs font-medium text-[#171522] hover:border-[#7D30EF] disabled:opacity-50"
-          >
-            {loadingItems ? "Обновление..." : "Обновить список"}
-          </button>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {selectedProject && selectedProject.portal_access_mode !== "disabled" ? (
+              <>
+                <a
+                  href={`/p/${encodeURIComponent(selectedProject.slug)}?type=idea`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="rounded-xl bg-[#7D30EF] px-3.5 py-2 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#5B1BC4]"
+                >
+                  + Предложить идею / баг
+                </a>
+                <a
+                  href={`/p/${encodeURIComponent(selectedProject.slug)}?tab=ideas`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="rounded-xl border border-[#D7C6FC] bg-[#F5F0FF] px-3.5 py-2 text-xs font-medium text-[#5B1BC4] transition-colors hover:border-[#7D30EF]"
+                >
+                  Витрина «Идеи» (/p/{selectedProject.slug})
+                </a>
+              </>
+            ) : null}
+            <button
+              type="button"
+              disabled={loadingItems}
+              onClick={() => void fetchPortalItems()}
+              className="rounded-xl border border-[#E5E1F0] bg-[#F8F7FC] px-3 py-2 text-xs font-medium text-[#171522] hover:border-[#7D30EF] disabled:opacity-50"
+            >
+              {loadingItems ? "Обновление..." : "Обновить"}
+            </button>
+            <button
+              type="button"
+              onClick={onBackToBoard}
+              className="rounded-xl border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-2 text-xs font-medium text-[#5C5773] transition-colors hover:border-[#7D30EF] hover:text-[#171522]"
+            >
+              На Канбан
+            </button>
+          </div>
         </div>
 
-        {/* Filters */}
-        <div className="mt-4 flex flex-wrap items-center gap-2 text-xs">
-          <label className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E1F0] bg-[#F8F7FC] px-3 py-1.5">
-            <input
-              type="checkbox"
-              checked={scopeAllProjects}
-              onChange={(e) => setScopeAllProjects(e.target.checked)}
-            />
-            <span>Все проекты</span>
-          </label>
-
-          <select
-            aria-label="Фильтр по статусу"
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as PortalModerationStatus | "all")}
-            className="rounded-xl border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-1.5 text-xs text-[#171522]"
+        {/* Project Selector Pills (clean human names) */}
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setScopeAllProjects(true)}
+            className={`rounded-xl border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+              scopeAllProjects
+                ? "border-[#7D30EF] bg-[#7D30EF] text-[#FFFFFF]"
+                : "border-[#E5E1F0] bg-[#F8F7FC] text-[#171522] hover:border-[#7D30EF]"
+            }`}
           >
-            <option value="all">Все статусы</option>
-            <option value="pending_triage">На разборе (pending_triage)</option>
-            <option value="approved_public">Опубликованные идеи</option>
-            <option value="owner_only_accepted">Принятые баги</option>
-            <option value="linked_to_queue">Привязано к очереди</option>
-            <option value="shipped">Сделано</option>
-            <option value="duplicate">Дубликаты</option>
-            <option value="declined">Отклонённые</option>
-          </select>
+            Все проекты
+          </button>
+          {projects.map((proj) => {
+            const isSel = !scopeAllProjects && selectedProject?.id === proj.id;
+            return (
+              <button
+                key={proj.id}
+                type="button"
+                onClick={() => {
+                  setScopeAllProjects(false);
+                  onSelectProjectId(proj.id);
+                }}
+                className={`rounded-xl border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                  isSel
+                    ? "border-[#7D30EF] bg-[#7D30EF] text-[#FFFFFF]"
+                    : "border-[#E5E1F0] bg-[#F8F7FC] text-[#171522] hover:border-[#7D30EF]"
+                }`}
+              >
+                {proj.name}
+              </button>
+            );
+          })}
+        </div>
 
-          <select
-            aria-label="Фильтр по типу"
-            value={kindFilter}
-            onChange={(e) => setKindFilter(e.target.value as PortalItemKind | "all")}
-            className="rounded-xl border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-1.5 text-xs text-[#171522]"
-          >
-            <option value="all">Баги и идеи</option>
-            <option value="bug">Только баги</option>
-            <option value="idea">Только идеи</option>
-          </select>
+        {/* Clear Human Sub-Tabs: Все | На разборе | Идеи | Баги | В работе | Сделано | Отклонённые */}
+        <div
+          role="tablist"
+          aria-label="Разделы идей и багов"
+          className="mt-3 flex flex-wrap items-center justify-between gap-2 border-b border-[#E5E1F0] pb-3 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            {[
+              {
+                id: "all",
+                label: "Все обращения",
+                active: statusFilter === "all" && kindFilter === "all",
+                apply: () => {
+                  setStatusFilter("all");
+                  setKindFilter("all");
+                }
+              },
+              {
+                id: "pending",
+                label: "На разборе",
+                active: statusFilter === "pending_triage" && kindFilter === "all",
+                apply: () => {
+                  setStatusFilter("pending_triage");
+                  setKindFilter("all");
+                }
+              },
+              {
+                id: "ideas",
+                label: "Идеи",
+                active: kindFilter === "idea" && statusFilter === "all",
+                apply: () => {
+                  setKindFilter("idea");
+                  setStatusFilter("all");
+                }
+              },
+              {
+                id: "bugs",
+                label: "Баги",
+                active: kindFilter === "bug" && statusFilter === "all",
+                apply: () => {
+                  setKindFilter("bug");
+                  setStatusFilter("all");
+                }
+              },
+              {
+                id: "in_work",
+                label: "В очереди работы",
+                active: statusFilter === "linked_to_queue",
+                apply: () => {
+                  setStatusFilter("linked_to_queue");
+                  setKindFilter("all");
+                }
+              },
+              {
+                id: "shipped",
+                label: "Сделано",
+                active: statusFilter === "shipped",
+                apply: () => {
+                  setStatusFilter("shipped");
+                  setKindFilter("all");
+                }
+              },
+              {
+                id: "declined",
+                label: "Отклонённые",
+                active: statusFilter === "declined",
+                apply: () => {
+                  setStatusFilter("declined");
+                  setKindFilter("all");
+                }
+              }
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                data-triage-subtab={tab.id}
+                aria-selected={tab.active}
+                onClick={tab.apply}
+                className={`rounded-xl border px-3 py-1.5 font-medium transition-colors ${
+                  tab.active
+                    ? "border-[#7D30EF] bg-[#F5F0FF] text-[#5B1BC4]"
+                    : "border-[#E5E1F0] bg-[#FFFFFF] text-[#5C5773] hover:border-[#7D30EF] hover:text-[#171522]"
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
 
           <select
             aria-label="Фильтр по критичности"
@@ -1097,10 +894,45 @@ export function AdminPortalTab({
             className="rounded-xl border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-1.5 text-xs text-[#171522]"
           >
             <option value="all">Любая критичность</option>
-            <option value="blocker">Блокер (blocker)</option>
-            <option value="normal">Обычный (normal)</option>
-            <option value="minor">Мелочь (minor)</option>
+            <option value="blocker">Блокер</option>
+            <option value="normal">Обычный</option>
+            <option value="minor">Мелочь</option>
           </select>
+        </div>
+
+        {/* 4-Step Triage Pipeline Guide */}
+        <div
+          data-portal-pipeline-guide="true"
+          className="mt-3 grid gap-2 rounded-xl border border-[#E5E1F0] bg-[#F8F7FC] p-3 text-xs sm:grid-cols-4"
+        >
+          <div>
+            <span className="font-mono-tabular font-semibold text-[#5B1BC4]">1. На разборе</span>
+            <p className="mt-0.5 text-[11px] text-[#5C5773]">
+              Новое обращение видит только владелец
+            </p>
+          </div>
+          <div>
+            <span className="font-mono-tabular font-semibold text-[#5B1BC4]">
+              2. Вкладка «Идеи» (голосование)
+            </span>
+            <p className="mt-0.5 text-[11px] text-[#5C5773]">
+              Публикует идею на витрине для сбора голосов без запуска кода
+            </p>
+          </div>
+          <div>
+            <span className="font-mono-tabular font-semibold text-[#5B1BC4]">
+              3. В очереди ShipQueue
+            </span>
+            <p className="mt-0.5 text-[11px] text-[#5C5773]">
+              Кнопка «Сразу в работу (в очередь)» запускает разработку в 1 клик
+            </p>
+          </div>
+          <div>
+            <span className="font-mono-tabular font-semibold text-[#2E5A32]">4. Сделано</span>
+            <p className="mt-0.5 text-[11px] text-[#5C5773]">
+              После выката карточка закрывается сама и уведомляет авторов
+            </p>
+          </div>
         </div>
 
         {items.length === 0 ? (
@@ -1200,22 +1032,76 @@ export function AdminPortalTab({
                     </div>
                   ) : null}
 
-                  {/* Decision note */}
-                  <div className="mt-3">
-                    <input
-                      type="text"
-                      value={note}
-                      onChange={(e) =>
-                        setDecisionNotes((prev) => ({ ...prev, [item.id]: e.target.value }))
-                      }
-                      placeholder="Комментарий владельца (для отказа минимум 10 символов)"
-                      className="w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-1.5 text-xs text-[#171522]"
-                    />
-                  </div>
+                  {item.moderation_status === "approved_public" && !item.linked_package_id ? (
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#D7C6FC] bg-[#F5F0FF] px-3 py-2 text-xs text-[#5B1BC4]">
+                      <span>
+                        Идея открыта во вкладке «Идеи» для голосования, но ещё не запущена в
+                        разработку - нажмите «Сразу в работу (в очередь)», чтобы поставить задачу
+                        раннеру
+                      </span>
+                      <a
+                        href={`/p/${encodeURIComponent(item.project_slug)}?tab=ideas`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-medium underline"
+                      >
+                        Открыть во вкладке «Идеи» (/p/{item.project_slug})
+                      </a>
+                    </div>
+                  ) : null}
 
-                  {/* Primary Triage Action Buttons */}
+                  {item.linked_package_id ? (
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#CFE1CD] bg-[#EDF3EC] px-3 py-2 text-xs text-[#2E5A32]">
+                      <span>
+                        В очереди разработки:{" "}
+                        <strong className="font-mono-tabular">
+                          {projectPackages.find((p) => p.id === item.linked_package_id)?.key ??
+                            item.linked_package_id.slice(0, 8)}
+                        </strong>{" "}
+                        (
+                        {STATUS_LABELS_RU[
+                          projectPackages.find((p) => p.id === item.linked_package_id)?.status ??
+                            "QUEUED"
+                        ] ?? "В очереди"}
+                        ) - карточка закроется в «Сделано» автоматически после выката
+                      </span>
+                      <button
+                        type="button"
+                        onClick={onBackToBoard}
+                        className="font-medium underline"
+                      >
+                        Открыть на Канбане
+                      </button>
+                    </div>
+                  ) : null}
+
+                  {/* Clean Primary Triage Action Buttons (2-3 clear actions) */}
                   <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
-                    {item.kind === "idea" ? (
+                    {!item.linked_package_id &&
+                    item.moderation_status !== "shipped" &&
+                    item.moderation_status !== "declined" &&
+                    item.moderation_status !== "duplicate" ? (
+                      <button
+                        type="button"
+                        data-action="queue-now"
+                        disabled={isBusy}
+                        onClick={() =>
+                          void handleTriageDecision(
+                            item,
+                            {
+                              action: "queue_now",
+                              decision_note: note.trim() || null
+                            },
+                            `Обращение #${item.public_number} поставлено в очередь разработки (QUEUED)`
+                          )
+                        }
+                        className="rounded-lg bg-[#7D30EF] px-3.5 py-1.5 font-medium text-[#FFFFFF] transition-colors hover:bg-[#5B1BC4] disabled:opacity-50"
+                      >
+                        Сразу в работу (в очередь)
+                      </button>
+                    ) : null}
+
+                    {item.kind === "idea" && item.moderation_status === "pending_triage" ? (
                       <button
                         type="button"
                         disabled={isBusy}
@@ -1226,14 +1112,14 @@ export function AdminPortalTab({
                               action: "approve_public",
                               decision_note: note.trim() || null
                             },
-                            `Идея #${item.public_number} опубликована`
+                            `Идея #${item.public_number} опубликована во вкладке «Идеи» (/p/${item.project_slug}?tab=ideas)`
                           )
                         }
-                        className="rounded-lg bg-[#7D30EF] px-3 py-1.5 font-medium text-[#FFFFFF] hover:bg-[#5B1BC4] disabled:opacity-50"
+                        className="rounded-lg border border-[#D7C6FC] bg-[#F5F0FF] px-3 py-1.5 font-medium text-[#5B1BC4] transition-colors hover:border-[#7D30EF] disabled:opacity-50"
                       >
-                        Опубликовать в Идеи
+                        На голосование в «Идеи»
                       </button>
-                    ) : (
+                    ) : item.kind === "bug" && item.moderation_status === "pending_triage" ? (
                       <button
                         type="button"
                         disabled={isBusy}
@@ -1244,71 +1130,63 @@ export function AdminPortalTab({
                               action: "accept_private_bug",
                               decision_note: note.trim() || null
                             },
-                            `Баг #${item.public_number} принят в работу`
+                            `Баг #${item.public_number} отмечен принятым`
                           )
                         }
-                        className="rounded-lg bg-[#7D30EF] px-3 py-1.5 font-medium text-[#FFFFFF] hover:bg-[#5B1BC4] disabled:opacity-50"
+                        className="rounded-lg border border-[#D7C6FC] bg-[#F5F0FF] px-3 py-1.5 font-medium text-[#5B1BC4] transition-colors hover:border-[#7D30EF] disabled:opacity-50"
                       >
-                        Принять баг в работу
+                        Принять без автоочереди
                       </button>
-                    )}
+                    ) : null}
+
+                    {item.moderation_status !== "shipped" ? (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() =>
+                          void handleTriageDecision(
+                            item,
+                            {
+                              action: "mark_item_shipped",
+                              decision_note: note.trim() || null
+                            },
+                            `Обращение #${item.public_number} отмечено сделанным`
+                          )
+                        }
+                        className="rounded-lg border border-[#CFE1CD] bg-[#EDF3EC] px-3 py-1.5 font-medium text-[#2E5A32] hover:border-[#2E5A32] disabled:opacity-50"
+                      >
+                        Отметить сделанным
+                      </button>
+                    ) : null}
 
                     <button
                       type="button"
                       disabled={isBusy}
-                      onClick={() =>
-                        void handleTriageDecision(
-                          item,
-                          {
-                            action: "mark_item_shipped",
-                            decision_note: note.trim() || null
-                          },
-                          `Обращение #${item.public_number} отмечено сделанным`
-                        )
-                      }
-                      className="rounded-lg border border-[#CFE1CD] bg-[#EDF3EC] px-3 py-1.5 font-medium text-[#2E5A32] hover:border-[#2E5A32] disabled:opacity-50"
-                    >
-                      Отметить сделанным
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={isBusy || note.trim().length < MIN_DECLINE_NOTE_LENGTH}
                       onClick={() => setConfirmDeclineItemId(item.id)}
-                      title="Для отклонения укажите причину от 10 символов"
                       className="rounded-lg border border-[#F0C8CA] bg-[#FFFFFF] px-3 py-1.5 font-medium text-[#9F2F2D] hover:bg-[#FDEBEC] disabled:opacity-40"
                     >
                       Отклонить
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() =>
-                        setPromoteForms((prev) => {
-                          if (prev[item.id]) {
-                            const copy = { ...prev };
-                            delete copy[item.id];
-                            return copy;
-                          }
-                          return { ...prev, [item.id]: buildDefaultPromoteForm(item) };
-                        })
-                      }
-                      className="rounded-lg border border-[#D7C6FC] bg-[#FFFFFF] px-3 py-1.5 font-medium text-[#5B1BC4] hover:border-[#7D30EF] disabled:opacity-50"
-                    >
-                      {promote ? "Скрыть создание пакета" : "Создать пакет"}
                     </button>
                   </div>
 
                   {isConfirmingDecline ? (
                     <div
                       data-confirm-decline={item.id}
-                      className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#F0C8CA] bg-[#FDEBEC] px-3.5 py-2.5 text-xs"
+                      className="mt-3 space-y-2 rounded-lg border border-[#F0C8CA] bg-[#FDEBEC] px-3.5 py-2.5 text-xs"
                     >
-                      <span className="text-[#9F2F2D]">
-                        Отклонить обращение #{item.public_number}? Все прикреплённые скриншоты будут
-                        безвозвратно удалены.
-                      </span>
+                      <p className="text-[#9F2F2D]">
+                        Укажите короткую причину отказа (от {MIN_DECLINE_NOTE_LENGTH} символов).
+                        Прикреплённые скриншоты будут удалены.
+                      </p>
+                      <input
+                        type="text"
+                        value={note}
+                        onChange={(e) =>
+                          setDecisionNotes((prev) => ({ ...prev, [item.id]: e.target.value }))
+                        }
+                        placeholder="Причина отказа (минимум 10 символов)"
+                        className="w-full rounded-lg border border-[#F0C8CA] bg-[#FFFFFF] px-3 py-1.5 text-xs text-[#171522]"
+                      />
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
@@ -1338,86 +1216,123 @@ export function AdminPortalTab({
                     </div>
                   ) : null}
 
-                  {/* Link to Package & Mark Duplicate inline pickers */}
-                  <div className="mt-3 grid gap-2 border-t border-[#E5E1F0] pt-3 text-xs sm:grid-cols-2">
-                    <div className="flex items-center gap-2">
-                      <select
-                        aria-label="Выбрать пакет для привязки"
-                        value={linkPackageTargets[item.id] ?? ""}
+                  {/* Secondary actions collapsed cleanly inside <details> */}
+                  <details open={Boolean(promote)} className="mt-3 border-t border-[#E5E1F0] pt-2.5 text-xs">
+                    <summary className="cursor-pointer select-none font-medium text-[#5C5773] hover:text-[#171522]">
+                      Ещё действия (комментарий, дубликат, привязка к пакету, ручной план)
+                    </summary>
+                    <div className="mt-3 space-y-3">
+                      <input
+                        type="text"
+                        value={note}
                         onChange={(e) =>
-                          setLinkPackageTargets((prev) => ({
-                            ...prev,
-                            [item.id]: e.target.value
-                          }))
+                          setDecisionNotes((prev) => ({ ...prev, [item.id]: e.target.value }))
                         }
-                        className="min-w-0 flex-1 rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5 text-xs text-[#171522]"
-                      >
-                        <option value="">Привязать к пакету...</option>
-                        {projectPackages.map((pkg) => (
-                          <option key={pkg.id} value={pkg.id}>
-                            {pkg.key} — {pkg.title} ({pkg.status})
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        type="button"
-                        disabled={isBusy || !linkPackageTargets[item.id]}
-                        onClick={() =>
-                          void handleTriageDecision(
-                            item,
-                            {
-                              action: "link_to_package",
-                              package_id: linkPackageTargets[item.id],
-                              decision_note: note.trim() || null
-                            },
-                            `Обращение #${item.public_number} привязано к пакету`
-                          )
-                        }
-                        className="shrink-0 rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5 font-medium text-[#171522] hover:border-[#7D30EF] disabled:opacity-40"
-                      >
-                        Привязать
-                      </button>
-                    </div>
+                        placeholder="Комментарий владельца (виден автору обращения)"
+                        className="w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-1.5 text-xs text-[#171522]"
+                      />
 
-                    <div className="flex items-center gap-2">
-                      <select
-                        aria-label="Выбрать оригинал для дубликата"
-                        value={duplicateTargets[item.id] ?? ""}
-                        onChange={(e) =>
-                          setDuplicateTargets((prev) => ({
-                            ...prev,
-                            [item.id]: e.target.value
-                          }))
-                        }
-                        className="min-w-0 flex-1 rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5 text-xs text-[#171522]"
-                      >
-                        <option value="">Дубликат обращения...</option>
-                        {siblingItems.map((sib) => (
-                          <option key={sib.id} value={sib.id}>
-                            #{sib.public_number} — {sib.title}
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        type="button"
-                        disabled={isBusy || !duplicateTargets[item.id]}
-                        onClick={() =>
-                          void handleTriageDecision(
-                            item,
-                            {
-                              action: "mark_duplicate",
-                              duplicate_of_item_id: duplicateTargets[item.id],
-                              decision_note: note.trim() || null
-                            },
-                            `Обращение #${item.public_number} объединено как дубликат`
-                          )
-                        }
-                        className="shrink-0 rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5 font-medium text-[#171522] hover:border-[#7D30EF] disabled:opacity-40"
-                      >
-                        Дубликат
-                      </button>
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        <div className="flex items-center gap-2">
+                          <select
+                            aria-label="Выбрать пакет для привязки"
+                            value={linkPackageTargets[item.id] ?? ""}
+                            onChange={(e) =>
+                              setLinkPackageTargets((prev) => ({
+                                ...prev,
+                                [item.id]: e.target.value
+                              }))
+                            }
+                            className="min-w-0 flex-1 rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5 text-xs text-[#171522]"
+                          >
+                            <option value="">Привязать к пакету...</option>
+                            {projectPackages.map((pkg) => (
+                              <option key={pkg.id} value={pkg.id}>
+                                {pkg.key} — {pkg.title} ({pkg.status})
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={isBusy || !linkPackageTargets[item.id]}
+                            onClick={() =>
+                              void handleTriageDecision(
+                                item,
+                                {
+                                  action: "link_to_package",
+                                  package_id: linkPackageTargets[item.id],
+                                  decision_note: note.trim() || null
+                                },
+                                `Обращение #${item.public_number} привязано к пакету`
+                              )
+                            }
+                            className="shrink-0 rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5 font-medium text-[#171522] hover:border-[#7D30EF] disabled:opacity-40"
+                          >
+                            Привязать
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <select
+                            aria-label="Выбрать оригинал для дубликата"
+                            value={duplicateTargets[item.id] ?? ""}
+                            onChange={(e) =>
+                              setDuplicateTargets((prev) => ({
+                                ...prev,
+                                [item.id]: e.target.value
+                              }))
+                            }
+                            className="min-w-0 flex-1 rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5 text-xs text-[#171522]"
+                          >
+                            <option value="">Дубликат обращения...</option>
+                            {siblingItems.map((sib) => (
+                              <option key={sib.id} value={sib.id}>
+                                #{sib.public_number} — {sib.title}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={isBusy || !duplicateTargets[item.id]}
+                            onClick={() =>
+                              void handleTriageDecision(
+                                item,
+                                {
+                                  action: "mark_duplicate",
+                                  duplicate_of_item_id: duplicateTargets[item.id],
+                                  decision_note: note.trim() || null
+                                },
+                                `Обращение #${item.public_number} объединено как дубликат`
+                              )
+                            }
+                            className="shrink-0 rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5 font-medium text-[#171522] hover:border-[#7D30EF] disabled:opacity-40"
+                          >
+                            Дубликат
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() =>
+                            setPromoteForms((prev) => {
+                              if (prev[item.id]) {
+                                const copy = { ...prev };
+                                delete copy[item.id];
+                                return copy;
+                              }
+                              return { ...prev, [item.id]: buildDefaultPromoteForm(item) };
+                            })
+                          }
+                          className="rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-1.5 font-medium text-[#5C5773] hover:border-[#7D30EF] hover:text-[#171522] disabled:opacity-50"
+                        >
+                          {promote ? "Скрыть настройку пакета" : "Настроить пакет вручную"}
+                        </button>
+                      </div>
                     </div>
-                  </div>
+                  </details>
 
                   {/* Promote to Package Drawer */}
                   {promote ? (
@@ -1622,6 +1537,294 @@ export function AdminPortalTab({
           </div>
         )}
       </section>
+
+      {/* 2. Advanced Portal Settings, Public Card Editor & Storage (collapsed by default so Triage stays clean) */}
+      <details
+        open={Boolean(revealedBridgeSecret || confirmRotateSecret || showCreateProject)}
+        className="rounded-2xl border border-[#E5E1F0] bg-[#FFFFFF] p-5"
+      >
+        <summary className="cursor-pointer select-none text-sm font-semibold text-[#171522]">
+          Настройки портала, ключи доступа, карточки витрины и хранилище
+        </summary>
+        <div className="mt-4 space-y-5 border-t border-[#E5E1F0] pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-[#171522]">
+                Управление доступом к порталу проектов
+              </h2>
+              <p className="mt-0.5 text-xs text-[#5C5773]">
+                Режим доступа, командный код и серверные ключи интеграции
+              </p>
+            </div>
+            <button
+              type="button"
+              data-action="toggle-create-project"
+              onClick={() => setShowCreateProject((v) => !v)}
+              className="rounded-xl bg-[#7D30EF] px-3.5 py-2 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#5B1BC4]"
+            >
+              + Проект
+            </button>
+          </div>
+
+          {showCreateProject ? (
+            <form
+              onSubmit={(e) => void handleCreateProject(e)}
+              className="space-y-3 rounded-xl border border-[#D7C6FC] bg-[#F8F7FC] p-4 text-xs"
+            >
+              <h3 className="text-sm font-semibold text-[#171522]">Новый проект</h3>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <label className="block space-y-1">
+                  <span className="block text-[#5C5773]">Slug (латиница, цифры, дефис)</span>
+                  <input
+                    type="text"
+                    required
+                    value={newSlug}
+                    onChange={(e) => setNewSlug(e.target.value)}
+                    placeholder="acme-crm"
+                    className="font-mono-tabular w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-2 text-xs text-[#171522]"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="block text-[#5C5773]">Название проекта</span>
+                  <input
+                    type="text"
+                    required
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    placeholder="Acme CRM"
+                    className="w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-2 text-xs text-[#171522]"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="block text-[#5C5773]">Режим очереди</span>
+                  <select
+                    value={newQueueMode}
+                    onChange={(e) => setNewQueueMode(e.target.value as ProjectQueueMode)}
+                    className="w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-2 text-xs text-[#171522]"
+                  >
+                    <option value="runner">Авто-раннер</option>
+                    <option value="manual">Ручной режим</option>
+                  </select>
+                </label>
+                <label className="block space-y-1">
+                  <span className="block text-[#5C5773]">Доступ к порталу</span>
+                  <select
+                    value={newAccessMode}
+                    onChange={(e) => setNewAccessMode(e.target.value as PortalAccessMode)}
+                    className="w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-2 text-xs text-[#171522]"
+                  >
+                    <option value="disabled">Отключён</option>
+                    <option value="public">Публичный</option>
+                    <option value="team_bridge">Командный</option>
+                  </select>
+                </label>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-4">
+                  <input
+                    type="text"
+                    value={newTagline}
+                    onChange={(e) => setNewTagline(e.target.value)}
+                    placeholder="Подзаголовок портала (необязательно)"
+                    className="w-72 rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-2 text-xs text-[#171522]"
+                  />
+                  <label className="inline-flex items-center gap-2 text-[#171522]">
+                    <input
+                      type="checkbox"
+                      checked={newAutoPublish}
+                      onChange={(e) => setNewAutoPublish(e.target.checked)}
+                    />
+                    <span>Автопубликация карточек очереди</span>
+                  </label>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateProject(false)}
+                    className="rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-3 py-1.5 text-xs text-[#5C5773]"
+                  >
+                    Отмена
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={creatingProject || !newSlug.trim() || !newName.trim()}
+                    className="rounded-lg bg-[#7D30EF] px-4 py-1.5 text-xs font-medium text-[#FFFFFF] hover:bg-[#5B1BC4] disabled:opacity-50"
+                  >
+                    {creatingProject ? "Создание..." : "Создать проект"}
+                  </button>
+                </div>
+              </div>
+            </form>
+          ) : null}
+
+          {selectedProject ? (
+            <div className="space-y-4 rounded-xl border border-[#E5E1F0] bg-[#F8F7FC] p-4 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-[#171522]">
+                    Настройки портала «{selectedProject.name}»
+                  </span>
+                  <span className="font-mono-tabular rounded bg-[#FFFFFF] px-2 py-0.5 text-[11px] text-[#5C5773]">
+                    /p/{selectedProject.slug}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <label className="block space-y-1">
+                  <span className="block text-[#5C5773]">Режим очереди</span>
+                  <select
+                    value={queueModeDraft}
+                    onChange={(e) => setQueueModeDraft(e.target.value as ProjectQueueMode)}
+                    className="w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-2 text-xs text-[#171522]"
+                  >
+                    <option value="runner">Авто-раннер</option>
+                    <option value="manual">Ручной режим</option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="block text-[#5C5773]">Режим доступа</span>
+                  <select
+                    value={accessModeDraft}
+                    onChange={(e) => setAccessModeDraft(e.target.value as PortalAccessMode)}
+                    className="w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-2 text-xs text-[#171522]"
+                  >
+                    <option value="disabled">Отключён</option>
+                    <option value="public">Публичный</option>
+                    <option value="team_bridge">Командный</option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="block text-[#5C5773]">Подзаголовок портала</span>
+                  <input
+                    type="text"
+                    value={taglineDraft}
+                    onChange={(e) => setTaglineDraft(e.target.value)}
+                    placeholder="Идеи, баги и живая очередь"
+                    className="w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-2 text-xs text-[#171522]"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="block text-[#5C5773]">
+                    Командный код ({projectConfig?.has_team_code ? "установлен" : "не задан"})
+                  </span>
+                  <input
+                    type="password"
+                    value={teamCodeDraft}
+                    onChange={(e) => setTeamCodeDraft(e.target.value)}
+                    placeholder="Новый код (необязательно)"
+                    className="w-full rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-2 text-xs text-[#171522]"
+                  />
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E5E1F0] pt-3">
+                <label className="inline-flex items-center gap-2 text-[#171522]">
+                  <input
+                    type="checkbox"
+                    checked={autoPublishDraft}
+                    onChange={(e) => setAutoPublishDraft(e.target.checked)}
+                  />
+                  <span>Автопубликация карточек очереди</span>
+                </label>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {projectConfig?.has_team_code ? (
+                    confirmResetTeamCode ? (
+                      <div
+                        data-confirm-reset-team-code="true"
+                        className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[#F0C8CA] bg-[#FDEBEC] px-2.5 py-1 text-xs"
+                      >
+                        <span className="font-medium text-[#9F2F2D]">Сбросить код?</span>
+                        <button
+                          type="button"
+                          disabled={savingSettings}
+                          onClick={() => void handleSavePortalSettings({ team_code: null })}
+                          className="rounded bg-[#9F2F2D] px-2.5 py-1 font-medium text-[#FFFFFF] hover:bg-[#7F2321] disabled:opacity-50"
+                        >
+                          Подтвердить сброс
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmResetTeamCode(false)}
+                          className="rounded border border-[#E5E1F0] bg-[#FFFFFF] px-2 py-1 text-[#5C5773]"
+                        >
+                          Отмена
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={savingSettings}
+                        onClick={() => setConfirmResetTeamCode(true)}
+                        className="rounded-lg border border-[#F0C8CA] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#9F2F2D] hover:bg-[#FDEBEC] disabled:opacity-50"
+                      >
+                        Сбросить командный код
+                      </button>
+                    )
+                  ) : null}
+
+                  {projectConfig?.has_bridge_secret && confirmRotateSecret ? (
+                    <div
+                      data-confirm-rotate-secret="true"
+                      className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[#EDE0B5] bg-[#FBF3DB] px-2.5 py-1 text-xs"
+                    >
+                      <span className="font-medium text-[#8A5A00]">
+                        Старый ключ перестанет работать сразу.
+                      </span>
+                      <button
+                        type="button"
+                        disabled={rotatingSecret}
+                        onClick={() => void handleSavePortalSettings({ rotate_bridge_secret: true })}
+                        className="rounded bg-[#8A5A00] px-2.5 py-1 font-medium text-[#FFFFFF] hover:bg-[#6E4700] disabled:opacity-50"
+                      >
+                        {rotatingSecret ? "Выпуск..." : "Подтвердить ротацию"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRotateSecret(false)}
+                        className="rounded border border-[#E5E1F0] bg-[#FFFFFF] px-2 py-1 text-[#5C5773]"
+                      >
+                        Отмена
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      data-action="rotate-bridge-secret"
+                      disabled={rotatingSecret}
+                      onClick={() => {
+                        if (projectConfig?.has_bridge_secret) {
+                          setConfirmRotateSecret(true);
+                        } else {
+                          void handleSavePortalSettings({ rotate_bridge_secret: true });
+                        }
+                      }}
+                      className="rounded-lg border border-[#D7C6FC] bg-[#FFFFFF] px-3 py-1.5 text-xs font-medium text-[#5B1BC4] hover:border-[#7D30EF] disabled:opacity-50"
+                    >
+                      {rotatingSecret
+                        ? "Выпуск..."
+                        : projectConfig?.has_bridge_secret
+                          ? "Ротировать ключ моста"
+                          : "Выпустить ключ моста"}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={savingSettings}
+                    onClick={() => void handleSavePortalSettings()}
+                    className="rounded-lg bg-[#7D30EF] px-4 py-1.5 text-xs font-medium text-[#FFFFFF] hover:bg-[#5B1BC4] disabled:opacity-50"
+                  >
+                    {savingSettings ? "Сохранение..." : "Сохранить настройки"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : null}
 
       {/* 3. Public Roadmap Card Editor */}
       {selectedProject ? (
@@ -1877,6 +2080,8 @@ export function AdminPortalTab({
           </div>
         </div>
       </section>
+        </div>
+      </details>
 
       {/* Lightbox for attachment preview */}
       {lightboxUrl ? (

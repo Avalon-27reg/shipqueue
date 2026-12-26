@@ -11,6 +11,7 @@ import type {
   PublicRoadmapCardDto
 } from "@shipqueue/contracts";
 import { PortalSubmitModal } from "./portal-submit-modal";
+import { ThemeToggle } from "../../../components/theme-toggle";
 
 export type PortalViewTab = "roadmap" | "ideas" | "mine";
 
@@ -413,12 +414,22 @@ export function PortalClient({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            <ThemeToggle />
+
+            <button
+              type="button"
+              onClick={() => openSubmitModal("idea")}
+              className="min-h-[44px] rounded-xl bg-[#7D30EF] px-4 py-2.5 text-sm font-medium text-[#FFFFFF] transition-colors hover:bg-[#5B1BC4]"
+            >
+              + Предложить идею
+            </button>
+
             <button
               type="button"
               onClick={() => openSubmitModal("bug")}
-              className="min-h-[44px] rounded-xl bg-[#7D30EF] px-4 py-2.5 text-sm font-medium text-[#FFFFFF] transition-colors hover:bg-[#5B1BC4]"
+              className="min-h-[44px] rounded-xl border border-[#D7C6FC] bg-[#F5F0FF] px-4 py-2.5 text-sm font-medium text-[#5B1BC4] transition-colors hover:border-[#7D30EF]"
             >
-              Сообщить о баге / Предложить идею
+              Сообщить о баге
             </button>
 
             {project.portal_access_mode === "team_bridge" ? (

@@ -301,6 +301,11 @@ export const triageDecisionInputSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("mark_duplicate"), duplicate_of_item_id: z.string().uuid(), decision_note: z.string().trim().max(1000).nullable().optional() }).strict(),
   z.object({ action: z.literal("link_to_package"), package_id: z.string().uuid(), decision_note: z.string().trim().max(1000).nullable().optional() }).strict(),
   z.object({
+    action: z.literal("queue_now"),
+    priority_score: z.number().int().optional(),
+    decision_note: z.string().trim().max(1000).nullable().optional()
+  }).strict(),
+  z.object({
     action: z.literal("promote_to_package"),
     package_key: z.string().trim().min(1).max(80).regex(/^[A-Za-z0-9._-]+$/),
     package_title: z.string().trim().min(1).max(160),

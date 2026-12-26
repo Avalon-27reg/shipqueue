@@ -1650,4 +1650,116 @@ describe("Wave 2 Phase 2: Portal API, Persistent Limits, 1GB Budget, Triage & Se
     expect(projectPortalSecrets).toBeDefined();
     expect(GREEN_VERDICT.floor_guard.status).toBe("pass");
   });
+
+  it("10. queue_now promotes an idea or bug to QUEUED in 1 click (auto-masking PII, avoiding key collisions, publishing idea card, keeping bugs private, and rejecting duplicate queue_now)", async () => {
+    const slug = `portal-qnow-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+    const proj = await createProjectViaAdmin({
+      slug,
+      name: "Queue Now Proj",
+      queue_mode: "runner",
+      portal_access_mode: "public"
+    });
+
+    // Seed an existing package with key portal-idea-1 to verify collision-free key suffixing
+    await db.insert(packages).values({
+      projectId: proj.id,
+      key: "portal-idea-1",
+      title: "Pre-existing package",
+      planPath: "inline://portal-idea-1.md",
+      inlinePlanMd: "# Existing\n- [ ] Phase 1",
+      status: "SHIPPED"
+    });
+
+    const [ideaItem] = await db
+      .insert(portalItems)
+      .values({
+        projectId: proj.id,
+        publicNumber: 1,
+        kind: "idea",
+        title: "Ночной режим для дашборда",
+        body: "Нужно переключение на тёмную тему, контакт +7 (900) 123-45-67",
+        visibility: "owner_only",
+        moderationStatus: "pending_triage",
+        authorVoterHash: "voter_qnow_1"
+      })
+      .returning();
+
+    const qRes = await adminPortalItemDecidePost(
+      makeReq("POST", `/api/admin/portal/items/${ideaItem!.id}/decide`, {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: {
+          action: "queue_now",
+          decision_note: "Берём в работу"
+        }
+      }),
+      { params: Promise.resolve({ id: ideaItem!.id }) }
+    );
+    expect(qRes.status).toBe(200);
+    const qBody = (await qRes.json()) as {
+      item: { moderation_status: string; visibility: string; linked_package_id: string | null };
+      package: { id: string; key: string; status: string };
+    };
+    expect(qBody.item.moderation_status).toBe("linked_to_queue");
+    expect(qBody.item.visibility).toBe("public");
+    expect(qBody.package.key).toBe("portal-idea-1-2");
+    expect(qBody.package.status).toBe("QUEUED");
+    expect(qBody.item.linked_package_id).toBe(qBody.package.id);
+
+    const [createdPkgRow] = await db
+      .select()
+      .from(packages)
+      .where(eq(packages.id, qBody.package.id));
+    expect(createdPkgRow?.inlinePlanMd).toContain("[ТЕЛЕФОН СКРЫТ]");
+    expect(createdPkgRow?.inlinePlanMd).not.toContain("123-45-67");
+    expect(createdPkgRow?.inlinePlanMd).toContain("- [ ]");
+    expect(createdPkgRow?.publishedPublicTitle).toBe("Ночной режим для дашборда");
+
+    // Second click on already-linked item returns 409 ALREADY_LINKED_TO_QUEUE
+    const dupClick = await adminPortalItemDecidePost(
+      makeReq("POST", `/api/admin/portal/items/${ideaItem!.id}/decide`, {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: { action: "queue_now" }
+      }),
+      { params: Promise.resolve({ id: ideaItem!.id }) }
+    );
+    expect(dupClick.status).toBe(409);
+    expect(((await dupClick.json()) as { code: string }).code).toBe("ALREADY_LINKED_TO_QUEUE");
+
+    // Private bug promoted via queue_now MUST stay owner_only and high priority on blocker
+    const [bugItem] = await db
+      .insert(portalItems)
+      .values({
+        projectId: proj.id,
+        publicNumber: 2,
+        kind: "bug",
+        severity: "blocker",
+        title: "Сбой кнопки сохранения",
+        body: "Не сохраняет форму настроек",
+        visibility: "owner_only",
+        moderationStatus: "pending_triage",
+        authorVoterHash: "voter_qnow_2"
+      })
+      .returning();
+
+    const bugQRes = await adminPortalItemDecidePost(
+      makeReq("POST", `/api/admin/portal/items/${bugItem!.id}/decide`, {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: { action: "queue_now" }
+      }),
+      { params: Promise.resolve({ id: bugItem!.id }) }
+    );
+    expect(bugQRes.status).toBe(200);
+    const bugQBody = (await bugQRes.json()) as {
+      item: { moderation_status: string; visibility: string };
+      package: { key: string; status: string; priority_score: number };
+    };
+    expect(bugQBody.item.moderation_status).toBe("linked_to_queue");
+    expect(bugQBody.item.visibility).toBe("owner_only");
+    expect(bugQBody.package.key).toBe("portal-bug-2");
+    expect(bugQBody.package.status).toBe("QUEUED");
+    expect(bugQBody.package.priority_score).toBe(100);
+  });
 });

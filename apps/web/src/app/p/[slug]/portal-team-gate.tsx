@@ -2,6 +2,7 @@
 
 import { useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
+import { ThemeToggle } from "../../../components/theme-toggle";
 
 interface PortalTeamGateProps {
   slug: string;
@@ -65,6 +66,9 @@ export function PortalTeamGate({
   return (
     <div className="min-h-screen bg-[#F8F7FC] px-4 py-12 text-[#171522] sm:px-6">
       <main className="mx-auto max-w-md">
+        <div className="mb-4 flex justify-end">
+          <ThemeToggle compact />
+        </div>
         <section
           aria-label="Доступ к командному порталу"
           className="rounded-2xl border border-[#E5E1F0] bg-[#FFFFFF] p-6 shadow-xs sm:p-8"

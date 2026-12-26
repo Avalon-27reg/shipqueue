@@ -2362,6 +2362,121 @@ export async function decidePortalItemTriage(
       };
     }
 
+    if (input.action === "queue_now") {
+      const [item] = await tx
+        .select()
+        .from(portalItems)
+        .where(eq(portalItems.id, itemId))
+        .for("update");
+      if (!item) {
+        return { ok: false as const, status: 404, code: "ITEM_NOT_FOUND", error: "Portal item not found" };
+      }
+      if (item.linkedPackageId) {
+        return {
+          ok: false as const,
+          status: 409,
+          code: "ALREADY_LINKED_TO_QUEUE",
+          error: "Обращение уже привязано к пакету очереди"
+        };
+      }
+
+      const maskedTitle = maskPersonalData(item.title).masked;
+      const maskedBody = maskPersonalData(item.body).masked;
+      const safeTitle = redactor.redactString(maskedTitle).trim().slice(0, 160) || `Обращение #${item.publicNumber}`;
+      const safeBody = redactor.redactString(maskedBody).trim();
+
+      const baseKey = `${item.kind === "bug" ? "portal-bug" : "portal-idea"}-${item.publicNumber}`;
+      let packageKey = baseKey;
+      for (let suffix = 1; suffix <= 50; suffix += 1) {
+        const candidateKey = suffix === 1 ? baseKey : `${baseKey}-${suffix}`;
+        const [existingKeyRow] = await tx
+          .select({ id: packages.id })
+          .from(packages)
+          .where(and(eq(packages.projectId, project.id), eq(packages.key, candidateKey)))
+          .limit(1);
+        if (!existingKeyRow) {
+          packageKey = candidateKey;
+          break;
+        }
+      }
+
+      const priorityScore =
+        input.priority_score ??
+        (item.severity === "blocker" ? 100 : item.kind === "bug" ? 60 : 50);
+
+      const metaLines: string[] = [];
+      if (item.sourceScreen) metaLines.push(`- Экран: ${redactor.redactString(item.sourceScreen)}`);
+      if (item.sourceVersion) metaLines.push(`- Версия: ${redactor.redactString(item.sourceVersion)}`);
+      if (item.severity) metaLines.push(`- Критичность: ${item.severity}`);
+
+      const inlinePlanMd = [
+        `# ${safeTitle}`,
+        "",
+        `> **Что получим по итогу:** ${safeTitle}`,
+        "",
+        `## Обращение портала #${item.publicNumber} (${item.kind === "bug" ? "Баг" : "Идея"})`,
+        safeBody || safeTitle,
+        ...(metaLines.length > 0 ? ["", ...metaLines] : []),
+        "",
+        "## Фаза 1. Реализация и модульные тесты - [ ]",
+        `- Реализовать задачу по обращению #${item.publicNumber} и покрыть изменения тестами.`,
+        "",
+        "## Фаза 2. Проверка сборки и регрессии - [ ]",
+        "- Прогнать проверку типов, линтер, сборку и тесты проекта без регрессий."
+      ].join("\n");
+
+      const isIdea = item.kind === "idea";
+      const publicSummary = isIdea ? safeBody.slice(0, 300) || null : null;
+      const shouldPublishCard = isIdea || Boolean(project.portalAutoPublishCards);
+
+      const [createdPkg] = await tx
+        .insert(packages)
+        .values({
+          projectId: project.id,
+          key: packageKey,
+          title: safeTitle,
+          outcomeSummary: (safeBody || safeTitle).slice(0, 500),
+          planPath: `inline://${packageKey}.md`,
+          inlinePlanMd,
+          draftPublicTitle: safeTitle,
+          draftPublicSummary: publicSummary,
+          publishedPublicTitle: shouldPublishCard ? safeTitle : null,
+          publishedPublicSummary: shouldPublishCard ? publicSummary : null,
+          publishedAt: shouldPublishCard ? now : null,
+          status: "QUEUED",
+          priorityScore,
+          updatedAt: now
+        })
+        .returning();
+
+      if (!createdPkg) {
+        throw new Error("Failed to insert quick-queued package");
+      }
+
+      const [updatedItem] = await tx
+        .update(portalItems)
+        .set({
+          linkedPackageId: createdPkg.id,
+          visibility: isIdea ? "public" : "owner_only",
+          moderationStatus: "linked_to_queue",
+          decisionNote:
+            input.decision_note !== undefined
+              ? input.decision_note === null
+                ? null
+                : redactor.redactString(input.decision_note)
+              : item.decisionNote,
+          updatedAt: now
+        })
+        .where(eq(portalItems.id, item.id))
+        .returning();
+
+      return {
+        ok: true as const,
+        item: toPublicPortalItemDto(updatedItem as unknown as Record<string, unknown>),
+        package: toPublicPackageDto(createdPkg as unknown as Record<string, unknown>)
+      };
+    }
+
     // promote_to_package
     if (isTechnicalPackageKey(input.package_key)) {
       return {

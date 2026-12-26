@@ -36,6 +36,7 @@ import {
 } from "./admin-kanban-board";
 import { AdminRunDetail } from "./admin-run-detail";
 import { AdminPortalTab } from "./admin-portal-tab";
+import { ThemeToggle } from "../../components/theme-toggle";
 
 export type AdminBoardTab = "board" | "backlog" | "portal" | "settings" | "incidents";
 
@@ -824,6 +825,18 @@ export function AdminDashboardClient({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs sm:gap-2.5">
+            {selectedProject && selectedProject.portal_access_mode !== "disabled" ? (
+              <a
+                href={`/p/${encodeURIComponent(selectedProject.slug)}?tab=ideas`}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-portal-ideas-link="true"
+                className="rounded-xl border border-[#D7C6FC] bg-[#F5F0FF] px-3 py-1.5 text-xs font-medium text-[#5B1BC4] transition-colors hover:border-[#7D30EF]"
+              >
+                Витрина «Идеи»
+              </a>
+            ) : null}
+
             <div className="flex items-center gap-2 rounded-xl border border-[#E5E1F0] bg-[#F8F7FC] px-3 py-1.5">
               <span
                 className={`inline-block h-2 w-2 rounded-full ${
@@ -857,6 +870,8 @@ export function AdminDashboardClient({
             <span className="font-mono-tabular hidden text-[#87829E] lg:inline">
               {formatTimeShort(overview.server_time)}
             </span>
+
+            <ThemeToggle compact />
 
             <button
               type="button"

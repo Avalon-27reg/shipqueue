@@ -659,4 +659,90 @@ describe("Phase 3 UI: /p/[slug] portal and /admin triage tab", () => {
     expect(html).toContain('data-confirm-manual-transition="CANCELLED"');
     expect(html).toContain("Подтвердить отмену пакета");
   });
+
+  it("10. renders dark-mode theme toggle across /admin and /p/[slug], 4-step triage pipeline guide, and 1-click queue_now button", () => {
+    const overview: AdminOverviewResponseDto = {
+      projects: [
+        {
+          id: BASE_PROJECT.id,
+          slug: BASE_PROJECT.slug,
+          name: BASE_PROJECT.name,
+          stage_url_template: null,
+          active_staging_run_id: null,
+          last_event_seq: 0,
+          queue_mode: "runner",
+          portal_access_mode: "public",
+          portal_auto_publish_cards: false,
+          portal_tagline: BASE_PROJECT.portal_tagline,
+          created_at: "2026-12-20T00:00:00.000Z",
+          packages: [],
+          open_gates: []
+        }
+      ],
+      active_runs: [],
+      providers: [],
+      runners: [],
+      incidents_count: 0,
+      portal_pending_triage_count: 1,
+      queue_paused: { paused: false, paused_by: null, paused_at: null, reason: null },
+      server_time: "2026-12-26T04:00:00.000Z"
+    };
+
+    const dashHtml = renderToStaticMarkup(
+      React.createElement(AdminDashboardClient, {
+        initialOverview: overview,
+        initialCsrfToken: "csrf-test-token"
+      })
+    );
+    expect(dashHtml).toContain('data-theme-toggle="true"');
+    expect(dashHtml).toContain('data-portal-ideas-link="true"');
+
+    const portalHtml = renderToStaticMarkup(
+      React.createElement(PortalClient, {
+        initialRoadmap: {
+          project: BASE_PROJECT,
+          buckets: { now: [], next: [], done: [], paused: [] },
+          total_cards: 0
+        },
+        initialIdeas: [],
+        initialMyItems: []
+      })
+    );
+    expect(portalHtml).toContain('data-theme-toggle="true"');
+    expect(portalHtml).toContain("+ Предложить идею");
+    expect(portalHtml).toContain("Сообщить о баге");
+
+    const approvedIdea: AdminPortalTriageItemDto = {
+      ...makePortalItem({
+        id: "99999999-9999-4999-8999-999999999999",
+        public_number: 1,
+        kind: "idea",
+        moderation_status: "approved_public",
+        title: "Ночной режим",
+        body: "Нужно переключение на тёмную тему"
+      }),
+      project_id: BASE_PROJECT.id,
+      project_slug: BASE_PROJECT.slug,
+      project_name: BASE_PROJECT.name
+    };
+
+    const triageHtml = renderToStaticMarkup(
+      React.createElement(AdminPortalTab, {
+        projects: overview.projects,
+        selectedProjectId: BASE_PROJECT.id,
+        csrfToken: "csrf-test-token",
+        onSelectProjectId: () => undefined,
+        onRefreshOverview: async () => undefined,
+        onAuthExpired: () => undefined,
+        onBackToBoard: () => undefined,
+        initialItems: [approvedIdea]
+      })
+    );
+    expect(triageHtml).toContain('data-portal-pipeline-guide="true"');
+    expect(triageHtml).toContain('data-triage-subtab="ideas"');
+    expect(triageHtml).toContain('data-triage-subtab="bugs"');
+    expect(triageHtml).toContain('data-action="queue-now"');
+    expect(triageHtml).toContain("Сразу в работу (в очередь)");
+    expect(triageHtml).toContain(`/p/${BASE_PROJECT.slug}?tab=ideas`);
+  });
 });

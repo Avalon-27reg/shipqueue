@@ -91,6 +91,9 @@ export default async function PortalPage({ params, searchParams }: PortalPagePro
 
   const rawType = readSingleParam(resolvedSearch.type);
   const initialType = rawType === "bug" || rawType === "idea" ? rawType : null;
+  const rawTab = readSingleParam(resolvedSearch.tab);
+  const initialTab =
+    rawTab === "roadmap" || rawTab === "ideas" || rawTab === "mine" ? rawTab : undefined;
   const initialFrom = sanitizeSourceScreen(readSingleParam(resolvedSearch.from));
   const initialVersion = sanitizeSourceVersion(readSingleParam(resolvedSearch.v));
 
@@ -99,6 +102,7 @@ export default async function PortalPage({ params, searchParams }: PortalPagePro
       initialRoadmap={roadmap}
       initialIdeas={ideasRes.items}
       initialMyItems={myItemsRes.items}
+      initialTab={initialTab}
       initialQuery={{
         type: initialType,
         from: initialFrom,
