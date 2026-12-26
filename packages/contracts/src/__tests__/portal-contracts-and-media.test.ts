@@ -403,9 +403,13 @@ describe("PiiGuard: detectPersonalData & maskPersonalData", () => {
     const phoneMasked = maskPersonalData(phoneInput);
     expect(phoneMasked.masked).toBe("Позвоните клиенту [ТЕЛЕФОН СКРЫТ] срочно");
 
-    const altPhones = maskPersonalData("Тел: 8 (912) 345-67-89 и 89991112233 и +1-555-234-5678");
+    const altPhones = maskPersonalData(
+      "Тел: 8 (912) 345-67-89, 8 (495) 123-45-67, +7 (812) 555-01-99, 89991112233 и +1-555-234-5678"
+    );
     expect(altPhones.hasPii).toBe(true);
     expect(altPhones.masked).not.toContain("912");
+    expect(altPhones.masked).not.toContain("495");
+    expect(altPhones.masked).not.toContain("812");
     expect(altPhones.masked).not.toContain("89991112233");
     expect(altPhones.masked).not.toContain("555-234-5678");
 
@@ -414,11 +418,15 @@ describe("PiiGuard: detectPersonalData & maskPersonalData", () => {
     expect(emailMasked.kinds).toEqual(["email"]);
     expect(emailMasked.masked).toBe("Напишите на [EMAIL СКРЫТ] пожалуйста");
 
-    const snilsMasked = maskPersonalData("СНИЛС клиента 112-233-445 95 не сохраняется");
+    const snilsMasked = maskPersonalData(
+      "СНИЛС клиента 112-233-445 95 и 112-233-445-95, а также СНИЛС 123-456-789-01 не сохраняется"
+    );
     expect(snilsMasked.hasPii).toBe(true);
     expect(snilsMasked.kinds).toContain("snils");
     expect(snilsMasked.masked).toContain("[СНИЛС СКРЫТ]");
     expect(snilsMasked.masked).not.toContain("112-233-445 95");
+    expect(snilsMasked.masked).not.toContain("112-233-445-95");
+    expect(snilsMasked.masked).not.toContain("123-456-789-01");
 
     const passportMasked = maskPersonalData("Ошибка при вводе паспорт 4510 123456 и 45 10 654321");
     expect(passportMasked.hasPii).toBe(true);
@@ -427,13 +435,14 @@ describe("PiiGuard: detectPersonalData & maskPersonalData", () => {
     expect(passportMasked.masked).not.toContain("654321");
   });
 
-  it("produces zero false positives on stack traces, UUIDs, Unix timestamps, and 40-char SHAs", () => {
+  it("produces zero false positives on stack traces, UUIDs, Unix timestamps, 40-char SHAs, and non-SNILS hyphenated/bare numeric IDs", () => {
     const technicalTexts = [
       "TypeError at apps/web/src/app.ts:1234:56 (renderDeals)",
       "Request failed at Unix timestamp 1766647641 (ms: 1766647641123)",
       "Correlation UUID 550e8400-e29b-41d4-a716-446655440000",
       "Commit SHA 0123456789abcdef0123456789abcdef01234567 and numeric SHA 7900123456789012345678901234567890123456",
-      "Package @shipqueue/contracts version 0.1.0 on 2026-12-26T12:34:56Z"
+      "Package @shipqueue/contracts version 0.1.0 on 2026-12-26T12:34:56Z",
+      "Invoice reference 123-456-789-01 and bare numeric order ID 70001234567"
     ];
 
     for (const text of technicalTexts) {
@@ -520,8 +529,10 @@ describe("sanitizeImageBuffer: structural allowlist sanitizer for PNG, JPEG, Web
       0x01, 0x11, 0x00
     ]);
     const dhtPayload = Buffer.from([0x00, ...new Array(16).fill(0)]);
+    const driSegment = makeJpegSegment(0xdd, Buffer.from([0x00, 0x04])); // DRI restart interval = 4
     const sos1Header = Buffer.from([0x01, 0x01, 0x00, 0x00, 0x00, 0x00]);
-    const sos1Entropy = Buffer.from([0x12, 0xff, 0x00, 0x34, 0xff, 0xd0, 0x56]); // byte-stuffed FF 00 + RST0
+    // Byte-stuffed FF 00 + RST0 + fill-prefixed RST1 + RST7 inside scan
+    const sos1Entropy = Buffer.from([0x12, 0xff, 0x00, 0x34, 0xff, 0xd0, 0x56, 0xff, 0xff, 0xd1, 0x77, 0xff, 0xd7, 0x88]);
     const sos2Header = Buffer.from([0x01, 0x01, 0x00, 0x01, 0x3f, 0x00]);
     const sos2Entropy = Buffer.from([0x78, 0x9a, 0xff, 0x00, 0xbc]);
     const eoi = Buffer.from([0xff, 0xd9]);
@@ -537,6 +548,7 @@ describe("sanitizeImageBuffer: structural allowlist sanitizer for PNG, JPEG, Web
       makeJpegSegment(0xdb, dqtPayload),
       makeJpegSegment(0xc2, sof2Payload),
       makeJpegSegment(0xc4, dhtPayload),
+      driSegment,
       makeJpegSegment(0xda, sos1Header),
       sos1Entropy,
       makeJpegSegment(0xda, sos2Header),
@@ -554,6 +566,7 @@ describe("sanitizeImageBuffer: structural allowlist sanitizer for PNG, JPEG, Web
     const out = Buffer.from(res.bytes);
     expect(out.includes(Buffer.from("JFIF\0"))).toBe(true);
     expect(out.includes(Buffer.from("Adobe"))).toBe(true);
+    expect(out.includes(driSegment)).toBe(true);
     expect(out.includes(Buffer.from("GPS_COORDINATES"))).toBe(false);
     expect(out.includes(Buffer.from("CONFIDENTIAL_COMMENT"))).toBe(false);
     expect(out.includes(Buffer.from("POLYGLOT_TAIL"))).toBe(false);
@@ -561,6 +574,77 @@ describe("sanitizeImageBuffer: structural allowlist sanitizer for PNG, JPEG, Web
     expect(out.includes(sos2Entropy)).toBe(true);
     expect(out[out.length - 2]).toBe(0xff);
     expect(out[out.length - 1]).toBe(0xd9);
+
+    // Malformed DRI segment (length != 4) must be rejected as CORRUPT_IMAGE
+    const badDriJpeg = Buffer.concat([
+      soi,
+      makeJpegSegment(0xc0, sof2Payload),
+      makeJpegSegment(0xdd, Buffer.from([0x00, 0x04, 0x00])), // length = 5 != 4
+      makeJpegSegment(0xda, sos1Header),
+      Buffer.from([0x12, 0x34]),
+      eoi
+    ]);
+    const badDriRes = sanitizeImageBuffer(badDriJpeg);
+    expect(badDriRes.ok).toBe(false);
+    if (!badDriRes.ok) expect(badDriRes.code).toBe("CORRUPT_IMAGE");
+  });
+
+  it("sanitizes animated WebP (VP8X + ANIM + ANMF), strips metadata inside ANMF, and rejects oversized VP8X / corrupt ANMF", () => {
+    const vp8xAnim = Buffer.from([
+      0x02 | 0x08 | 0x04, 0x00, 0x00, 0x00,
+      0x0f, 0x00, 0x00, // width = 16
+      0x0f, 0x00, 0x00 // height = 16
+    ]);
+    const animPayload = Buffer.alloc(6, 0);
+    const anmfHeader = Buffer.alloc(16, 0);
+    const frameVp8l = Buffer.from([0x2f, 0x00, 0x00, 0x00, 0x00]); // odd length (5)
+    const smuggledExif = Buffer.from("SMUGGLED_ANMF_EXIF", "ascii");
+    const anmfPayload = Buffer.concat([
+      anmfHeader,
+      makeWebpChunk("VP8L", frameVp8l),
+      makeWebpChunk("EXIF", smuggledExif)
+    ]);
+
+    const animWebp = buildSyntheticWebp([
+      { fourcc: "VP8X", payload: vp8xAnim },
+      { fourcc: "ANIM", payload: animPayload },
+      { fourcc: "ANMF", payload: anmfPayload }
+    ]);
+
+    const res = sanitizeImageBuffer(animWebp);
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    const out = Buffer.from(res.bytes);
+    expect(res.strippedMetadata).toBe(true);
+    expect(out.readUInt32LE(4)).toBe(out.length - 8);
+    expect(out[20]).toBe(0x02); // Animation bit preserved, EXIF/XMP cleared
+    expect(out.includes(Buffer.from("ANMF"))).toBe(true);
+    expect(out.includes(Buffer.from("VP8L"))).toBe(true);
+    expect(out.includes(Buffer.from("SMUGGLED_ANMF_EXIF"))).toBe(false);
+
+    // Oversized VP8X canvas (> 16384) rejected
+    const hugeVp8x = Buffer.from([
+      0x00, 0x00, 0x00, 0x00,
+      0x00, 0x40, 0x00, // width - 1 = 16384 -> width = 16385
+      0x00, 0x00, 0x00
+    ]);
+    const hugeWebp = buildSyntheticWebp([
+      { fourcc: "VP8X", payload: hugeVp8x },
+      { fourcc: "VP8L", payload: frameVp8l }
+    ]);
+    const hugeRes = sanitizeImageBuffer(hugeWebp);
+    expect(hugeRes.ok).toBe(false);
+    if (!hugeRes.ok) expect(hugeRes.code).toBe("CORRUPT_IMAGE");
+
+    // ANMF without valid VP8/VP8L bitstream sub-chunk rejected
+    const emptyAnmfWebp = buildSyntheticWebp([
+      { fourcc: "VP8X", payload: vp8xAnim },
+      { fourcc: "ANIM", payload: animPayload },
+      { fourcc: "ANMF", payload: Buffer.concat([anmfHeader, makeWebpChunk("EXIF", smuggledExif)]) }
+    ]);
+    const emptyAnmfRes = sanitizeImageBuffer(emptyAnmfWebp);
+    expect(emptyAnmfRes.ok).toBe(false);
+    if (!emptyAnmfRes.ok) expect(emptyAnmfRes.code).toBe("CORRUPT_IMAGE");
   });
 
   it("sanitizes WebP (RFC 9649): strips EXIF & XMP, clears VP8X bits 0x08|0x04, preserves even padding and recalculates RIFF size", () => {
@@ -769,5 +853,18 @@ describe("portal-bridge-token: HMAC-SHA256 signing and verification", () => {
     });
     expect(wrongSecret.ok).toBe(false);
     if (!wrongSecret.ok) expect(wrongSecret.code).toBe("TICKET_INVALID_SIGNATURE");
+
+    // Non-canonical base64url signature (non-zero trailing padding bits on 43-char 32-byte digest) must be rejected
+    const [validPayload, validSig] = ticket.split(".");
+    const b64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const lastCharIdx = b64Alphabet.indexOf(validSig![validSig!.length - 1]!);
+    expect(lastCharIdx & 0x03).toBe(0);
+    const nonCanonicalSig = `${validSig!.slice(0, -1)}${b64Alphabet[lastCharIdx | 0x01]!}`;
+    const nonCanonicalRes = verifyPortalBridgeTicket(`${validPayload}.${nonCanonicalSig}`, secret, {
+      expectedSlug: "acme-crm",
+      nowSeconds: nowSec + 10
+    });
+    expect(nonCanonicalRes.ok).toBe(false);
+    if (!nonCanonicalRes.ok) expect(nonCanonicalRes.code).toBe("TICKET_INVALID_SIGNATURE");
   });
 });

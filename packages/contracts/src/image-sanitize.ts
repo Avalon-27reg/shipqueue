@@ -27,6 +27,10 @@ export interface SanitizeImageOptions {
 }
 
 const PNG_SIGNATURE = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+// Strict PNG chunk allowlist. Embedded ICC profiles (`iCCP`) are intentionally omitted
+// (alongside JPEG `APP2` ICC and WebP `ICCP`) to avoid compressed-profile parser attack
+// surface and profile metadata leakage; standard `sRGB`/`gAMA`/`cHRM` are kept, so
+// wide-gamut ICC screenshots may shift slightly toward sRGB.
 const PNG_ALLOWED_CHUNKS = new Set([
   "IHDR",
   "PLTE",
@@ -42,6 +46,7 @@ const PNG_ALLOWED_CHUNKS = new Set([
 ]);
 
 const WEBP_ALLOWED_CHUNKS = new Set(["VP8 ", "VP8L", "VP8X", "ALPH", "ANIM", "ANMF"]);
+const WEBP_ANMF_ALLOWED_SUBCHUNKS = new Set(["ALPH", "VP8 ", "VP8L"]);
 const MAX_IMAGE_DIMENSION = 16384;
 
 const CRC32_TABLE = (() => {
@@ -370,12 +375,20 @@ function sanitizeJpeg(input: Uint8Array): SanitizeImageResult {
       continue;
     }
 
+    if (marker === 0xdd) {
+      // DRI (Define Restart Interval) is strictly 4 bytes (2-byte length + 2-byte interval)
+      if (segLen !== 4) {
+        return { ok: false, code: "CORRUPT_IMAGE", error: "Invalid JPEG DRI segment length" };
+      }
+      keptParts.push(new Uint8Array([0xff, 0xdd]), segmentBytes);
+      continue;
+    }
+
     if (
       marker === 0xc4 || // DHT
       marker === 0xcc || // DAC
       marker === 0xdb || // DQT
-      marker === 0xdc || // DNL
-      (marker === 0xdd && segLen === 4) // DRI
+      marker === 0xdc // DNL
     ) {
       keptParts.push(new Uint8Array([0xff, marker]), segmentBytes);
       continue;
@@ -414,6 +427,78 @@ function sanitizeJpeg(input: Uint8Array): SanitizeImageResult {
   };
 }
 
+function sanitizeWebpAnmfPayload(
+  payload: Uint8Array
+): { ok: true; payload: Uint8Array; strippedMetadata: boolean } | { ok: false; error: string } {
+  if (payload.length < 16) {
+    return { ok: false, error: "WebP ANMF chunk too short" };
+  }
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  let offset = 16;
+  let hasFrameBitstream = false;
+  let strippedMetadata = false;
+  const subChunks: Array<{ fourcc: string; data: Uint8Array }> = [];
+
+  while (offset < payload.length) {
+    if (offset + 8 > payload.length) {
+      return { ok: false, error: "Truncated WebP ANMF sub-chunk header" };
+    }
+    const fourcc = readAscii(payload, offset, 4);
+    const subSize = view.getUint32(offset + 4, true);
+    const paddedSubSize = subSize + (subSize % 2);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + subSize;
+    const subEnd = dataStart + paddedSubSize;
+    if (dataEnd > payload.length || subEnd > payload.length) {
+      return { ok: false, error: `Truncated WebP ANMF sub-chunk ${fourcc}` };
+    }
+
+    if (WEBP_ANMF_ALLOWED_SUBCHUNKS.has(fourcc)) {
+      if (subSize === 0) {
+        return { ok: false, error: `Empty WebP ANMF ${fourcc} sub-chunk` };
+      }
+      if (fourcc === "VP8 " || fourcc === "VP8L") {
+        hasFrameBitstream = true;
+      }
+      subChunks.push({ fourcc, data: payload.subarray(dataStart, dataEnd) });
+    } else {
+      strippedMetadata = true;
+    }
+    offset = subEnd;
+  }
+
+  if (!hasFrameBitstream) {
+    return { ok: false, error: "WebP ANMF frame missing VP8/VP8L bitstream sub-chunk" };
+  }
+
+  if (!strippedMetadata) {
+    return { ok: true, payload: new Uint8Array(payload), strippedMetadata: false };
+  }
+
+  let totalLen = 16;
+  for (const sub of subChunks) {
+    totalLen += 8 + sub.data.length + (sub.data.length % 2);
+  }
+  const rebuilt = new Uint8Array(totalLen);
+  rebuilt.set(payload.subarray(0, 16), 0);
+  const rebuiltView = new DataView(rebuilt.buffer);
+  let writePos = 16;
+  for (const sub of subChunks) {
+    for (let i = 0; i < 4; i += 1) {
+      rebuilt[writePos + i] = sub.fourcc.charCodeAt(i);
+    }
+    rebuiltView.setUint32(writePos + 4, sub.data.length, true);
+    rebuilt.set(sub.data, writePos + 8);
+    writePos += 8 + sub.data.length;
+    if (sub.data.length % 2 === 1) {
+      rebuilt[writePos] = 0x00;
+      writePos += 1;
+    }
+  }
+
+  return { ok: true, payload: rebuilt, strippedMetadata: true };
+}
+
 function sanitizeWebp(input: Uint8Array): SanitizeImageResult {
   if (input.length < 12) {
     return { ok: false, code: "CORRUPT_IMAGE", error: "Truncated WebP RIFF header" };
@@ -436,7 +521,7 @@ function sanitizeWebp(input: Uint8Array): SanitizeImageResult {
     }
     const fourcc = readAscii(input, offset, 4);
     const chunkSize = view.getUint32(offset + 4, true);
-    const paddedSize = chunkSize + (chunkSize & 1);
+    const paddedSize = chunkSize + (chunkSize % 2);
     const payloadStart = offset + 8;
     const payloadEnd = payloadStart + chunkSize;
     const chunkEnd = payloadStart + paddedSize;
@@ -446,11 +531,17 @@ function sanitizeWebp(input: Uint8Array): SanitizeImageResult {
     }
 
     if (WEBP_ALLOWED_CHUNKS.has(fourcc)) {
-      const payloadCopy = new Uint8Array(input.subarray(payloadStart, payloadEnd));
+      let payloadCopy: Uint8Array = new Uint8Array(input.subarray(payloadStart, payloadEnd));
 
       if (fourcc === "VP8X") {
         if (payloadCopy.length !== 10) {
           return { ok: false, code: "CORRUPT_IMAGE", error: "WebP VP8X chunk must be 10 bytes" };
+        }
+        const canvasWidth = 1 + (payloadCopy[4]! | (payloadCopy[5]! << 8) | (payloadCopy[6]! << 16));
+        const canvasHeight =
+          1 + (payloadCopy[7]! | (payloadCopy[8]! << 8) | (payloadCopy[9]! << 16));
+        if (canvasWidth > MAX_IMAGE_DIMENSION || canvasHeight > MAX_IMAGE_DIMENSION) {
+          return { ok: false, code: "CORRUPT_IMAGE", error: "Invalid WebP VP8X canvas dimensions" };
         }
         const origFlags = payloadCopy[0]!;
         // Clear EXIF (0x08), XMP (0x04), and ICCP (0x20) since ICCP/EXIF/XMP chunks are stripped
@@ -459,10 +550,17 @@ function sanitizeWebp(input: Uint8Array): SanitizeImageResult {
           payloadCopy[0] = cleanFlags;
           strippedMetadata = true;
         }
-      } else if (fourcc === "VP8 " || fourcc === "VP8L" || fourcc === "ANMF") {
-        if (fourcc === "ANMF" && payloadCopy.length < 16) {
-          return { ok: false, code: "CORRUPT_IMAGE", error: "WebP ANMF chunk too short" };
+      } else if (fourcc === "ANMF") {
+        const anmfRes = sanitizeWebpAnmfPayload(payloadCopy);
+        if (!anmfRes.ok) {
+          return { ok: false, code: "CORRUPT_IMAGE", error: anmfRes.error };
         }
+        payloadCopy = anmfRes.payload;
+        if (anmfRes.strippedMetadata) {
+          strippedMetadata = true;
+        }
+        hasImageData = true;
+      } else if (fourcc === "VP8 " || fourcc === "VP8L") {
         if (payloadCopy.length === 0) {
           return { ok: false, code: "CORRUPT_IMAGE", error: `Empty WebP ${fourcc} chunk` };
         }

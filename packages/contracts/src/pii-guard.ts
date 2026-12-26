@@ -37,17 +37,21 @@ const PHONE_INTL_RE =
 const PHONE_RU_FORMATTED_RE =
   /(?<![A-Za-z0-9_+-])[78](?:[\s.-]+\(?\d{3}\)?[\s.-]+\d{3}[\s.-]+\d{2}[\s.-]+\d{2}|\s*\(\d{3}\)\s*\d{3}[\s.-]?\d{2}[\s.-]?\d{2})(?![A-Za-z0-9_])/g;
 
-// Bare 11-digit Russian mobile number (79XXXXXXXXX / 89XXXXXXXXX), isolated from hex/long numeric tokens
+// Bare 11-digit Russian mobile number (79XXXXXXXXX / 89XXXXXXXXX), isolated from hex/long numeric tokens.
+// Intentionally limited to mobile prefixes (79.../89...) when unformatted so bare 11-digit order/reference
+// IDs do not false-positive; landlines and 8-800 numbers are matched when written with separators or `+`.
 const PHONE_RU_BARE_MOBILE_RE = /(?<![A-Za-z0-9_+-])[78]9\d{9}(?![A-Za-z0-9_])/g;
 
-// Canonical formatted SNILS: NNN-NNN-NNN CC or NNN-NNN-NNN-CC
+// Canonical formatted SNILS: NNN-NNN-NNN CC or NNN-NNN-NNN-CC (validated with mod-101 checksum
+// to avoid false positives on arbitrary hyphenated numeric IDs)
 const SNILS_HYPHEN_RE = /(?<![A-Za-z0-9_-])\d{3}-\d{3}-\d{3}[\s-]\d{2}(?![A-Za-z0-9_-])/g;
 
 // Space-separated SNILS: NNN NNN NNN CC (validated with mod-101 checksum)
 const SNILS_SPACE_RE = /(?<![A-Za-z0-9_-])\d{3}\s\d{3}\s\d{3}\s\d{2}(?![A-Za-z0-9_-])/g;
 
-// Keyword-prefixed bare 11-digit SNILS
-const SNILS_KEYWORD_RE = /(?<![A-Za-zА-Яа-я0-9_])(?:снилс|snils)[\s:№#-]+(\d{11})(?![A-Za-z0-9_])/gi;
+// Keyword-prefixed SNILS (bare 11 digits or hyphen/space-formatted, even if check digit has a typo)
+const SNILS_KEYWORD_RE =
+  /(?<![A-Za-zА-Яа-я0-9_])(?:снилс|snils)[\s:№#-]+(\d{11}|\d{3}[-\s]\d{3}[-\s]\d{3}[-\s]\d{2})(?![A-Za-z0-9_])/gi;
 
 // Keyword-prefixed Russian passport (series + number)
 const PASSPORT_KEYWORD_RE =
@@ -124,7 +128,10 @@ function collectMatches(text: string): PiiMatch[] {
 
   for (const m of text.matchAll(SNILS_HYPHEN_RE)) {
     if (m.index !== undefined) {
-      raw.push({ kind: "snils", start: m.index, end: m.index + m[0].length });
+      const digits = m[0].replace(/\D/g, "");
+      if (isValidSnilsChecksum(digits)) {
+        raw.push({ kind: "snils", start: m.index, end: m.index + m[0].length });
+      }
     }
   }
 

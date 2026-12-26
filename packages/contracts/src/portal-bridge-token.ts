@@ -212,11 +212,14 @@ function base64UrlDecode(str: string): Uint8Array | null {
 
     const rem = str.length - i;
     if (rem === 2) {
+      // Canonical RFC 4648 base64url: low 4 padding bits must be zero
+      if ((v1 & 0x0f) !== 0) return null;
       out[outIdx++] = (v0 << 2) | (v1 >>> 4);
     } else if (rem === 3) {
       const c2 = str.charCodeAt(i + 2);
       const v2 = c2 < 128 ? B64URL_DECODE_TABLE[c2]! : -1;
-      if (v2 < 0) return null;
+      // Canonical RFC 4648 base64url: low 2 padding bits must be zero
+      if (v2 < 0 || (v2 & 0x03) !== 0) return null;
       out[outIdx++] = (v0 << 2) | (v1 >>> 4);
       out[outIdx++] = ((v1 & 0x0f) << 4) | (v2 >>> 2);
     } else {

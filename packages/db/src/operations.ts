@@ -97,7 +97,7 @@ export async function completeShipTransaction(
           eq(runs.packageId, input.packageId)
         )
       )
-      .for("update");
+      .for("no key update");
 
     if (!lockedRun || !["SHIPPING", "DEPLOY_UNKNOWN"].includes(lockedRun.status)) {
       throw new Error(
@@ -258,11 +258,34 @@ export async function appendRunEventTx(
 }
 
 /**
- * Serializes per-project event sequence assignment via SELECT ... FOR UPDATE on
- * projects.last_event_seq, preventing sequence gaps under concurrent commits.
+ * Serializes per-project event sequence assignment via SELECT ... FOR NO KEY UPDATE on
+ * projects.last_event_seq, preventing sequence gaps under concurrent commits without
+ * blocking concurrent FK INSERTs into child tables (e.g. portal_items).
  */
 export async function appendRunEvent(db: ShipQueueDb, input: AppendRunEventInput) {
   return db.transaction(async (tx) => appendRunEventTx(tx, input));
+}
+
+/**
+ * Atomically allocates the next sequential public_number (#1, #2, ...) for a project's
+ * portal items using portal_item_counters without locking the projects row for update.
+ */
+export async function nextPortalItemNumberTx(
+  tx: ShipQueueTx,
+  projectId: string
+): Promise<number> {
+  const result = await tx.execute<{ last_no: string | number }>(
+    sql`INSERT INTO portal_item_counters (project_id, last_no)
+        VALUES (${projectId}, 1)
+        ON CONFLICT (project_id)
+        DO UPDATE SET last_no = portal_item_counters.last_no + 1
+        RETURNING last_no`
+  );
+  const nextNo = Number(result.rows[0]?.last_no);
+  if (!Number.isSafeInteger(nextNo) || nextNo <= 0) {
+    throw new Error(`Failed to allocate next portal item number for project ${projectId}`);
+  }
+  return nextNo;
 }
 
 export interface RecordOwnerDecisionInput {
@@ -327,8 +350,9 @@ export interface CompletePortalItemsOnPackageShipResult {
 
 /**
  * Atomically marks linked portal_items as 'shipped' (locking rows in canonical
- * ORDER BY id ASC FOR UPDATE) and enqueues strictly one deduplicated Telegram
- * notification per subscribed voter/author for the shipped package.
+ * ORDER BY id ASC FOR NO KEY UPDATE so child FK inserts never block while still
+ * serializing against concurrent writes/votes) and enqueues strictly one deduplicated
+ * Telegram notification per subscribed voter/author for the shipped package.
  */
 export async function completePortalItemsOnPackageShipTx(
   tx: ShipQueueTx,
@@ -336,7 +360,7 @@ export async function completePortalItemsOnPackageShipTx(
 ): Promise<CompletePortalItemsOnPackageShipResult> {
   const now = input.now ?? new Date();
 
-  // Lock linked portal_items strictly in ORDER BY id ASC FOR UPDATE
+  // Lock linked portal_items strictly in ORDER BY id ASC FOR NO KEY UPDATE
   const lockedItems = await tx
     .select()
     .from(portalItems)
@@ -347,7 +371,7 @@ export async function completePortalItemsOnPackageShipTx(
       )
     )
     .orderBy(asc(portalItems.id))
-    .for("update");
+    .for("no key update");
 
   const itemsToComplete = lockedItems.filter(
     (item) =>
@@ -495,7 +519,7 @@ export interface UnlinkPortalItemsOnPackageCancelResult {
 
 /**
  * Unlinks portal_items from a cancelled/rolled-back package (locking rows in canonical
- * ORDER BY id ASC FOR UPDATE) and restores items in 'linked_to_queue' back to
+ * ORDER BY id ASC FOR NO KEY UPDATE) and restores items in 'linked_to_queue' back to
  * 'approved_public' or 'owner_only_accepted' based on visibility.
  */
 export async function unlinkPortalItemsOnPackageCancelTx(
@@ -514,7 +538,7 @@ export async function unlinkPortalItemsOnPackageCancelTx(
       )
     )
     .orderBy(asc(portalItems.id))
-    .for("update");
+    .for("no key update");
 
   if (lockedItems.length === 0) {
     return { unlinkedItemIds: [] };

@@ -5,6 +5,7 @@ import {
   completePortalItemsOnPackageShipTx,
   createDbClient,
   getTestDatabaseUrl,
+  nextPortalItemNumberTx,
   packages,
   portalAttachments,
   portalItemCounters,
@@ -157,6 +158,25 @@ describe("Wave 2 Phase 1 DB schema, constraints, FOR NO KEY UPDATE, and portal t
     }
     expect(getPgErrorCode(shortDeclineErr)).toBe("23514");
 
+    // Declined item with NULL decision_note rejected (23514)
+    let nullDeclineErr: unknown;
+    try {
+      await db.insert(portalItems).values({
+        projectId: project.id,
+        publicNumber: 2,
+        kind: "idea",
+        title: "Null note decline",
+        body: "Body",
+        visibility: "public",
+        moderationStatus: "declined",
+        decisionNote: null,
+        authorVoterHash: "voter-hash-2"
+      });
+    } catch (err) {
+      nullDeclineErr = err;
+    }
+    expect(getPgErrorCode(nullDeclineErr)).toBe("23514");
+
     // Declined item with >= 10 trimmed chars succeeds
     const [declinedOk] = await db
       .insert(portalItems)
@@ -189,6 +209,33 @@ describe("Wave 2 Phase 1 DB schema, constraints, FOR NO KEY UPDATE, and portal t
     }
     expect(getPgErrorCode(bigAttachErr)).toBe("23514");
 
+    // Attachment size <= 0 rejected (23514)
+    let zeroAttachErr: unknown;
+    try {
+      await db.insert(portalAttachments).values({
+        itemId: item1.id,
+        mimeType: "image/png",
+        sizeBytes: 0,
+        sha256: "a".repeat(64),
+        contentBytes: Buffer.alloc(0)
+      });
+    } catch (err) {
+      zeroAttachErr = err;
+    }
+    expect(getPgErrorCode(zeroAttachErr)).toBe("23514");
+
+    // Attachment disallowed mime_type (e.g. image/svg+xml) rejected (23514)
+    let badMimeErr: unknown;
+    try {
+      await db.execute(
+        sql`INSERT INTO portal_attachments (item_id, mime_type, size_bytes, sha256, content_bytes)
+            VALUES (${item1.id}, 'image/svg+xml', 16, ${"b".repeat(64)}, ${Buffer.from("<svg/>")})`
+      );
+    } catch (err) {
+      badMimeErr = err;
+    }
+    expect(getPgErrorCode(badMimeErr)).toBe("23514");
+
     // Portal secrets & counters & votes cascade on project delete
     await db.insert(portalItemCounters).values({ projectId: project.id, lastNo: 2 });
     await db
@@ -197,7 +244,19 @@ describe("Wave 2 Phase 1 DB schema, constraints, FOR NO KEY UPDATE, and portal t
     await db.insert(portalVotes).values({ itemId: item1.id, voterHash: "voter-hash-1" });
   });
 
-  it("does NOT block concurrent INSERT INTO portal_items while appendRunEventTx holds FOR NO KEY UPDATE on projects", async () => {
+  it("increments portal_item_counters atomically via nextPortalItemNumberTx under concurrency", async () => {
+    const project = await createProjectFixture("counter-atomic");
+
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        db.transaction((tx) => nextPortalItemNumberTx(tx, project.id))
+      )
+    );
+
+    expect(results.slice().sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it("does NOT block concurrent portal_item_counters increment or INSERT INTO portal_items while appendRunEventTx holds FOR NO KEY UPDATE on projects", async () => {
     const project = await createProjectFixture("no-key-update");
     const pkg = await createPackageFixture(project.id, "PKG-LOCK");
     const [run] = await db
@@ -207,12 +266,6 @@ describe("Wave 2 Phase 1 DB schema, constraints, FOR NO KEY UPDATE, and portal t
     if (!run) throw new Error("Missing run");
 
     let releaseTx1!: () => void;
-    const tx1Ready = new Promise<void>((resolve) => {
-      // resolved once appendRunEventTx has executed inside tx1
-      void resolve;
-    });
-    void tx1Ready;
-
     let markTx1HoldingLock!: () => void;
     const tx1HoldingLock = new Promise<void>((resolve) => {
       markTx1HoldingLock = resolve;
@@ -236,17 +289,27 @@ describe("Wave 2 Phase 1 DB schema, constraints, FOR NO KEY UPDATE, and portal t
 
     await tx1HoldingLock;
 
-    // Connection 2 inserts into portal_items referencing projects(id) with a strict lock_timeout
+    // Connection 2 increments portal_item_counters and inserts into portal_items referencing projects(id) with a strict lock_timeout
     const client2 = await pool.connect();
     try {
       await client2.query("BEGIN");
       await client2.query("SET LOCAL lock_timeout = '1000ms'");
+      const counterRes = await client2.query<{ last_no: number }>(
+        `INSERT INTO portal_item_counters (project_id, last_no)
+         VALUES ($1, 1)
+         ON CONFLICT (project_id)
+         DO UPDATE SET last_no = portal_item_counters.last_no + 1
+         RETURNING last_no`,
+        [project.id]
+      );
+      const nextNo = Number(counterRes.rows[0]?.last_no);
+      expect(nextNo).toBe(1);
       const inserted = await client2.query<{ id: string }>(
         `INSERT INTO portal_items (
            project_id, public_number, kind, title, body, visibility, moderation_status, author_voter_hash
-         ) VALUES ($1, 1, 'bug', 'Concurrent bug submission', 'Must not block on runner event lock', 'owner_only', 'pending_triage', 'voter-concurrent')
+         ) VALUES ($1, $2, 'bug', 'Concurrent bug submission', 'Must not block on runner event lock', 'owner_only', 'pending_triage', 'voter-concurrent')
          RETURNING id`,
-        [project.id]
+        [project.id, nextNo]
       );
       await client2.query("COMMIT");
       expect(inserted.rows[0]?.id).toBeTruthy();
