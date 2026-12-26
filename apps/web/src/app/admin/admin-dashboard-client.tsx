@@ -35,8 +35,9 @@ import {
   Top10KanbanView
 } from "./admin-kanban-board";
 import { AdminRunDetail } from "./admin-run-detail";
+import { AdminPortalTab } from "./admin-portal-tab";
 
-export type AdminBoardTab = "board" | "backlog" | "settings" | "incidents";
+export type AdminBoardTab = "board" | "backlog" | "portal" | "settings" | "incidents";
 
 interface AdminDashboardClientProps {
   initialOverview: AdminOverviewResponseDto;
@@ -774,6 +775,30 @@ export function AdminDashboardClient({
 
               <button
                 type="button"
+                data-tab="portal"
+                onClick={() => setActiveTab("portal")}
+                className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors ${
+                  activeTab === "portal"
+                    ? "border-[#7D30EF] bg-[#7D30EF] text-[#FFFFFF]"
+                    : "border-[#E5E1F0] bg-[#F8F7FC] text-[#171522] hover:border-[#7D30EF]"
+                }`}
+              >
+                <span>Идеи и баги:</span>
+                <span
+                  className={`font-mono-tabular rounded px-1.5 py-0.5 text-[10.5px] font-semibold ${
+                    activeTab === "portal"
+                      ? "bg-[#5B1BC4] text-[#FFFFFF]"
+                      : (overview.portal_pending_triage_count ?? 0) > 0
+                        ? "bg-[#FBF3DB] text-[#8A5A00]"
+                        : "bg-[#FFFFFF] text-[#5C5773]"
+                  }`}
+                >
+                  {overview.portal_pending_triage_count ?? 0}
+                </span>
+              </button>
+
+              <button
+                type="button"
                 data-tab="settings"
                 onClick={() => setActiveTab("settings")}
                 className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors ${
@@ -879,8 +904,18 @@ export function AdminDashboardClient({
           </div>
         ) : null}
 
-        {/* SEPARATE SETTINGS & INFRASTRUCTURE TAB */}
-        {activeTab === "settings" ? (
+        {/* SEPARATE PORTAL TRIAGE TAB */}
+        {activeTab === "portal" ? (
+          <AdminPortalTab
+            projects={overview.projects}
+            selectedProjectId={selectedProject?.id ?? null}
+            csrfToken={csrfToken}
+            onSelectProjectId={(pid) => setSelectedProjectId(pid)}
+            onRefreshOverview={refreshOverview}
+            onAuthExpired={handleAuthExpired}
+            onBackToBoard={() => setActiveTab("board")}
+          />
+        ) : activeTab === "settings" ? (
           <div data-settings-infra-view="true" className="space-y-5">
             {/* 1. Project Auto-Ship Settings & Conveyor Mode */}
             <section

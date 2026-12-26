@@ -1,7 +1,12 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import type { PremergeVerdict, PublicRunArtifactDto } from "@shipqueue/contracts";
+import {
+  MANUAL_PACKAGE_TRANSITIONS,
+  type PackageRunStatus,
+  type PremergeVerdict,
+  type PublicRunArtifactDto
+} from "@shipqueue/contracts";
 import type { AdminExternalGateDto, AdminPackageItemDto } from "../../lib/admin-service";
 import { AdminGateCard, IMMUTABLE_GATE_STATUSES } from "./admin-gate-card";
 import {
@@ -88,6 +93,12 @@ export function AdminRunDetail({
   const [busyDetailGateId, setBusyDetailGateId] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingDestructiveConfirm | null>(null);
   const [lightboxArtifact, setLightboxArtifact] = useState<PublicRunArtifactDto | null>(null);
+  const [inlinePlanDraft, setInlinePlanDraft] = useState<string>(pkg.inline_plan_md ?? "");
+  const [busyManualStatus, setBusyManualStatus] = useState<PackageRunStatus | null>(null);
+
+  useEffect(() => {
+    setInlinePlanDraft(pkg.inline_plan_md ?? "");
+  }, [pkg.id, pkg.inline_plan_md]);
 
   useEffect(() => {
     setActionError(null);
@@ -293,6 +304,69 @@ export function AdminRunDetail({
   const passedVerdictCount = verdict
     ? renderVerdictRows(verdict).filter((r) => r.item.status === "pass").length
     : 0;
+  const manualTargets = !run ? MANUAL_PACKAGE_TRANSITIONS[pkg.status] : [];
+
+  function manualTransitionLabel(status: PackageRunStatus): string {
+    switch (status) {
+      case "QUEUED":
+        return "В очередь";
+      case "EXECUTING":
+        return "В работу";
+      case "SHIPPED":
+        return "Сделано (выкачено)";
+      case "PAUSED":
+        return "На паузу";
+      case "CANCELLED":
+        return "Отменить пакет";
+      default:
+        return STATUS_LABELS_RU[status];
+    }
+  }
+
+  async function submitManualStatus(toStatus: PackageRunStatus) {
+    if (busyManualStatus) return;
+    setBusyManualStatus(toStatus);
+    setActionError(null);
+    setActionSuccess(null);
+    try {
+      const payload: Record<string, unknown> = {
+        to_status: toStatus
+      };
+      if (pkg.status === "DRAFT" && toStatus === "QUEUED") {
+        payload.inline_plan_md = inlinePlanDraft;
+      }
+
+      const res = await fetch(
+        `/api/admin/packages/${encodeURIComponent(pkg.id)}/manual-status`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-csrf-token": csrfToken
+          },
+          body: JSON.stringify(payload)
+        }
+      );
+
+      if (res.status === 401) {
+        onAuthExpired();
+        return;
+      }
+
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setActionError(data.error ?? `Не удалось сменить статус (${res.status})`);
+        return;
+      }
+
+      setActionSuccess(`Статус пакета обновлён: ${STATUS_LABELS_RU[toStatus]}`);
+      await onActionCompleted();
+    } catch {
+      setActionError("Ошибка сети при ручном переходе пакета");
+    } finally {
+      setBusyManualStatus(null);
+    }
+  }
 
   return (
     <section
@@ -423,9 +497,69 @@ export function AdminRunDetail({
       ) : null}
 
       {!run ? (
-        <p className="mt-4 text-sm text-[#6B6862]">
-          Запуск по этому пакету ещё не стартовал. Пакет ожидает в очереди.
-        </p>
+        <div className="mt-4 space-y-4">
+          <p className="text-sm text-[#6B6862]">
+            Запуск по этому пакету ещё не стартовал. Пакет ожидает в очереди.
+          </p>
+
+          {manualTargets.length > 0 ? (
+            <div
+              data-manual-package-controls="true"
+              className="space-y-3 rounded-lg border border-[#E5E2DC] bg-[#FAF9F7] p-4"
+            >
+              <div>
+                <h4 className="text-xs font-medium text-[#1A1918]">
+                  Ручное управление статусом пакета
+                </h4>
+                <p className="mt-0.5 text-xs text-[#6B6862]">
+                  Доступные переходы без активного запуска раннера.
+                </p>
+              </div>
+
+              {pkg.status === "DRAFT" ? (
+                <div>
+                  <label
+                    htmlFor="manual-inline-plan-md"
+                    className="block text-xs font-medium text-[#1A1918]"
+                  >
+                    План пакета (inline_plan_md, перед постановкой DRAFT → QUEUED)
+                  </label>
+                  <textarea
+                    id="manual-inline-plan-md"
+                    rows={5}
+                    value={inlinePlanDraft}
+                    onChange={(e) => setInlinePlanDraft(e.target.value)}
+                    placeholder="# План&#10;- [ ] Фаза 1. Реализация"
+                    className="font-mono-tabular mt-1.5 w-full rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-2 text-xs text-[#1A1918] outline-none focus:border-[#1A1918]"
+                  />
+                </div>
+              ) : null}
+
+              <div className="flex flex-wrap items-center gap-2">
+                {manualTargets.map((targetStatus) => (
+                  <button
+                    key={targetStatus}
+                    type="button"
+                    data-manual-transition={targetStatus}
+                    disabled={busyManualStatus !== null}
+                    onClick={() => void submitManualStatus(targetStatus)}
+                    className={
+                      targetStatus === "CANCELLED"
+                        ? "rounded-md border border-[#F0C8CA] bg-[#FFFFFF] px-3 py-2 text-xs font-medium text-[#9F2F2D] transition-colors hover:bg-[#FDEBEC] disabled:opacity-50"
+                        : targetStatus === "QUEUED" || targetStatus === "SHIPPED"
+                          ? "rounded-md bg-[#1A1918] px-3.5 py-2 text-xs font-medium text-[#FFFFFF] transition-colors hover:bg-[#33312E] disabled:opacity-50"
+                          : "rounded-md border border-[#E5E2DC] bg-[#FFFFFF] px-3 py-2 text-xs font-medium text-[#1A1918] transition-colors hover:border-[#1A1918] disabled:opacity-50"
+                    }
+                  >
+                    {busyManualStatus === targetStatus
+                      ? "Сохранение..."
+                      : manualTransitionLabel(targetStatus)}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </div>
       ) : (
         <div className="mt-5 space-y-6">
           {/* 1. Interactive Acceptance Checklist & Human Summary */}
