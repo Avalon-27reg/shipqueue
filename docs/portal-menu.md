@@ -67,7 +67,7 @@ For `team_bridge` projects, generate a `bridge_secret` in `/admin` -> **Portal**
 
 > **Rotation safety:** Rotating `bridge_secret` in `/admin` immediately revokes tickets signed with the old key without breaking existing authors' access to their private bugs, votes, or Telegram subscriptions (ShipQueue derives `voter_hash` from a separate server-side `portal_identity_secret`).
 
-For quick testing or operational scripts, you can also mint a ticket via the ShipQueue CLI:
+For quick testing or operational scripts, you can also mint a ticket via the ShipQueue CLI (`--ttl` accepts an integer from `10` to `300` seconds):
 
 ```bash
 SHIPQUEUE_API_URL="https://shipqueue.example.com" \
@@ -173,7 +173,9 @@ export async function GET(request: Request) {
 
 ### 3.2 Static SPA (TypeScript / HTML, `public` Portal)
 
-For a `public` portal, keep zero secrets in the frontend bundle and link directly to `/p/<slug>` with the current pathname (excluding query strings and hash fragments):
+For a `public` portal, keep zero secrets in the frontend bundle and link directly to `/p/<slug>` with the current pathname (excluding query strings and hash fragments).
+
+**TypeScript module (`src/portal-link.ts`, for Vite / React / Vue SPAs):**
 
 ```ts
 const PORTAL_URL = "https://shipqueue.example.com/p/acme-crm";
@@ -187,6 +189,8 @@ export function buildPublicPortalHref(appVersion: string, type?: "bug" | "idea")
 }
 ```
 
+**Standalone HTML snippet (copy-paste ready, no bundler required):**
+
 ```html
 <a
   id="portal-menu-link"
@@ -199,7 +203,10 @@ export function buildPublicPortalHref(appVersion: string, type?: "bug" | "idea")
 <script type="module">
   const link = document.getElementById("portal-menu-link");
   if (link instanceof HTMLAnchorElement) {
-    link.href = buildPublicPortalHref("v12");
+    const url = new URL("https://shipqueue.example.com/p/acme-crm");
+    url.searchParams.set("from", window.location.pathname || "/");
+    url.searchParams.set("v", "v12");
+    link.href = url.toString();
   }
 </script>
 ```
@@ -212,7 +219,7 @@ export function buildPublicPortalHref(appVersion: string, type?: "bug" | "idea")
 
 ```html
 <a
-  href="{{ url_for('portal_bridge', from_page=request.path) }}"
+  href="{{ url_for('portal.portal_bridge', from_page=request.path) }}"
   target="_blank"
   rel="noopener noreferrer"
 >

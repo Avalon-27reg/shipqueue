@@ -74,7 +74,7 @@ node apps/runner/dist/cli.js import-packages packages/contracts/fixtures/package
 # Cancel a queued/draft package without an active run (unlinks any portal items)
 node apps/runner/dist/cli.js package cancel --project acme-app --key p1-feature
 
-# Mint a single-use 5-minute bridge ticket for a closed team_bridge portal
+# Mint a single-use bridge ticket for a closed team_bridge portal (--ttl: 10-300 seconds)
 node apps/runner/dist/cli.js portal mint-ticket --project acme-app --uid user_42 --role Manager --ttl 300
 ```
 
