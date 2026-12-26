@@ -9,7 +9,7 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "typecheck": "pnpm -r typecheck",
+    "typecheck": "pnpm --filter @shipqueue/contracts build && pnpm --filter @shipqueue/db build && pnpm -r typecheck",
     "lint": "eslint .",
     "build": "pnpm --filter @shipqueue/contracts build && pnpm --filter @shipqueue/db build && pnpm --filter @shipqueue/runner build && pnpm --filter @shipqueue/web build",
     "test": "pnpm -r test && vitest run scripts/__tests__/oss-hygiene.test.ts",
