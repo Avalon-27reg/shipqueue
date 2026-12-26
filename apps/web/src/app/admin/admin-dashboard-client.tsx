@@ -37,6 +37,13 @@ import {
 import { AdminRunDetail } from "./admin-run-detail";
 import { AdminPortalTab } from "./admin-portal-tab";
 import { ThemeToggle } from "../../components/theme-toggle";
+import {
+  createDragSafeStateBuffer,
+  fetchLiveJson,
+  LIVE_REFRESH_INTERVAL_MS,
+  notifyLiveSyncMutation,
+  useLiveAutoRefresh
+} from "../../lib/live-refresh";
 
 export type AdminBoardTab = "board" | "backlog" | "portal" | "settings" | "incidents";
 
@@ -47,7 +54,6 @@ interface AdminDashboardClientProps {
   initialTab?: AdminBoardTab;
 }
 
-const POLL_INTERVAL_MS = 3_000;
 const MAX_LOCAL_EVENTS = 250;
 
 function resolveRunFreeTextAction(
@@ -102,49 +108,103 @@ export function AdminDashboardClient({
   const [autoShipPatternsDraft, setAutoShipPatternsDraft] = useState<string>("");
   const [autoShipExpandDraft, setAutoShipExpandDraft] = useState<boolean>(true);
 
+  const routerRef = useRef(router);
+  routerRef.current = router;
+
   const lastSeqRef = useRef<number>(0);
   const activeProjectIdRef = useRef<string | null>(selectedProjectId);
+  const activeTabRef = useRef<AdminBoardTab>(activeTab);
+  activeTabRef.current = activeTab;
+
+  const overviewReqSeqRef = useRef<number>(0);
+  const eventsEpochRef = useRef<number>(0);
+  const incidentsReqSeqRef = useRef<number>(0);
+  const hasLoadedIncidentsRef = useRef<boolean>(false);
+  const lastInitialServerTimeRef = useRef<string>(initialOverview.server_time);
 
   const handleAuthExpired = useCallback(() => {
-    router.replace("/admin/login");
-  }, [router]);
+    routerRef.current.replace("/admin/login");
+  }, []);
 
-  const refreshOverview = useCallback(async () => {
-    const res = await fetch("/api/admin/overview", { cache: "no-store" });
-    if (res.status === 401) {
-      handleAuthExpired();
-      return;
-    }
-    if (!res.ok) return;
-    const next = (await res.json()) as AdminOverviewResponseDto;
+  const applyOverviewSnapshot = useCallback((next: AdminOverviewResponseDto) => {
     setOverview(next);
     setNowMs(Date.parse(next.server_time) || Date.now());
     setSelectedProjectId((prev) => {
       if (prev && next.projects.some((p) => p.id === prev)) return prev;
       return selectDefaultPackageForOwner(next.projects).projectId;
     });
-  }, [handleAuthExpired]);
+  }, []);
+
+  const overviewBuffer = useMemo(
+    () =>
+      createDragSafeStateBuffer<AdminOverviewResponseDto>({
+        onApply: applyOverviewSnapshot
+      }),
+    [applyOverviewSnapshot]
+  );
+
+  const handleDragActiveChange = useCallback(
+    (isDragging: boolean) => {
+      overviewBuffer.setDragging(isDragging);
+    },
+    [overviewBuffer]
+  );
+
+  useEffect(() => {
+    if (initialOverview.server_time === lastInitialServerTimeRef.current) return;
+    lastInitialServerTimeRef.current = initialOverview.server_time;
+    overviewBuffer.push(initialOverview, { force: true });
+  }, [initialOverview, overviewBuffer]);
+
+  const refreshOverview = useCallback(
+    async (options?: { signal?: AbortSignal; force?: boolean }): Promise<boolean> => {
+      const reqSeq = ++overviewReqSeqRef.current;
+      const result = await fetchLiveJson<AdminOverviewResponseDto>("/api/admin/overview", {
+        signal: options?.signal
+      });
+      if (!result.ok) {
+        if (result.kind === "unauthorized") {
+          handleAuthExpired();
+        }
+        return Boolean(options?.signal?.aborted);
+      }
+      if (reqSeq !== overviewReqSeqRef.current) {
+        return true;
+      }
+      overviewBuffer.push(result.data, { force: Boolean(options?.force) });
+      return true;
+    },
+    [handleAuthExpired, overviewBuffer]
+  );
 
   const fetchNewEvents = useCallback(
-    async (projectId: string, reset: boolean) => {
+    async (
+      projectId: string,
+      reset: boolean,
+      options?: { signal?: AbortSignal }
+    ): Promise<boolean> => {
+      const epoch = reset ? ++eventsEpochRef.current : eventsEpochRef.current;
       const afterSeq = reset ? 0 : lastSeqRef.current;
-      const res = await fetch(
-        `/api/admin/events?project_id=${encodeURIComponent(projectId)}&after_seq=${afterSeq}&limit=100`,
-        { cache: "no-store" }
-      );
-      if (res.status === 401) {
-        handleAuthExpired();
-        return;
-      }
-      if (!res.ok) return;
-      const data = (await res.json()) as {
+      const result = await fetchLiveJson<{
         project_id: string;
         last_seq: number;
         events: PublicRunEventDto[];
-      };
+      }>(
+        `/api/admin/events?project_id=${encodeURIComponent(projectId)}&after_seq=${afterSeq}&limit=100`,
+        { signal: options?.signal }
+      );
+      if (!result.ok) {
+        if (result.kind === "unauthorized") {
+          handleAuthExpired();
+        }
+        return Boolean(options?.signal?.aborted);
+      }
 
-      if (activeProjectIdRef.current !== projectId) return;
+      if (activeProjectIdRef.current !== projectId || epoch !== eventsEpochRef.current) {
+        return true;
+      }
 
+      const data = result.data;
       if (reset) {
         lastSeqRef.current = data.last_seq;
         setEvents(data.events.slice(-MAX_LOCAL_EVENTS));
@@ -159,21 +219,22 @@ export function AdminDashboardClient({
               seen.add(ev.seq);
             }
           }
+          merged.sort((a, b) => a.seq - b.seq);
           return merged.slice(-MAX_LOCAL_EVENTS);
         });
       }
+      return true;
     },
     [handleAuthExpired]
   );
 
   useEffect(() => {
     if (csrfToken) return;
-    void fetch("/api/admin/auth/me", { cache: "no-store" })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { csrf_token?: string } | null) => {
-        if (data?.csrf_token) setCsrfToken(data.csrf_token);
-      })
-      .catch(() => undefined);
+    void fetchLiveJson<{ csrf_token?: string }>("/api/admin/auth/me").then((res) => {
+      if (res.ok && res.data.csrf_token) {
+        setCsrfToken(res.data.csrf_token);
+      }
+    });
   }, [csrfToken]);
 
   useEffect(() => {
@@ -184,49 +245,77 @@ export function AdminDashboardClient({
     void fetchNewEvents(selectedProjectId, true);
   }, [selectedProjectId, fetchNewEvents]);
 
-  const refreshIncidents = useCallback(async () => {
-    setLoadingIncidents(true);
-    try {
-      const res = await fetch("/api/admin/incidents", { cache: "no-store" });
-      if (res.status === 401) {
-        handleAuthExpired();
-        return;
+  const refreshIncidents = useCallback(
+    async (options?: { silent?: boolean; signal?: AbortSignal }): Promise<boolean> => {
+      const reqSeq = ++incidentsReqSeqRef.current;
+      if (!options?.silent) {
+        setLoadingIncidents(true);
       }
-      if (!res.ok) return;
-      const data = (await res.json()) as { incidents: AdminIncidentListItemDto[] };
-      setIncidents(data.incidents ?? []);
-    } finally {
-      setLoadingIncidents(false);
-    }
-  }, [handleAuthExpired]);
+      try {
+        const result = await fetchLiveJson<{ incidents: AdminIncidentListItemDto[] }>(
+          "/api/admin/incidents",
+          { signal: options?.signal }
+        );
+        if (!result.ok) {
+          if (result.kind === "unauthorized") {
+            handleAuthExpired();
+          }
+          return Boolean(options?.signal?.aborted);
+        }
+        hasLoadedIncidentsRef.current = true;
+        if (reqSeq === incidentsReqSeqRef.current) {
+          setIncidents(result.data.incidents ?? []);
+        }
+        return true;
+      } finally {
+        if (!options?.silent) {
+          setLoadingIncidents(false);
+        }
+      }
+    },
+    [handleAuthExpired]
+  );
 
   useEffect(() => {
     if (activeTab === "settings") {
-      void refreshIncidents();
+      void refreshIncidents({ silent: hasLoadedIncidentsRef.current });
     }
   }, [activeTab, refreshIncidents]);
 
-  useEffect(() => {
-    const timer = setInterval(() => {
-      void refreshOverview();
-      if (activeTab === "settings") {
-        void refreshIncidents();
+  const { liveState, triggerRefresh } = useLiveAutoRefresh({
+    intervalMs: LIVE_REFRESH_INTERVAL_MS,
+    runImmediatelyOnMount: true,
+    runRefresh: async ({ signal, reason }) => {
+      const forceImmediate = reason === "manual" || reason === "mutation";
+      const tasks: Array<Promise<boolean>> = [
+        refreshOverview({ signal, force: forceImmediate })
+      ];
+      if (activeTabRef.current === "settings") {
+        tasks.push(refreshIncidents({ silent: true, signal }));
       }
       const pid = activeProjectIdRef.current;
       if (pid) {
-        void fetchNewEvents(pid, false);
+        tasks.push(fetchNewEvents(pid, false, { signal }));
       }
-    }, POLL_INTERVAL_MS);
-    return () => clearInterval(timer);
-  }, [refreshOverview, refreshIncidents, fetchNewEvents, activeTab]);
+      const results = await Promise.all(tasks);
+      return results[0] ?? false;
+    }
+  });
+
+  const hasLiveTimers = useMemo(
+    () =>
+      overview.active_runs.length > 0 ||
+      overview.providers.some((p) => Boolean(p.cooldown_until)),
+    [overview.active_runs.length, overview.providers]
+  );
 
   useEffect(() => {
-    if (overview.active_runs.length === 0) return;
+    if (!hasLiveTimers) return;
     const tick = setInterval(() => {
       setNowMs((prev) => prev + 1000);
     }, 1000);
     return () => clearInterval(tick);
-  }, [overview.active_runs.length]);
+  }, [hasLiveTimers]);
 
   const {
     top10: top10Cards,
@@ -276,7 +365,11 @@ export function AdminDashboardClient({
     }
     setSelectedPackageId((prev) => {
       if (prev && selectedProject.packages.some((pkg) => pkg.id === prev)) return prev;
-      return selectedProject.packages[0]?.id ?? null;
+      return (
+        selectDefaultPackageForOwner([selectedProject]).packageId ??
+        selectedProject.packages[0]?.id ??
+        null
+      );
     });
   }, [selectedProject]);
 
@@ -309,7 +402,8 @@ export function AdminDashboardClient({
       if (data.message) {
         setBannerInfo(data.message);
       }
-      await refreshOverview();
+      await refreshOverview({ force: true });
+      notifyLiveSyncMutation();
       return true;
     } catch {
       setBannerError("Ошибка сети при перемещении плана");
@@ -410,7 +504,8 @@ export function AdminDashboardClient({
         return copy;
       });
       setBannerInfo(successText);
-      await refreshOverview();
+      await refreshOverview({ force: true });
+      notifyLiveSyncMutation();
     } catch {
       setBannerError("Ошибка сети при отправке решения");
     } finally {
@@ -458,7 +553,8 @@ export function AdminDashboardClient({
           ? `Режим выката сохранён, в прод отправлено ожидавших пакетов: ${promotedCount}`
           : "Режим выката проекта сохранён"
       );
-      await refreshOverview();
+      await refreshOverview({ force: true });
+      notifyLiveSyncMutation();
     } catch {
       setBannerError("Ошибка сети при сохранении режима выката");
     } finally {
@@ -546,7 +642,8 @@ export function AdminDashboardClient({
           ? "Конвейер поставлен на глобальную паузу"
           : "Глобальная пауза очереди снята"
       );
-      await refreshOverview();
+      await refreshOverview({ force: true });
+      notifyLiveSyncMutation();
     } catch {
       setBannerError("Ошибка сети при переключении паузы очереди");
     } finally {
@@ -585,7 +682,8 @@ export function AdminDashboardClient({
         setBannerError(body.error ?? "Не удалось переключить пул");
         return;
       }
-      await refreshOverview();
+      await refreshOverview({ force: true });
+      notifyLiveSyncMutation();
     } catch {
       setBannerError("Ошибка сети при переключении пула");
     } finally {
@@ -616,7 +714,8 @@ export function AdminDashboardClient({
         return;
       }
       setBannerInfo("Запрос перепроверки квот отправлен раннеру");
-      await refreshOverview();
+      await refreshOverview({ force: true });
+      notifyLiveSyncMutation();
     } catch {
       setBannerError("Ошибка сети при запросе проверки квот");
     } finally {
@@ -663,7 +762,8 @@ export function AdminDashboardClient({
         return copy;
       });
       setBannerInfo("Решение сохранено и гейт закрыт");
-      await refreshOverview();
+      await refreshOverview({ force: true });
+      notifyLiveSyncMutation();
     } catch {
       setBannerError("Ошибка сети при подтверждении гейта");
     } finally {
@@ -694,7 +794,8 @@ export function AdminDashboardClient({
         return;
       }
       setBannerInfo("Инцидент переведён в статус «Игнорируется»");
-      await Promise.all([refreshIncidents(), refreshOverview()]);
+      await Promise.all([refreshIncidents({ silent: true }), refreshOverview({ force: true })]);
+      notifyLiveSyncMutation();
     } catch {
       setBannerError("Ошибка сети при обновлении инцидента");
     } finally {
@@ -874,9 +975,36 @@ export function AdminDashboardClient({
                   : "Пауза очереди"}
             </button>
 
-            <span className="font-mono-tabular hidden text-[#87829E] lg:inline">
-              {formatTimeShort(overview.server_time)}
-            </span>
+            <button
+              type="button"
+              data-live-sync-indicator="true"
+              data-live-sync-state={liveState.status}
+              onClick={() => void triggerRefresh("manual")}
+              title={
+                liveState.status === "reconnecting"
+                  ? "Восстановление связи с сервером — нажмите для повторного обновления"
+                  : "Автообновление канбана активно — нажмите, чтобы обновить сейчас"
+              }
+              aria-label="Статус автообновления доски"
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs transition-colors ${
+                liveState.status === "reconnecting"
+                  ? "border-[#EDE0B5] bg-[#FBF3DB] text-[#8A5A00] hover:border-[#7D30EF]"
+                  : "border-[#E5E1F0] bg-[#F8F7FC] text-[#5C5773] hover:border-[#7D30EF] hover:text-[#171522]"
+              }`}
+            >
+              <span
+                className={`inline-block h-1.5 w-1.5 rounded-full ${
+                  liveState.status === "reconnecting"
+                    ? "bg-[#8A5A00]"
+                    : "sq-live-dot bg-[#16A34A]"
+                }`}
+              />
+              <span className="font-mono-tabular">
+                {liveState.status === "reconnecting"
+                  ? "Переподключение..."
+                  : `Авто · ${formatTimeShort(overview.server_time)}`}
+              </span>
+            </button>
 
             <ThemeToggle compact />
 
@@ -933,7 +1061,9 @@ export function AdminDashboardClient({
             selectedProjectId={selectedProject?.id ?? null}
             csrfToken={csrfToken}
             onSelectProjectId={(pid) => setSelectedProjectId(pid)}
-            onRefreshOverview={refreshOverview}
+            onRefreshOverview={async () => {
+              await refreshOverview({ force: true });
+            }}
             onAuthExpired={handleAuthExpired}
             onBackToBoard={() => setActiveTab("board")}
           />
@@ -1678,6 +1808,7 @@ export function AdminDashboardClient({
                     setBacklogInitialFilter("shipped");
                     setActiveTab("backlog");
                   }}
+                  onDragActiveChange={handleDragActiveChange}
                 />
               </section>
             )}
@@ -1756,10 +1887,11 @@ export function AdminDashboardClient({
                   projectSlug={selectedProject.slug}
                   csrfToken={csrfToken}
                   onActionCompleted={async () => {
-                    await refreshOverview();
+                    await refreshOverview({ force: true });
                     if (selectedProject) {
                       await fetchNewEvents(selectedProject.id, false);
                     }
+                    notifyLiveSyncMutation();
                   }}
                   onAuthExpired={handleAuthExpired}
                 />

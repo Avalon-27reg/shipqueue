@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   derivePortalBucket,
   isTechnicalPackageKey,
@@ -14,6 +14,12 @@ import {
   type PublicPortalItemDto
 } from "@shipqueue/contracts";
 import type { AdminPackageItemDto, AdminProjectOverviewDto } from "../../lib/admin-service";
+import {
+  fetchLiveJson,
+  LIVE_REFRESH_INTERVAL_MS,
+  notifyLiveSyncMutation,
+  useLiveAutoRefresh
+} from "../../lib/live-refresh";
 import { formatTimeShort, getStatusBadgeClasses, STATUS_LABELS_RU } from "./admin-format";
 
 export interface AdminPortalTriageItemDto extends PublicPortalItemDto {
@@ -293,74 +299,99 @@ export function AdminPortalTab({
     selectedProject?.portal_tagline
   ]);
 
-  const fetchProjectConfig = useCallback(async () => {
-    if (!selectedProject) return;
-    const res = await fetch(
-      `/api/admin/projects/${encodeURIComponent(selectedProject.id)}/portal`,
-      { cache: "no-store" }
-    );
-    if (res.status === 401) {
-      onAuthExpired();
-      return;
-    }
-    if (!res.ok) return;
-    const data = (await res.json()) as AdminPortalProjectConfigDto;
-    setProjectConfig(data);
-    if (data.storage_stats) {
-      setStorageStats(data.storage_stats);
-    }
-  }, [selectedProject, onAuthExpired]);
+  const configReqSeqRef = useRef<number>(0);
+  const itemsReqSeqRef = useRef<number>(0);
 
-  const fetchPortalItems = useCallback(async () => {
-    setLoadingItems(true);
-    try {
-      const qs = new URLSearchParams();
-      if (!scopeAllProjects && selectedProject) {
-        qs.set("project_id", selectedProject.id);
+  const fetchProjectConfig = useCallback(
+    async (options?: { signal?: AbortSignal }): Promise<boolean> => {
+      if (!selectedProject) return true;
+      const reqSeq = ++configReqSeqRef.current;
+      const result = await fetchLiveJson<AdminPortalProjectConfigDto>(
+        `/api/admin/projects/${encodeURIComponent(selectedProject.id)}/portal`,
+        { signal: options?.signal }
+      );
+      if (!result.ok) {
+        if (result.kind === "unauthorized") {
+          onAuthExpired();
+        }
+        return Boolean(options?.signal?.aborted);
       }
-      if (statusFilter !== "all") qs.set("status", statusFilter);
-      if (kindFilter !== "all") qs.set("kind", kindFilter);
-      if (severityFilter !== "all") qs.set("severity", severityFilter);
-
-      const res = await fetch(`/api/admin/portal/items?${qs.toString()}`, {
-        cache: "no-store"
-      });
-      if (res.status === 401) {
-        onAuthExpired();
-        return;
+      if (reqSeq !== configReqSeqRef.current) {
+        return true;
       }
-      if (!res.ok) return;
-      const data = (await res.json()) as {
-        items: AdminPortalTriageItemDto[];
-        notifications: PortalNotificationSummaryDto[];
-        storage_stats: AdminPortalStorageStatsDto;
-      };
-      const nextItems = data.items ?? [];
-      setItems(nextItems);
-      setNotifications(data.notifications ?? []);
-      setStorageStats(data.storage_stats ?? null);
+      setProjectConfig(result.data);
+      if (result.data.storage_stats) {
+        setStorageStats(result.data.storage_stats);
+      }
+      return true;
+    },
+    [selectedProject, onAuthExpired]
+  );
 
-      if (statusFilter === "all" && kindFilter === "all" && severityFilter === "all") {
-        setMergeCandidates(nextItems);
-      } else {
-        const candQs = new URLSearchParams();
+  const fetchPortalItems = useCallback(
+    async (options?: { silent?: boolean; signal?: AbortSignal }): Promise<boolean> => {
+      const reqSeq = ++itemsReqSeqRef.current;
+      if (!options?.silent) {
+        setLoadingItems(true);
+      }
+      try {
+        const qs = new URLSearchParams();
         if (!scopeAllProjects && selectedProject) {
-          candQs.set("project_id", selectedProject.id);
+          qs.set("project_id", selectedProject.id);
         }
-        const candRes = await fetch(`/api/admin/portal/items?${candQs.toString()}`, {
-          cache: "no-store"
-        });
-        if (candRes.ok) {
-          const candData = (await candRes.json()) as { items?: AdminPortalTriageItemDto[] };
-          setMergeCandidates(candData.items ?? nextItems);
-        } else {
+        if (statusFilter !== "all") qs.set("status", statusFilter);
+        if (kindFilter !== "all") qs.set("kind", kindFilter);
+        if (severityFilter !== "all") qs.set("severity", severityFilter);
+
+        const result = await fetchLiveJson<{
+          items: AdminPortalTriageItemDto[];
+          notifications: PortalNotificationSummaryDto[];
+          storage_stats: AdminPortalStorageStatsDto;
+        }>(`/api/admin/portal/items?${qs.toString()}`, { signal: options?.signal });
+        if (!result.ok) {
+          if (result.kind === "unauthorized") {
+            onAuthExpired();
+          }
+          return Boolean(options?.signal?.aborted);
+        }
+        if (reqSeq !== itemsReqSeqRef.current) {
+          return true;
+        }
+
+        const data = result.data;
+        const nextItems = data.items ?? [];
+        setItems(nextItems);
+        setNotifications(data.notifications ?? []);
+        setStorageStats(data.storage_stats ?? null);
+
+        if (statusFilter === "all" && kindFilter === "all" && severityFilter === "all") {
           setMergeCandidates(nextItems);
+        } else {
+          const candQs = new URLSearchParams();
+          if (!scopeAllProjects && selectedProject) {
+            candQs.set("project_id", selectedProject.id);
+          }
+          const candResult = await fetchLiveJson<{ items?: AdminPortalTriageItemDto[] }>(
+            `/api/admin/portal/items?${candQs.toString()}`,
+            { signal: options?.signal }
+          );
+          if (reqSeq === itemsReqSeqRef.current) {
+            if (candResult.ok) {
+              setMergeCandidates(candResult.data.items ?? nextItems);
+            } else {
+              setMergeCandidates(nextItems);
+            }
+          }
+        }
+        return true;
+      } finally {
+        if (!options?.silent) {
+          setLoadingItems(false);
         }
       }
-    } finally {
-      setLoadingItems(false);
-    }
-  }, [scopeAllProjects, selectedProject, statusFilter, kindFilter, severityFilter, onAuthExpired]);
+    },
+    [scopeAllProjects, selectedProject, statusFilter, kindFilter, severityFilter, onAuthExpired]
+  );
 
   useEffect(() => {
     void fetchProjectConfig();
@@ -369,6 +400,18 @@ export function AdminPortalTab({
   useEffect(() => {
     void fetchPortalItems();
   }, [fetchPortalItems]);
+
+  useLiveAutoRefresh({
+    intervalMs: LIVE_REFRESH_INTERVAL_MS,
+    runImmediatelyOnMount: false,
+    runRefresh: async ({ signal }) => {
+      const [itemsOk] = await Promise.all([
+        fetchPortalItems({ silent: true, signal }),
+        fetchProjectConfig({ signal })
+      ]);
+      return itemsOk;
+    }
+  });
 
   async function handleCreateProject(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -416,6 +459,7 @@ export function AdminPortalTab({
       setInfoMsg(`Проект «${data.project.name}» создан.`);
       onSelectProjectId(data.project.id);
       await onRefreshOverview();
+      notifyLiveSyncMutation();
     } catch {
       setErrorMsg("Ошибка сети при создании проекта.");
     } finally {
@@ -479,6 +523,7 @@ export function AdminPortalTab({
           : "Настройки портала сохранены."
       );
       await Promise.all([onRefreshOverview(), fetchProjectConfig()]);
+      notifyLiveSyncMutation();
     } catch {
       setErrorMsg("Ошибка сети при сохранении настроек портала.");
     } finally {
@@ -534,7 +579,8 @@ export function AdminPortalTab({
       });
       setConfirmDeclineItemId((prev) => (prev === item.id ? null : prev));
       setInfoMsg(successLabel);
-      await Promise.all([fetchPortalItems(), onRefreshOverview(), fetchProjectConfig()]);
+      await Promise.all([fetchPortalItems({ silent: true }), onRefreshOverview(), fetchProjectConfig()]);
+      notifyLiveSyncMutation();
     } catch {
       setErrorMsg("Ошибка сети при выполнении триажа.");
     } finally {
@@ -593,6 +639,7 @@ export function AdminPortalTab({
             : `Черновик карточки ${pkg.key} сохранён.`
       );
       await onRefreshOverview();
+      notifyLiveSyncMutation();
     } catch {
       setErrorMsg("Ошибка сети при обновлении публичной карточки.");
     } finally {
@@ -627,7 +674,8 @@ export function AdminPortalTab({
         return;
       }
       setInfoMsg("Уведомление возвращено в очередь доставки.");
-      await Promise.all([fetchPortalItems(), fetchProjectConfig()]);
+      await Promise.all([fetchPortalItems({ silent: true }), fetchProjectConfig()]);
+      notifyLiveSyncMutation();
     } catch {
       setErrorMsg("Ошибка сети при повторе уведомления.");
     } finally {
@@ -1052,19 +1100,24 @@ export function AdminPortalTab({
 
                   {item.linked_package_id ? (
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#CFE1CD] bg-[#EDF3EC] px-3 py-2 text-xs text-[#2E5A32]">
-                      <span>
-                        В очереди разработки:{" "}
-                        <strong className="font-mono-tabular">
-                          {projectPackages.find((p) => p.id === item.linked_package_id)?.key ??
-                            item.linked_package_id.slice(0, 8)}
-                        </strong>{" "}
-                        (
-                        {STATUS_LABELS_RU[
-                          projectPackages.find((p) => p.id === item.linked_package_id)?.status ??
-                            "QUEUED"
-                        ] ?? "В очереди"}
-                        ) - карточка закроется в «Сделано» автоматически после выката
-                      </span>
+                      {(() => {
+                        const linkedPkg = projectPackages.find(
+                          (p) => p.id === item.linked_package_id
+                        );
+                        const linkedStatus = linkedPkg
+                          ? (linkedPkg.latest_run?.status ?? linkedPkg.status)
+                          : "QUEUED";
+                        return (
+                          <span>
+                            В очереди разработки:{" "}
+                            <strong className="font-mono-tabular">
+                              {linkedPkg?.key ?? item.linked_package_id.slice(0, 8)}
+                            </strong>{" "}
+                            ({STATUS_LABELS_RU[linkedStatus] ?? "В очереди"}) - карточка закроется
+                            в «Сделано» автоматически после выката
+                          </span>
+                        );
+                      })()}
                       <button
                         type="button"
                         onClick={onBackToBoard}
@@ -1246,11 +1299,14 @@ export function AdminPortalTab({
                             className="min-w-0 flex-1 rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5 text-xs text-[#171522]"
                           >
                             <option value="">Привязать к пакету...</option>
-                            {projectPackages.map((pkg) => (
-                              <option key={pkg.id} value={pkg.id}>
-                                {pkg.key} — {pkg.title} ({pkg.status})
-                              </option>
-                            ))}
+                            {projectPackages.map((pkg) => {
+                              const effectivePkgStatus = pkg.latest_run?.status ?? pkg.status;
+                              return (
+                                <option key={pkg.id} value={pkg.id}>
+                                  {pkg.key} — {pkg.title} ({STATUS_LABELS_RU[effectivePkgStatus]})
+                                </option>
+                              );
+                            })}
                           </select>
                           <button
                             type="button"
@@ -1853,8 +1909,9 @@ export function AdminPortalTab({
                   title: pkg.draft_public_title ?? pkg.published_public_title ?? pkg.title,
                   summary: pkg.draft_public_summary ?? pkg.published_public_summary ?? ""
                 };
+                const effectivePkgStatus = pkg.latest_run?.status ?? pkg.status;
                 const isPublished = Boolean(pkg.published_public_title);
-                const bucket = derivePortalBucket(pkg.status);
+                const bucket = derivePortalBucket(effectivePkgStatus);
                 const isBusy = busyCardPkgId === pkg.id;
 
                 return (
@@ -1870,10 +1927,10 @@ export function AdminPortalTab({
                         </span>
                         <span
                           className={`rounded border px-2 py-0.5 text-[11px] font-medium ${getStatusBadgeClasses(
-                            pkg.status
+                            effectivePkgStatus
                           )}`}
                         >
-                          {STATUS_LABELS_RU[pkg.status]}
+                          {STATUS_LABELS_RU[effectivePkgStatus]}
                         </span>
                         <span className="rounded bg-[#FFFFFF] px-2 py-0.5 text-[11px] text-[#5C5773]">
                           Колонка: {getBucketLabelRu(bucket)}

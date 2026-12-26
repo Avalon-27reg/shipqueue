@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   isPackageCoveredByFullAutoShip,
   type PackageRunStatus,
@@ -203,7 +203,7 @@ export function LiveConveyorBanner({
                 Конвейер в работе · активных потоков: {activeRuns.length}
               </p>
               <p className="text-[11px] text-[#5C5773]">
-                Обновление телеметрии каждые 3 секунды без ручного участия
+                Автоматическое обновление стадий и телеметрии в реальном времени без перезагрузки
               </p>
             </div>
           </div>
@@ -273,6 +273,7 @@ interface Top10KanbanViewProps {
   onMoveColumn: (packageId: string, targetColumn: KanbanColumnId) => Promise<void>;
   onOpenBacklogTab: () => void;
   onOpenShippedArchive?: () => void;
+  onDragActiveChange?: (isDragging: boolean) => void;
 }
 
 export function Top10KanbanView({
@@ -289,11 +290,16 @@ export function Top10KanbanView({
   onReorderList,
   onMoveColumn,
   onOpenBacklogTab,
-  onOpenShippedArchive
+  onOpenShippedArchive,
+  onDragActiveChange
 }: Top10KanbanViewProps) {
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverColId, setDragOverColId] = useState<string | null>(null);
   const [dragOverCardId, setDragOverCardId] = useState<string | null>(null);
+
+  useEffect(() => {
+    onDragActiveChange?.(draggedId !== null);
+  }, [draggedId, onDragActiveChange]);
 
   const rankByPkgId = useMemo(() => {
     const map = new Map<string, number>();
@@ -758,6 +764,10 @@ export function BacklogPlansView({
     initialFilterMode
   );
 
+  useEffect(() => {
+    setFilterMode(initialFilterMode);
+  }, [initialFilterMode]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     const sourceCards =
@@ -777,7 +787,7 @@ export function BacklogPlansView({
         outcome.includes(q)
       );
     });
-  }, [backlogCards, query, filterMode]);
+  }, [backlogCards, allShippedCards, query, filterMode]);
 
   return (
     <section

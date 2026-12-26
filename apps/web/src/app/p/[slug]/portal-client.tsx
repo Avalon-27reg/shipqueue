@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   PortalItemKind,
   PortalItemSeverity,
@@ -10,6 +10,12 @@ import type {
   PublicPortalProjectDto,
   PublicRoadmapCardDto
 } from "@shipqueue/contracts";
+import {
+  fetchLiveJson,
+  notifyLiveSyncMutation,
+  PORTAL_LIVE_REFRESH_INTERVAL_MS,
+  useLiveAutoRefresh
+} from "../../../lib/live-refresh";
 import { PortalSubmitModal } from "./portal-submit-modal";
 import { ThemeToggle } from "../../../components/theme-toggle";
 
@@ -194,58 +200,100 @@ export function PortalClient({
 
   const [activeTab, setActiveTab] = useState<PortalViewTab>(resolvedDefaultTab);
 
+  const ideaSortRef = useRef<"votes" | "newest">(ideaSort);
+  ideaSortRef.current = ideaSort;
+
+  const ideasReqSeqRef = useRef<number>(0);
+  const myItemsReqSeqRef = useRef<number>(0);
+  const roadmapReqSeqRef = useRef<number>(0);
+
   const refreshIdeas = useCallback(
-    async (sort: "votes" | "newest") => {
-      setLoadingIdeas(true);
+    async (
+      sort: "votes" | "newest",
+      options?: { silent?: boolean; signal?: AbortSignal }
+    ): Promise<boolean> => {
+      const reqSeq = ++ideasReqSeqRef.current;
+      if (!options?.silent) {
+        setLoadingIdeas(true);
+      }
       try {
-        const res = await fetch(
+        const result = await fetchLiveJson<{ items: PublicPortalItemDto[] }>(
           `/api/portal/${encodeURIComponent(project.slug)}/items?tab=ideas&sort=${sort}`,
-          { cache: "no-store" }
+          { signal: options?.signal }
         );
-        if (res.status === 401) {
-          setBannerError("Сессия портала истекла. Обновите страницу для повторного входа.");
-          return;
+        if (!result.ok) {
+          if (result.kind === "unauthorized") {
+            setBannerError("Сессия портала истекла. Обновите страницу для повторного входа.");
+          }
+          return Boolean(options?.signal?.aborted);
         }
-        if (res.ok) {
-          const data = (await res.json()) as { items: PublicPortalItemDto[] };
-          setIdeas(data.items ?? []);
+        if (reqSeq === ideasReqSeqRef.current) {
+          setIdeas(result.data.items ?? []);
         }
+        return true;
       } finally {
-        setLoadingIdeas(false);
+        if (!options?.silent) {
+          setLoadingIdeas(false);
+        }
       }
     },
     [project.slug]
   );
 
-  const refreshMyItems = useCallback(async () => {
-    const res = await fetch(
-      `/api/portal/${encodeURIComponent(project.slug)}/items?tab=mine`,
-      { cache: "no-store" }
-    );
-    if (res.status === 401) {
-      setBannerError("Сессия портала истекла. Обновите страницу для повторного входа.");
-      return;
-    }
-    if (res.ok) {
-      const data = (await res.json()) as { items: PublicPortalItemDto[] };
-      setMyItems(data.items ?? []);
-    }
-  }, [project.slug]);
+  const refreshMyItems = useCallback(
+    async (options?: { signal?: AbortSignal }): Promise<boolean> => {
+      const reqSeq = ++myItemsReqSeqRef.current;
+      const result = await fetchLiveJson<{ items: PublicPortalItemDto[] }>(
+        `/api/portal/${encodeURIComponent(project.slug)}/items?tab=mine`,
+        { signal: options?.signal }
+      );
+      if (!result.ok) {
+        if (result.kind === "unauthorized") {
+          setBannerError("Сессия портала истекла. Обновите страницу для повторного входа.");
+        }
+        return Boolean(options?.signal?.aborted);
+      }
+      if (reqSeq === myItemsReqSeqRef.current) {
+        setMyItems(result.data.items ?? []);
+      }
+      return true;
+    },
+    [project.slug]
+  );
 
-  const refreshRoadmap = useCallback(async () => {
-    const res = await fetch(
-      `/api/portal/${encodeURIComponent(project.slug)}/roadmap`,
-      { cache: "no-store" }
-    );
-    if (res.status === 401) {
-      setBannerError("Сессия портала истекла. Обновите страницу для повторного входа.");
-      return;
+  const refreshRoadmap = useCallback(
+    async (options?: { signal?: AbortSignal }): Promise<boolean> => {
+      const reqSeq = ++roadmapReqSeqRef.current;
+      const result = await fetchLiveJson<PortalRoadmapPayload>(
+        `/api/portal/${encodeURIComponent(project.slug)}/roadmap`,
+        { signal: options?.signal }
+      );
+      if (!result.ok) {
+        if (result.kind === "unauthorized") {
+          setBannerError("Сессия портала истекла. Обновите страницу для повторного входа.");
+        }
+        return Boolean(options?.signal?.aborted);
+      }
+      if (reqSeq === roadmapReqSeqRef.current) {
+        setRoadmap(result.data);
+      }
+      return true;
+    },
+    [project.slug]
+  );
+
+  const { liveState, triggerRefresh } = useLiveAutoRefresh({
+    intervalMs: PORTAL_LIVE_REFRESH_INTERVAL_MS,
+    runImmediatelyOnMount: true,
+    runRefresh: async ({ signal }) => {
+      const [roadmapOk, ideasOk] = await Promise.all([
+        refreshRoadmap({ signal }),
+        refreshIdeas(ideaSortRef.current, { silent: true, signal }),
+        refreshMyItems({ signal })
+      ]);
+      return roadmapOk || ideasOk;
     }
-    if (res.ok) {
-      const data = (await res.json()) as PortalRoadmapPayload;
-      setRoadmap(data);
-    }
-  }, [project.slug]);
+  });
 
   async function handleSortChange(nextSort: "votes" | "newest") {
     setIdeaSort(nextSort);
@@ -304,6 +352,7 @@ export function PortalClient({
             : entry
         )
       );
+      notifyLiveSyncMutation();
     } catch {
       setBannerError("Ошибка сети при голосовании.");
     } finally {
@@ -386,7 +435,8 @@ export function PortalClient({
         ? `Обращение #${item.public_number} сохранено. Скриншоты не добавлены из-за заполненного лимита хранилища.`
         : `Обращение #${item.public_number} отправлено. Вы можете отслеживать его статус в разделе «Мои обращения».`
     );
-    void Promise.all([refreshMyItems(), refreshIdeas(ideaSort), refreshRoadmap()]);
+    void Promise.all([refreshMyItems(), refreshIdeas(ideaSort, { silent: true }), refreshRoadmap()]);
+    notifyLiveSyncMutation();
   }
 
   const effectiveTab: PortalViewTab =
@@ -447,60 +497,96 @@ export function PortalClient({
 
         {/* Navigation Tabs */}
         <div className="mx-auto max-w-5xl px-4 sm:px-6">
-          <nav aria-label="Разделы портала" className="flex flex-wrap gap-2 pb-3">
-            {showRoadmap ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3">
+            <nav aria-label="Разделы портала" className="flex flex-wrap gap-2">
+              {showRoadmap ? (
+                <button
+                  type="button"
+                  data-portal-tab="roadmap"
+                  onClick={() => {
+                    setActiveTab("roadmap");
+                    void refreshRoadmap();
+                  }}
+                  className={`min-h-[44px] rounded-xl border px-4 py-2 text-sm font-medium transition-colors ${
+                    effectiveTab === "roadmap"
+                      ? "border-[#7D30EF] bg-[#F5F0FF] text-[#5B1BC4]"
+                      : "border-[#E5E1F0] bg-[#FFFFFF] text-[#5C5773] hover:border-[#CFC9E2] hover:text-[#171522]"
+                  }`}
+                >
+                  Живая очередь
+                  <span className="font-mono-tabular ml-2 text-xs text-[#87829E]">
+                    {roadmap.total_cards}
+                  </span>
+                </button>
+              ) : null}
+
               <button
                 type="button"
-                data-portal-tab="roadmap"
-                onClick={() => setActiveTab("roadmap")}
+                data-portal-tab="ideas"
+                onClick={() => {
+                  setActiveTab("ideas");
+                  void refreshIdeas(ideaSort, { silent: true });
+                }}
                 className={`min-h-[44px] rounded-xl border px-4 py-2 text-sm font-medium transition-colors ${
-                  effectiveTab === "roadmap"
+                  effectiveTab === "ideas"
                     ? "border-[#7D30EF] bg-[#F5F0FF] text-[#5B1BC4]"
                     : "border-[#E5E1F0] bg-[#FFFFFF] text-[#5C5773] hover:border-[#CFC9E2] hover:text-[#171522]"
                 }`}
               >
-                Живая очередь
+                Идеи
                 <span className="font-mono-tabular ml-2 text-xs text-[#87829E]">
-                  {roadmap.total_cards}
+                  {ideas.length}
                 </span>
               </button>
-            ) : null}
+
+              <button
+                type="button"
+                data-portal-tab="mine"
+                onClick={() => {
+                  setActiveTab("mine");
+                  void refreshMyItems();
+                }}
+                className={`min-h-[44px] rounded-xl border px-4 py-2 text-sm font-medium transition-colors ${
+                  effectiveTab === "mine"
+                    ? "border-[#7D30EF] bg-[#F5F0FF] text-[#5B1BC4]"
+                    : "border-[#E5E1F0] bg-[#FFFFFF] text-[#5C5773] hover:border-[#CFC9E2] hover:text-[#171522]"
+                }`}
+              >
+                Мои обращения
+                <span className="font-mono-tabular ml-2 text-xs text-[#87829E]">
+                  {myItems.length}
+                </span>
+              </button>
+            </nav>
 
             <button
               type="button"
-              data-portal-tab="ideas"
-              onClick={() => setActiveTab("ideas")}
-              className={`min-h-[44px] rounded-xl border px-4 py-2 text-sm font-medium transition-colors ${
-                effectiveTab === "ideas"
-                  ? "border-[#7D30EF] bg-[#F5F0FF] text-[#5B1BC4]"
-                  : "border-[#E5E1F0] bg-[#FFFFFF] text-[#5C5773] hover:border-[#CFC9E2] hover:text-[#171522]"
+              data-portal-live-sync="true"
+              data-portal-live-sync-state={liveState.status}
+              onClick={() => void triggerRefresh("manual")}
+              title={
+                liveState.status === "reconnecting"
+                  ? "Восстановление связи с сервером — нажмите, чтобы обновить сейчас"
+                  : "Автообновление активно — нажмите, чтобы обновить сейчас"
+              }
+              className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors ${
+                liveState.status === "reconnecting"
+                  ? "border-[#EDE0B5] bg-[#FBF3DB] text-[#8A5A00] hover:border-[#7D30EF]"
+                  : "border-[#E5E1F0] bg-[#F8F7FC] text-[#5C5773] hover:border-[#7D30EF] hover:text-[#171522]"
               }`}
             >
-              Идеи
-              <span className="font-mono-tabular ml-2 text-xs text-[#87829E]">
-                {ideas.length}
+              <span
+                className={`inline-block h-2 w-2 rounded-full ${
+                  liveState.status === "reconnecting"
+                    ? "bg-[#8A5A00]"
+                    : "sq-live-dot bg-[#16A34A]"
+                }`}
+              />
+              <span>
+                {liveState.status === "reconnecting" ? "Переподключение..." : "Автообновление"}
               </span>
             </button>
-
-            <button
-              type="button"
-              data-portal-tab="mine"
-              onClick={() => {
-                setActiveTab("mine");
-                void refreshMyItems();
-              }}
-              className={`min-h-[44px] rounded-xl border px-4 py-2 text-sm font-medium transition-colors ${
-                effectiveTab === "mine"
-                  ? "border-[#7D30EF] bg-[#F5F0FF] text-[#5B1BC4]"
-                  : "border-[#E5E1F0] bg-[#FFFFFF] text-[#5C5773] hover:border-[#CFC9E2] hover:text-[#171522]"
-              }`}
-            >
-              Мои обращения
-              <span className="font-mono-tabular ml-2 text-xs text-[#87829E]">
-                {myItems.length}
-              </span>
-            </button>
-          </nav>
+          </div>
         </div>
       </header>
 
