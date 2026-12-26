@@ -39,7 +39,7 @@
 
 ---
 
-## Фаза 1. Миграция БД 0007, FOR NO KEY UPDATE, контракты портала, PiiGuard и очистка изображений - `[ ]`
+## Фаза 1. Миграция БД 0007, FOR NO KEY UPDATE, контракты портала, PiiGuard и очистка изображений - `[x]`
 
 - **Область файлов (`scope_files`):**
   - `packages/db/migrations/0007_portal_ideas_bugs_and_roadmap.sql` (новый файл)
