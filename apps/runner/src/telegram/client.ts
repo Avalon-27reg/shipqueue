@@ -146,9 +146,24 @@ export class TelegramBotClient {
 
   setMyCommands(
     commands: readonly TelegramBotCommand[],
-    signal?: AbortSignal
+    signalOrOptions?: AbortSignal | { scope?: Record<string, unknown>; signal?: AbortSignal }
   ): Promise<boolean> {
-    return this.callJson<boolean>("setMyCommands", { commands }, signal);
+    const isSignal =
+      signalOrOptions !== undefined &&
+      typeof (signalOrOptions as AbortSignal).aborted === "boolean";
+    const signal = isSignal
+      ? (signalOrOptions as AbortSignal)
+      : (signalOrOptions as { scope?: Record<string, unknown>; signal?: AbortSignal } | undefined)
+          ?.signal;
+    const scope = isSignal
+      ? undefined
+      : (signalOrOptions as { scope?: Record<string, unknown>; signal?: AbortSignal } | undefined)
+          ?.scope;
+    const payload: Record<string, unknown> = { commands };
+    if (scope) {
+      payload.scope = scope;
+    }
+    return this.callJson<boolean>("setMyCommands", payload, signal);
   }
 
   getUpdates(options: {

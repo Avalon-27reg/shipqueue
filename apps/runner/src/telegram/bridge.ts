@@ -30,6 +30,10 @@ import {
 } from "./cards.js";
 import type { InlineKeyboardButton, TelegramBotClient } from "./client.js";
 import { NonceStore } from "./nonce-store.js";
+import {
+  handleSubscriberCommand,
+  type SubscriberCommandsApi
+} from "./subscriber-commands.js";
 
 export interface RevisionDraftItem {
   type: "text" | "photo";
@@ -182,6 +186,8 @@ export interface TelegramAcceptanceBridgeOptions {
   telegramClient: TelegramBotClient;
   authConfig: TelegramAuthConfig;
   api: TelegramBridgeApi;
+  subscriberApi?: SubscriberCommandsApi;
+  portalBaseUrl?: string | null;
   nonceStore?: NonceStore;
   destructiveNonceTtlMs?: number;
   maxRevisionRounds?: number;
@@ -198,6 +204,8 @@ export class TelegramAcceptanceBridge {
   private readonly tg: TelegramBotClient;
   private readonly authConfig: TelegramAuthConfig;
   private readonly api: TelegramBridgeApi;
+  private readonly subscriberApi: SubscriberCommandsApi | null;
+  private readonly portalBaseUrl: string | null;
   private readonly nonceStore: NonceStore;
   private readonly destructiveNonceTtlMs: number;
   private readonly maxRevisionRounds: number;
@@ -209,6 +217,8 @@ export class TelegramAcceptanceBridge {
     this.tg = options.telegramClient;
     this.authConfig = options.authConfig;
     this.api = options.api;
+    this.subscriberApi = options.subscriberApi ?? null;
+    this.portalBaseUrl = options.portalBaseUrl ?? null;
     this.nonceStore = options.nonceStore ?? new NonceStore();
     this.destructiveNonceTtlMs = options.destructiveNonceTtlMs ?? 120_000;
     this.maxRevisionRounds = options.maxRevisionRounds ?? 3;
@@ -343,6 +353,19 @@ export class TelegramAcceptanceBridge {
   }
 
   async handleUpdate(update: TelegramUpdate): Promise<BridgeHandleResult> {
+    // Route private subscriber commands (/start sub_*, /unsubscribe, /stop, /feedback)
+    // strictly BEFORE owner authorization into the isolated subscriber-commands module.
+    if (this.subscriberApi) {
+      const subResult = await handleSubscriberCommand(update, {
+        telegramClient: this.tg,
+        api: this.subscriberApi,
+        portalBaseUrl: this.portalBaseUrl
+      });
+      if (subResult.handled) {
+        return subResult;
+      }
+    }
+
     const auth = authorizeTelegramUpdate(update, this.authConfig);
     if (!auth.allowed) {
       // Strictly silent ignore for unauthorized users/chats (no reply, no DB mutation)

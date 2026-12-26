@@ -20,12 +20,14 @@ import {
 import { resolveRuntimeGitSha } from "@shipqueue/contracts/runtime-git-sha";
 import {
   appendRunEventTx,
+  completePortalItemsOnPackageShipTx,
   packages,
   projects,
   runners,
   runs,
   systemIncidents,
   systemState,
+  unlinkPortalItemsOnPackageCancelTx,
   type ShipQueueDb
 } from "@shipqueue/db";
 import { z } from "zod";
@@ -803,12 +805,12 @@ export async function reportSelfUpdateOutcome(
       return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found" };
     }
 
-    // Canonical lock order: projects first, then runs
+    // Canonical lock order: projects first (FOR NO KEY UPDATE), then runs
     const [project] = await tx
       .select({ id: projects.id, slug: projects.slug })
       .from(projects)
       .where(eq(projects.id, runMeta.projectId))
-      .for("update");
+      .for("no key update");
 
     if (!project || project.slug !== SELF_IMPROVE_PROJECT_SLUG) {
       return {
@@ -881,6 +883,28 @@ export async function reportSelfUpdateOutcome(
       if (upd) {
         updatedIncident = sanitizeIncidentDto(upd);
       }
+    }
+
+    if (input.outcome === "verified") {
+      await tx
+        .update(packages)
+        .set({ shippedAt: now, updatedAt: now })
+        .where(eq(packages.id, run.packageId));
+      await completePortalItemsOnPackageShipTx(tx, {
+        projectId: run.projectId,
+        packageId: run.packageId,
+        now
+      });
+    } else {
+      await tx
+        .update(packages)
+        .set({ status: "FAILED", shippedAt: null, updatedAt: now })
+        .where(eq(packages.id, run.packageId));
+      await unlinkPortalItemsOnPackageCancelTx(tx, {
+        projectId: run.projectId,
+        packageId: run.packageId,
+        now
+      });
     }
 
     // Clear pending_self_update and turn off draining atomically

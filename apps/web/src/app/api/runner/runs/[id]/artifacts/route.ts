@@ -3,6 +3,7 @@ import { MAX_RUN_ARTIFACT_BYTES, type RunArtifactKind } from "@shipqueue/contrac
 import { getWebDbClient } from "../../../../../../lib/db";
 import { authenticateRunner, jsonResponse } from "../../../../../../lib/auth";
 import { uploadRunnerRunArtifact } from "../../../../../../lib/admin-service";
+import { readBodyWithByteLimit } from "../../../../../../lib/body-limit";
 
 export const dynamic = "force-dynamic";
 
@@ -18,46 +19,6 @@ const jsonArtifactSchema = z
 
 const MAX_BASE64_JSON_BYTES = Math.ceil((MAX_RUN_ARTIFACT_BYTES * 4) / 3) + 4096;
 const MAX_MULTIPART_BODY_BYTES = MAX_RUN_ARTIFACT_BYTES + 65_536;
-
-async function readBodyWithByteLimit(
-  request: Request,
-  maxBytes: number
-): Promise<{ ok: true; bytes: Buffer } | { ok: false; tooLarge: true }> {
-  const clHeader = request.headers.get("content-length")?.trim();
-  if (clHeader !== undefined && clHeader !== "") {
-    const declared = Number(clHeader);
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      return { ok: false, tooLarge: true };
-    }
-  }
-
-  const stream = request.body;
-  if (!stream) {
-    return { ok: true, bytes: Buffer.alloc(0) };
-  }
-
-  const reader = stream.getReader();
-  const chunks: Buffer[] = [];
-  let total = 0;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => undefined);
-        return { ok: false, tooLarge: true };
-      }
-      chunks.push(Buffer.from(value));
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  return { ok: true, bytes: Buffer.concat(chunks, total) };
-}
 
 export async function POST(
   request: Request,

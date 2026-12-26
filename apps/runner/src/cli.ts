@@ -122,6 +122,8 @@ function usageText(): string {
     "  shipqueue admin hash-password [--password <val>]",
     "  shipqueue project register --slug <slug> --name <name> [--stage-url-template <url>]",
     "  shipqueue import-packages <file.json>",
+    "  shipqueue package cancel (<package_id> | --project <slug> --key <key>)",
+    "  shipqueue portal mint-ticket --project <slug> --uid <uid> [--role <label>] [--ttl <sec>]",
     "  shipqueue gate satisfy <gate_id> [--by <actor>] [--note <text>]",
     "  shipqueue queue pause [--reason <text>] [--by <actor>]",
     "  shipqueue queue resume [--by <actor>]",
@@ -346,6 +348,51 @@ export async function runCli(
       const raw = await fs.readFile(path.resolve(fileArg), "utf8");
       const payload = JSON.parse(raw) as unknown;
       const res = await postCliJson(fetchImpl, apiUrl, token, "/api/cli/packages/import", payload);
+      writeStdout(`${JSON.stringify(res.data, null, 2)}\n`);
+      return res.status >= 200 && res.status < 300 ? 0 : 1;
+    }
+
+    if (cmd === "package" && positional[1] === "cancel") {
+      const pkgId = positional[2];
+      const projectSlug = flags.project;
+      const packageKey = flags.key;
+      let payload: Record<string, unknown>;
+      if (pkgId) {
+        payload = { package_id: pkgId };
+      } else if (projectSlug && packageKey) {
+        payload = { project_slug: projectSlug, package_key: packageKey };
+      } else {
+        writeStderr("package cancel requires <package_id> or --project <slug> --key <key>\n");
+        return 1;
+      }
+      const res = await postCliJson(fetchImpl, apiUrl, token, "/api/cli/packages/cancel", payload);
+      writeStdout(`${JSON.stringify(res.data, null, 2)}\n`);
+      return res.status >= 200 && res.status < 300 ? 0 : 1;
+    }
+
+    if (cmd === "portal" && positional[1] === "mint-ticket") {
+      const projectSlug = flags.project;
+      const actorUid = flags.uid;
+      if (!projectSlug || !actorUid) {
+        writeStderr("portal mint-ticket requires --project <slug> --uid <uid>\n");
+        return 1;
+      }
+      const payload: Record<string, unknown> = {
+        project_slug: projectSlug,
+        actor_uid: actorUid
+      };
+      if (flags.role !== undefined) {
+        payload.role_label = flags.role;
+      }
+      if (flags.ttl !== undefined) {
+        const ttl = Number(flags.ttl);
+        if (!Number.isInteger(ttl) || ttl < 10 || ttl > 300) {
+          writeStderr("--ttl must be an integer between 10 and 300 seconds\n");
+          return 1;
+        }
+        payload.ttl_sec = ttl;
+      }
+      const res = await postCliJson(fetchImpl, apiUrl, token, "/api/cli/portal/mint-ticket", payload);
       writeStdout(`${JSON.stringify(res.data, null, 2)}\n`);
       return res.status >= 200 && res.status < 300 ? 0 : 1;
     }

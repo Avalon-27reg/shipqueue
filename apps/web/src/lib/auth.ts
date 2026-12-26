@@ -21,16 +21,52 @@ export type CliAuthResult =
 
 let cachedRedactorKey = "";
 let cachedRedactor = new SecretRedactor();
+const runtimeRedactedSecrets = new Set<string>();
+
+export function registerWebRedactedSecrets(secrets: readonly (string | null | undefined)[]): void {
+  let added = false;
+  for (const raw of secrets) {
+    const trimmed = raw?.trim();
+    if (trimmed && !runtimeRedactedSecrets.has(trimmed)) {
+      runtimeRedactedSecrets.add(trimmed);
+      added = true;
+    }
+  }
+  if (added) {
+    cachedRedactorKey = "";
+  }
+}
 
 export function getWebSecretRedactor(): SecretRedactor {
   const cliToken = process.env.SHIPQUEUE_CLI_TOKEN?.trim() ?? "";
   const bridgeToken = process.env.SHIPQUEUE_BRIDGE_TOKEN?.trim() ?? "";
   const dbUrl = process.env.DATABASE_URL?.trim() ?? "";
   const adminHash = process.env.SHIPQUEUE_ADMIN_PASSWORD_HASH?.trim() ?? "";
-  const key = `${cliToken}\0${bridgeToken}\0${dbUrl}\0${adminHash}`;
+  const portalCookieSecret = process.env.SHIPQUEUE_PORTAL_COOKIE_SECRET?.trim() ?? "";
+  const portalIdentitySecret = process.env.SHIPQUEUE_PORTAL_IDENTITY_SECRET?.trim() ?? "";
+  const runtimeList = Array.from(runtimeRedactedSecrets).sort();
+  const key = [
+    cliToken,
+    bridgeToken,
+    dbUrl,
+    adminHash,
+    portalCookieSecret,
+    portalIdentitySecret,
+    ...runtimeList
+  ].join("\0");
   if (key !== cachedRedactorKey) {
     cachedRedactorKey = key;
-    cachedRedactor = new SecretRedactor([cliToken, bridgeToken, dbUrl, adminHash].filter(Boolean));
+    cachedRedactor = new SecretRedactor(
+      [
+        cliToken,
+        bridgeToken,
+        dbUrl,
+        adminHash,
+        portalCookieSecret,
+        portalIdentitySecret,
+        ...runtimeList
+      ].filter(Boolean)
+    );
   }
   return cachedRedactor;
 }

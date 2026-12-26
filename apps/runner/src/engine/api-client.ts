@@ -206,6 +206,26 @@ export interface RunnerEventRequest {
   payload_json?: Record<string, unknown> | null;
 }
 
+export interface ClaimedPortalNotificationDto {
+  id: string;
+  project_id: string;
+  item_id: string | null;
+  target_kind: "owner_telegram" | "subscriber_telegram";
+  target_ref: string;
+  event_kind: string;
+  message_text: string;
+  attempts: number;
+}
+
+export interface ClaimPortalNotificationsResponse {
+  notifications: ClaimedPortalNotificationDto[];
+  cleaned?: {
+    tickets: number;
+    rate_buckets: number;
+    attachments: number;
+  };
+}
+
 export interface RunnerApiClient {
   reconcile(input?: ReconcileRequest): Promise<ReconcileResponse>;
   claim(input: ClaimRequest): Promise<ClaimResponse>;
@@ -304,6 +324,21 @@ export interface RunnerApiClient {
     kind: RunArtifactKind;
     content_base64: string;
   }): Promise<{ artifact: PublicRunArtifactDto }>;
+  claimPortalNotifications?(input?: {
+    limit?: number;
+    lease_sec?: number;
+  }): Promise<ClaimPortalNotificationsResponse>;
+  reportPortalNotification?(
+    id: string,
+    input: { outcome: "sent" | "retry" | "failed"; error?: string | null }
+  ): Promise<{ ok: boolean; status?: string }>;
+  linkPortalSubscription?(input: {
+    token: string;
+    chat_id: string;
+  }): Promise<{ linked: boolean }>;
+  unlinkPortalSubscription?(input: {
+    chat_id: string;
+  }): Promise<{ unlinked: boolean; count?: number }>;
 }
 
 export class HttpApiError extends Error {
@@ -637,5 +672,35 @@ export class HttpRunnerApiClient implements RunnerApiClient {
       kind: input.kind,
       content_base64: input.content_base64
     });
+  }
+
+  claimPortalNotifications(input?: {
+    limit?: number;
+    lease_sec?: number;
+  }): Promise<ClaimPortalNotificationsResponse> {
+    return this.postJson("/api/runner/portal/notifications/claim", input ?? {});
+  }
+
+  reportPortalNotification(
+    id: string,
+    input: { outcome: "sent" | "retry" | "failed"; error?: string | null }
+  ): Promise<{ ok: boolean; status?: string }> {
+    return this.postJson(
+      `/api/runner/portal/notifications/${encodeURIComponent(id)}/report`,
+      input
+    );
+  }
+
+  linkPortalSubscription(input: {
+    token: string;
+    chat_id: string;
+  }): Promise<{ linked: boolean }> {
+    return this.postJson("/api/runner/portal/subscriptions/link", input);
+  }
+
+  unlinkPortalSubscription(input: {
+    chat_id: string;
+  }): Promise<{ unlinked: boolean; count?: number }> {
+    return this.postJson("/api/runner/portal/subscriptions/unlink", input);
   }
 }

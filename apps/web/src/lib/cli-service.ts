@@ -6,6 +6,7 @@ import {
   isPremergeGreen,
   isSelfImprovePackage,
   isStagingLockReleasedOnTransition,
+  isTechnicalPackageKey,
   packageRunStatusSchema,
   SELF_IMPROVE_PROJECT_SLUG,
   toPublicExternalGateDto,
@@ -16,6 +17,7 @@ import {
   type PackageRunStatus
 } from "@shipqueue/contracts";
 import {
+  completePortalItemsOnPackageShipTx,
   externalGates,
   ownerDecisions,
   packageDependencies,
@@ -28,6 +30,7 @@ import {
   stepCheckpoints,
   systemIncidents,
   systemState,
+  unlinkPortalItemsOnPackageCancelTx,
   type ShipQueueDb
 } from "@shipqueue/db";
 import { z } from "zod";
@@ -230,12 +233,12 @@ export async function importPackages(
   const now = new Date();
   const redactor = getWebSecretRedactor();
   return db.transaction(async (tx) => {
-    // Serialize concurrent imports per project under FOR UPDATE lock before reading/validating DAG
+    // Serialize concurrent imports per project under FOR NO KEY UPDATE lock before reading/validating DAG
     const [project] = await tx
       .select()
       .from(projects)
       .where(eq(projects.slug, input.project_slug))
-      .for("update");
+      .for("no key update");
 
     if (!project) {
       return {
@@ -341,6 +344,24 @@ export async function importPackages(
             ? null
             : redactor.redactString(item.outcome_summary.trim());
 
+      const redactedPublicTitle =
+        item.public_title === undefined
+          ? undefined
+          : item.public_title.trim().length > 0
+            ? redactor.redactString(item.public_title.trim())
+            : null;
+      const redactedPublicSummary =
+        item.public_summary === undefined
+          ? undefined
+          : item.public_summary.trim().length > 0
+            ? redactor.redactString(item.public_summary.trim())
+            : null;
+      const shouldAutoPublish =
+        Boolean(project.portalAutoPublishCards) &&
+        !isTechnicalPackageKey(item.key) &&
+        typeof redactedPublicTitle === "string" &&
+        redactedPublicTitle.length > 0;
+
       const existing = keyToPackage.get(item.key);
       if (existing) {
         const nextPriority = input.preserve_existing_priority
@@ -348,6 +369,10 @@ export async function importPackages(
           : item.priority_score;
         const nextOutcomeSummary =
           redactedOutcomeSummary !== undefined ? redactedOutcomeSummary : existing.outcomeSummary;
+        const nextDraftPublicTitle =
+          redactedPublicTitle !== undefined ? redactedPublicTitle : existing.draftPublicTitle;
+        const nextDraftPublicSummary =
+          redactedPublicSummary !== undefined ? redactedPublicSummary : existing.draftPublicSummary;
         const [updated] = await tx
           .update(packages)
           .set({
@@ -355,6 +380,18 @@ export async function importPackages(
             outcomeSummary: nextOutcomeSummary,
             planPath: item.plan_path,
             auditPath: item.audit_path ?? existing.auditPath,
+            draftPublicTitle: nextDraftPublicTitle,
+            draftPublicSummary: nextDraftPublicSummary,
+            ...(shouldAutoPublish
+              ? {
+                  publishedPublicTitle: redactedPublicTitle,
+                  publishedPublicSummary:
+                    redactedPublicSummary !== undefined
+                      ? redactedPublicSummary
+                      : existing.publishedPublicSummary,
+                  publishedAt: existing.publishedAt ?? now
+                }
+              : {}),
             priorityScore: nextPriority,
             destructiveGate: existing.destructiveGate || destructive,
             updatedAt: now
@@ -375,6 +412,11 @@ export async function importPackages(
             outcomeSummary: redactedOutcomeSummary ?? null,
             planPath: item.plan_path,
             auditPath: item.audit_path ?? null,
+            draftPublicTitle: redactedPublicTitle ?? null,
+            draftPublicSummary: redactedPublicSummary ?? null,
+            publishedPublicTitle: shouldAutoPublish ? redactedPublicTitle : null,
+            publishedPublicSummary: shouldAutoPublish ? (redactedPublicSummary ?? null) : null,
+            publishedAt: shouldAutoPublish ? now : null,
             status: "QUEUED",
             priorityScore: item.priority_score,
             destructiveGate: destructive
@@ -726,8 +768,8 @@ export async function decideRun(
       return { ok: false as const, status: 404, body: { code: "RUN_NOT_FOUND", error: "Run not found" } };
     }
 
-    // Canonical lock order: projects first, then runs (prevents 40P01 deadlock with claimNextRun)
-    await tx.execute(sql`SELECT id FROM projects WHERE id = ${runMeta.projectId} FOR UPDATE`);
+    // Canonical lock order: projects first (FOR NO KEY UPDATE), then runs (prevents 40P01 deadlock with claimNextRun)
+    await tx.execute(sql`SELECT id FROM projects WHERE id = ${runMeta.projectId} FOR NO KEY UPDATE`);
 
     const [run] = await tx
       .select()
@@ -1539,8 +1581,26 @@ export async function decideRun(
 
     await tx
       .update(packages)
-      .set({ status: nextStatus, updatedAt: now })
+      .set({
+        status: nextStatus,
+        ...(nextStatus === "SHIPPED" ? { shippedAt: now } : {}),
+        updatedAt: now
+      })
       .where(eq(packages.id, run.packageId));
+
+    if (nextStatus === "SHIPPED") {
+      await completePortalItemsOnPackageShipTx(tx, {
+        projectId: run.projectId,
+        packageId: run.packageId,
+        now
+      });
+    } else if (nextStatus === "CANCELLED") {
+      await unlinkPortalItemsOnPackageCancelTx(tx, {
+        projectId: run.projectId,
+        packageId: run.packageId,
+        now
+      });
+    }
 
     await syncIncidentStatusOnRunTransitionTx(tx, {
       packageId: run.packageId,

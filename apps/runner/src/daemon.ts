@@ -79,7 +79,8 @@ import {
   type TelegramBridgeApi,
   type TelegramRunContext
 } from "./telegram/bridge.js";
-import { TelegramBotClient } from "./telegram/client.js";
+import { TelegramApiError, TelegramBotClient } from "./telegram/client.js";
+import type { SubscriberCommandsApi } from "./telegram/subscriber-commands.js";
 
 export interface DaemonLogger {
   info(message: string): void;
@@ -310,6 +311,9 @@ export class ShipQueueDaemon {
     }
 
     if (this.telegramClient && tgConfig) {
+      const portalBaseUrl = tgConfig.admin_public_url
+        ? tgConfig.admin_public_url.trim().replace(/\/+$/, "").replace(/\/admin$/i, "")
+        : null;
       this.telegramBridge = new TelegramAcceptanceBridge({
         telegramClient: this.telegramClient,
         authConfig: {
@@ -317,6 +321,8 @@ export class ShipQueueDaemon {
           allowedUserIds: tgConfig.allowed_user_ids
         },
         api: this.createTelegramBridgeApi(),
+        subscriberApi: this.createSubscriberCommandsApi(),
+        portalBaseUrl,
         maxRevisionRounds: options.config.runner.max_revision_rounds,
         adminPublicUrl: tgConfig.admin_public_url ?? null,
         redactor: this.redactor
@@ -1944,6 +1950,113 @@ export class ShipQueueDaemon {
     };
   }
 
+  private createSubscriberCommandsApi(): SubscriberCommandsApi {
+    return {
+      linkSubscription: async ({ token, chatId }) => {
+        if (!this.apiClient.linkPortalSubscription) {
+          return { linked: false, reason: "not_supported" };
+        }
+        try {
+          const res = await this.apiClient.linkPortalSubscription({ token, chat_id: chatId });
+          return { linked: Boolean(res.linked) };
+        } catch (err) {
+          if (err instanceof HttpApiError && (err.status === 404 || err.status === 410)) {
+            return { linked: false, reason: "invalid_or_expired" };
+          }
+          throw err;
+        }
+      },
+      unlinkSubscription: async ({ chatId }) => {
+        if (!this.apiClient.unlinkPortalSubscription) {
+          return { unlinked: false };
+        }
+        const res = await this.apiClient.unlinkPortalSubscription({ chat_id: chatId });
+        return { unlinked: Boolean(res.unlinked) };
+      }
+    };
+  }
+
+  async dispatchPortalNotifications(): Promise<number> {
+    if (
+      !this.telegramClient ||
+      !this.apiClient.claimPortalNotifications ||
+      !this.apiClient.reportPortalNotification
+    ) {
+      return 0;
+    }
+
+    let claimed;
+    try {
+      claimed = await this.apiClient.claimPortalNotifications({ limit: 20, lease_sec: 60 });
+    } catch (err) {
+      this.logger.warn(
+        `Portal notifications claim failed: ${this.redactor.redactString(
+          err instanceof Error ? err.message : String(err)
+        )}`
+      );
+      return 0;
+    }
+
+    let sentCount = 0;
+    for (const notif of claimed.notifications) {
+      try {
+        if (notif.target_kind === "owner_telegram") {
+          const ownerChats = this.getAllowedChatIds();
+          if (ownerChats.length === 0) {
+            await this.apiClient.reportPortalNotification(notif.id, {
+              outcome: "failed",
+              error: "No owner allowed_chat_ids configured"
+            });
+            continue;
+          }
+          let delivered = 0;
+          let lastErr: unknown = null;
+          for (const chatId of ownerChats) {
+            try {
+              await this.telegramClient.sendMessage({
+                chatId,
+                text: this.redactor.redactString(notif.message_text)
+              });
+              delivered += 1;
+            } catch (err) {
+              lastErr = err;
+            }
+          }
+          if (delivered > 0) {
+            await this.apiClient.reportPortalNotification(notif.id, { outcome: "sent" });
+            sentCount += 1;
+          } else {
+            const isPermanent =
+              lastErr instanceof TelegramApiError &&
+              (lastErr.status === 400 || lastErr.status === 403);
+            await this.apiClient.reportPortalNotification(notif.id, {
+              outcome: isPermanent ? "failed" : "retry",
+              error: lastErr instanceof Error ? lastErr.message : String(lastErr)
+            });
+          }
+        } else {
+          await this.telegramClient.sendMessage({
+            chatId: notif.target_ref,
+            text: this.redactor.redactString(notif.message_text)
+          });
+          await this.apiClient.reportPortalNotification(notif.id, { outcome: "sent" });
+          sentCount += 1;
+        }
+      } catch (err) {
+        const isPermanent =
+          err instanceof TelegramApiError && (err.status === 400 || err.status === 403);
+        await this.apiClient
+          .reportPortalNotification(notif.id, {
+            outcome: isPermanent ? "failed" : "retry",
+            error: err instanceof Error ? err.message : String(err)
+          })
+          .catch(() => undefined);
+      }
+    }
+
+    return sentCount;
+  }
+
   async dispatchAvailableSlots(signal?: AbortSignal): Promise<{
     launchedRunIds: string[];
     cardsDispatched: number;
@@ -1991,12 +2104,14 @@ export class ShipQueueDaemon {
     }
 
     const cardsDispatched = await this.dispatchPendingCards();
+    await this.dispatchPortalNotifications();
     return { launchedRunIds, cardsDispatched };
   }
 
   async tickOnce(signal?: AbortSignal): Promise<DaemonTickResult> {
     if (this.activeRuns.size >= Math.max(1, this.config.runner.max_concurrent_runs)) {
       const cardsDispatched = await this.dispatchPendingCards();
+      await this.dispatchPortalNotifications();
       return { claimed: false, cardsDispatched };
     }
 
@@ -2020,6 +2135,7 @@ export class ShipQueueDaemon {
     }
 
     const cardsDispatched = await this.dispatchPendingCards();
+    await this.dispatchPortalNotifications();
     return { ...outcome, cardsDispatched };
   }
 
@@ -2043,19 +2159,37 @@ export class ShipQueueDaemon {
       await this.reconcile();
 
       if (this.telegramClient && this.telegramBridge && !signal.aborted) {
+        const ownerCommands = [
+          { command: "status", description: "Статус очереди, запусков и квот" },
+          { command: "pending", description: "Пакеты, ожидающие решения владельца" },
+          { command: "gates", description: "Открытые внешние гейты" },
+          { command: "pause", description: "Поставить очередь на глобальную паузу" },
+          { command: "resume", description: "Снять очередь с глобальной паузы" },
+          { command: "cancel", description: "Сбросить режим ввода или черновик правок" },
+          { command: "help", description: "Список команд управления" }
+        ];
+        const subscriberCommands = [
+          { command: "feedback", description: "Открыть портал идей и багов" },
+          { command: "unsubscribe", description: "Отписаться от уведомлений портала" }
+        ];
+
+        for (const ownerChatId of this.getAllowedChatIds()) {
+          const parsedChatId = /^-?\d+$/.test(String(ownerChatId))
+            ? Number(ownerChatId)
+            : ownerChatId;
+          await this.telegramClient
+            .setMyCommands(ownerCommands, {
+              scope: { type: "chat", chat_id: parsedChatId },
+              signal
+            })
+            .catch(() => undefined);
+        }
+
         await this.telegramClient
-          .setMyCommands(
-            [
-              { command: "status", description: "Статус очереди, запусков и квот" },
-              { command: "pending", description: "Пакеты, ожидающие решения владельца" },
-              { command: "gates", description: "Открытые внешние гейты" },
-              { command: "pause", description: "Поставить очередь на глобальную паузу" },
-              { command: "resume", description: "Снять очередь с глобальной паузы" },
-              { command: "cancel", description: "Сбросить режим ввода или черновик правок" },
-              { command: "help", description: "Список команд управления" }
-            ],
+          .setMyCommands(subscriberCommands, {
+            scope: { type: "all_private_chats" },
             signal
-          )
+          })
           .catch(() => undefined);
 
         pollingPromise = this.telegramClient.startPolling({

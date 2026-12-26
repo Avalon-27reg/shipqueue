@@ -23,6 +23,7 @@ import {
 } from "@shipqueue/contracts";
 import {
   appendRunEventTx,
+  completePortalItemsOnPackageShipTx,
   externalGates,
   ownerDecisions,
   packageDependencies,
@@ -35,6 +36,7 @@ import {
   runs,
   stepCheckpoints,
   systemState,
+  unlinkPortalItemsOnPackageCancelTx,
   type ShipQueueDb
 } from "@shipqueue/db";
 import { z } from "zod";
@@ -377,8 +379,8 @@ export async function reapExpiredLeases(
       run.status === "SHIPPING" ? "DEPLOY_UNKNOWN" : "PAUSED_RECOVERY";
 
     const didReap = await db.transaction(async (tx) => {
-      // Canonical lock order: projects first, then runs
-      await tx.execute(sql`SELECT id FROM projects WHERE id = ${run.projectId} FOR UPDATE`);
+      // Canonical lock order: projects first (FOR NO KEY UPDATE), then runs
+      await tx.execute(sql`SELECT id FROM projects WHERE id = ${run.projectId} FOR NO KEY UPDATE`);
 
       const updated = await tx
         .update(runs)
@@ -464,8 +466,8 @@ export async function reconcileRunnerRuns(
       run.status === "SHIPPING" ? "DEPLOY_UNKNOWN" : "PAUSED_RECOVERY";
 
     const didReconcile = await db.transaction(async (tx) => {
-      // Canonical lock order: projects first, then runs
-      await tx.execute(sql`SELECT id FROM projects WHERE id = ${run.projectId} FOR UPDATE`);
+      // Canonical lock order: projects first (FOR NO KEY UPDATE), then runs
+      await tx.execute(sql`SELECT id FROM projects WHERE id = ${run.projectId} FOR NO KEY UPDATE`);
 
       const updated = await tx
         .update(runs)
@@ -727,24 +729,33 @@ export async function claimNextRun(
     }
     const excludedRunIds = new Set(input.exclude_run_ids ?? []);
 
-    // Canonical lock order: lock projects in deterministic id ASC order, re-reading fresh row under FOR UPDATE
+    // Canonical lock order: lock runner-mode projects in deterministic id ASC order, re-reading fresh row under FOR NO KEY UPDATE
     const projectIds = input.project_slugs?.length
       ? await tx
           .select({ id: projects.id })
           .from(projects)
-          .where(inArray(projects.slug, input.project_slugs))
+          .where(
+            and(
+              inArray(projects.slug, input.project_slugs),
+              eq(projects.queueMode, "runner")
+            )
+          )
           .orderBy(asc(projects.id))
-      : await tx.select({ id: projects.id }).from(projects).orderBy(asc(projects.id));
+      : await tx
+          .select({ id: projects.id })
+          .from(projects)
+          .where(eq(projects.queueMode, "runner"))
+          .orderBy(asc(projects.id));
 
     const lockedProjects: Array<typeof projects.$inferSelect> = [];
 
     for (const { id: projectId } of projectIds) {
-      // Lock AND re-read project row so activeStagingRunId is strictly fresh (never stale snapshot)
+      // Lock AND re-read project row (FOR NO KEY UPDATE so FK inserts into portal_items do not block)
       const [project] = await tx
         .select()
         .from(projects)
         .where(eq(projects.id, projectId))
-        .for("update");
+        .for("no key update");
       if (!project) continue;
       lockedProjects.push(project);
 
@@ -1587,7 +1598,7 @@ export async function claimNextRun(
             eq(packages.status, "QUEUED")
           )
         )
-        .orderBy(desc(packages.priorityScore), asc(packages.createdAt), asc(packages.id));
+        .orderBy(desc(packages.priorityScore), asc(packages.createdAt), asc(packages.key));
 
       for (const pkg of queuedPackages) {
         const project = lockedProjectMap.get(pkg.projectId);
@@ -1816,7 +1827,7 @@ export async function appendRedactedRunEvent(
   return db.transaction(async (tx) => {
     // Canonical lock order: projects first, then runs
     const lockedProj = await tx.execute<{ id: string }>(
-      sql`SELECT id FROM projects WHERE id = ${input.project_id} FOR UPDATE`
+      sql`SELECT id FROM projects WHERE id = ${input.project_id} FOR NO KEY UPDATE`
     );
     if (lockedProj.rows.length === 0) {
       return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found for project" };
@@ -1881,12 +1892,12 @@ export async function acquireRunnerStagingLock(
 > {
   const now = new Date();
   return db.transaction(async (tx) => {
-    // Canonical lock order: projects first, then runs
+    // Canonical lock order: projects first (FOR NO KEY UPDATE), then runs
     const [project] = await tx
       .select()
       .from(projects)
       .where(eq(projects.id, input.project_id))
-      .for("update");
+      .for("no key update");
     if (!project) {
       return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found for project" };
     }
@@ -1941,12 +1952,12 @@ export async function releaseRunnerStagingLock(
 > {
   const now = new Date();
   return db.transaction(async (tx) => {
-    // Canonical lock order: projects first, then runs
+    // Canonical lock order: projects first (FOR NO KEY UPDATE), then runs
     const [project] = await tx
       .select()
       .from(projects)
       .where(eq(projects.id, input.project_id))
-      .for("update");
+      .for("no key update");
     if (!project) {
       return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found for project" };
     }
@@ -1992,12 +2003,12 @@ export async function completeRunnerShip(
 > {
   const now = new Date();
   return db.transaction(async (tx) => {
-    // Canonical lock order: projects first, then runs
+    // Canonical lock order: projects first (FOR NO KEY UPDATE), then runs
     const [project] = await tx
       .select()
       .from(projects)
       .where(eq(projects.id, input.project_id))
-      .for("update");
+      .for("no key update");
     if (!project) {
       return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found for project" };
     }
@@ -2049,8 +2060,20 @@ export async function completeRunnerShip(
     await tx.update(runs).set(runUpdate).where(eq(runs.id, run.id));
     await tx
       .update(packages)
-      .set({ status: "SHIPPED", updatedAt: now })
+      .set({
+        status: "SHIPPED",
+        shippedAt: input.pending_self_update ? null : now,
+        updatedAt: now
+      })
       .where(and(eq(packages.id, input.package_id), eq(packages.projectId, input.project_id)));
+    if (!input.pending_self_update) {
+      await completePortalItemsOnPackageShipTx(tx, {
+        projectId: input.project_id,
+        packageId: input.package_id,
+        projectName: project.name,
+        now
+      });
+    }
     await tx.delete(revisionDrafts).where(eq(revisionDrafts.runId, run.id));
 
     let stagingLockReleased = false;
@@ -2164,8 +2187,8 @@ export async function checkRunScopeConflicts(
       return { ok: false as const, status: 404, code: "RUN_NOT_FOUND", error: "Run not found" };
     }
 
-    // Canonical lock order: projects first, then runs
-    await tx.execute(sql`SELECT id FROM projects WHERE id = ${runMeta.projectId} FOR UPDATE`);
+    // Canonical lock order: projects first (FOR NO KEY UPDATE), then runs
+    await tx.execute(sql`SELECT id FROM projects WHERE id = ${runMeta.projectId} FOR NO KEY UPDATE`);
 
     const [run] = await tx.select().from(runs).where(eq(runs.id, runId)).for("update");
     if (!run) {
@@ -2264,8 +2287,8 @@ export async function transitionRun(
       return { ok: false, status: 404, code: "RUN_NOT_FOUND", error: "Run not found" };
     }
 
-    // Canonical lock order: projects first, then runs
-    await tx.execute(sql`SELECT id FROM projects WHERE id = ${runMeta.projectId} FOR UPDATE`);
+    // Canonical lock order: projects first (FOR NO KEY UPDATE), then runs
+    await tx.execute(sql`SELECT id FROM projects WHERE id = ${runMeta.projectId} FOR NO KEY UPDATE`);
 
     const [run] = await tx
       .select()
@@ -2289,6 +2312,15 @@ export async function transitionRun(
     const ownership = checkRunnerOwnershipAndLease(run, runnerId, now);
     if (!ownership.ok) {
       return ownership;
+    }
+
+    if (input.to_status === "SHIPPED") {
+      return {
+        ok: false,
+        status: 409,
+        code: "USE_SHIP_COMPLETE_ENDPOINT",
+        error: "Direct transition to SHIPPED is forbidden; use /api/runner/ship-complete"
+      };
     }
 
     const headChanged =
@@ -2497,6 +2529,14 @@ export async function transitionRun(
         toStatus: input.to_status,
         reason: input.reason ?? null
       });
+
+      if (input.to_status === "CANCELLED") {
+        await unlinkPortalItemsOnPackageCancelTx(tx, {
+          projectId: run.projectId,
+          packageId: run.packageId,
+          now
+        });
+      }
     }
 
     if (input.phase) {
@@ -2585,7 +2625,6 @@ export async function transitionRun(
         input.to_status === "VERIFYING" &&
         (run.revisionNo > 0 || Boolean(input.checkpoint?.step_key?.startsWith("revision:")))) ||
       input.to_status === "SHIPPING" ||
-      input.to_status === "SHIPPED" ||
       input.to_status === "CANCELLED" ||
       input.to_status === "FAILED" ||
       input.to_status === "NEEDS_RESCOPE";

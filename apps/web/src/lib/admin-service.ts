@@ -26,6 +26,7 @@ import {
   ownerDecisions,
   packageDependencies,
   packages,
+  portalItems,
   projects,
   providerHealth,
   runArtifacts,
@@ -148,6 +149,7 @@ export interface AdminOverviewResponseDto {
   providers: PublicProviderHealthDto[];
   runners: AdminRunnerStatusDto[];
   incidents_count: number;
+  portal_pending_triage_count?: number;
   queue_paused: QueuePausedStateSnapshot;
   server_time: string;
 }
@@ -172,6 +174,7 @@ export async function getAdminOverview(
     providerRows,
     runnerRows,
     activeIncidentRows,
+    pendingPortalRows,
     queuePaused,
     autoShipPoliciesMap
   ] = await Promise.all([
@@ -197,6 +200,10 @@ export async function getAdminOverview(
       .select({ id: systemIncidents.id })
       .from(systemIncidents)
       .where(inArray(systemIncidents.status, ["open", "fix_in_progress", "ready_for_approval"])),
+    db
+      .select({ id: portalItems.id })
+      .from(portalItems)
+      .where(eq(portalItems.moderationStatus, "pending_triage")),
     getQueuePausedState(db),
     getAutoShipPoliciesMap(db)
   ]);
@@ -526,6 +533,7 @@ export async function getAdminOverview(
     providers: providersDto,
     runners: runnersDto,
     incidents_count: activeIncidentRows.length,
+    portal_pending_triage_count: pendingPortalRows.length,
     queue_paused: queuePaused,
     server_time: now.toISOString()
   };
