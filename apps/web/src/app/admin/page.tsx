@@ -18,11 +18,13 @@ export default async function AdminPage() {
   }
 
   const initialOverview = await getAdminOverview(db);
+  const brandLabel = process.env.SHIPQUEUE_BRAND_LABEL?.trim() || "Доска владельца";
 
   return (
     <AdminDashboardClient
       initialOverview={initialOverview}
       initialCsrfToken={session.csrfToken}
+      brandLabel={brandLabel}
     />
   );
 }

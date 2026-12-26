@@ -50,6 +50,7 @@ export const importPackageItemSchema = z
       .min(1)
       .regex(/^[A-Za-z0-9._-]+$/, "Package key must contain only letters, digits, ., _, -"),
     title: z.string().trim().min(1),
+    outcome_summary: z.string().trim().max(2000).nullable().optional(),
     plan_path: safeRelativeRepoPathSchema,
     audit_path: safeRelativeRepoPathSchema.optional(),
     priority_score: z.number().int().default(0),
@@ -66,6 +67,7 @@ export const importPackagesPayloadSchema = z
       .trim()
       .min(1)
       .regex(/^[a-z0-9-]+$/, "project_slug must be lowercase alphanumeric with hyphens"),
+    preserve_existing_priority: z.boolean().optional(),
     packages: z.array(importPackageItemSchema).min(1)
   })
   .strict()

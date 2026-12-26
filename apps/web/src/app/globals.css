@@ -2,32 +2,175 @@
 
 :root {
   color-scheme: light;
-  --sq-canvas: #faf9f7;
+  --sq-canvas: #f8f7fc;
   --sq-surface: #ffffff;
-  --sq-surface-muted: #f4f2ee;
-  --sq-border: #e5e2dc;
-  --sq-border-strong: #d4cfc6;
-  --sq-ink: #1a1918;
-  --sq-ink-secondary: #6b6862;
-  --sq-ink-muted: #8c8880;
+  --sq-surface-muted: #f2f0f9;
+  --sq-border: #e5e1f0;
+  --sq-border-strong: #cfc9e2;
+  --sq-ink: #171522;
+  --sq-ink-secondary: #5c5773;
+  --sq-ink-muted: #87829e;
+  --sq-brand: #7d30ef;
+  --sq-brand-deep: #5b1bc4;
+  --sq-brand-soft: #f5f0ff;
+  --sq-brand-soft-2: #ebe1ff;
+  --sq-brand-border: #d7c6fc;
 }
 
 body {
   background-color: var(--sq-canvas);
   color: var(--sq-ink);
-  font-family: "SF Pro Display", "Helvetica Neue", system-ui, -apple-system, BlinkMacSystemFont,
-    "Segoe UI", sans-serif;
+  font-family: "Inter Variable", "Inter", "SF Pro Display", "Helvetica Neue", system-ui,
+    -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
 }
 
 code,
 pre,
 .font-mono-tabular {
-  font-family: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+  font-family: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
     monospace;
   font-variant-numeric: tabular-nums;
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* Purposeful GPU-only live work animations (transform + opacity only) */
+@keyframes sq-conveyor-slide {
+  0% {
+    transform: translateX(-110%);
+    opacity: 0.25;
+  }
+  20% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(340%);
+    opacity: 0.2;
+  }
+}
+
+@keyframes sq-orbit-spin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes sq-eq-wave {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+    opacity: 0.65;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+@keyframes sq-phase-sweep {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+@keyframes sq-live-dot {
+  0%,
+  100% {
+    transform: scale(0.92);
+    opacity: 0.72;
+  }
+  50% {
+    transform: scale(1.12);
+    opacity: 1;
+  }
+}
+
+.sq-conveyor-beam {
+  animation: sq-conveyor-slide 2.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.sq-live-card {
+  position: relative;
+  isolation: isolate;
+}
+
+.sq-live-card-ring {
+  position: absolute;
+  inset: -1.5px;
+  border-radius: 13px;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.sq-live-card-ring::before {
+  content: "";
+  position: absolute;
+  inset: -80%;
+  background: conic-gradient(
+    from 0deg,
+    transparent 0deg,
+    transparent 230deg,
+    rgba(125, 48, 239, 0.22) 285deg,
+    #7d30ef 342deg,
+    #a86cf8 356deg,
+    transparent 360deg
+  );
+  animation: sq-orbit-spin 4.2s linear infinite;
+  will-change: transform;
+}
+
+.sq-live-card-inner {
+  position: relative;
+  z-index: 1;
+  border-radius: 11.5px;
+  background: #ffffff;
+}
+
+.sq-eq-bar {
+  transform-origin: bottom center;
+  animation: sq-eq-wave 1.15s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.sq-eq-bar-2 {
+  animation-delay: 0.2s;
+}
+
+.sq-eq-bar-3 {
+  animation-delay: 0.4s;
+}
+
+.sq-phase-shimmer {
+  animation: sq-phase-sweep 2.1s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
+}
+
+.sq-live-dot {
+  animation: sq-live-dot 1.8s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sq-conveyor-beam,
+  .sq-live-card-ring::before,
+  .sq-eq-bar,
+  .sq-phase-shimmer,
+  .sq-live-dot {
+    animation: none !important;
+  }
 }

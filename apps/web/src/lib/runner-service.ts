@@ -736,6 +736,8 @@ export async function claimNextRun(
           .orderBy(asc(projects.id))
       : await tx.select({ id: projects.id }).from(projects).orderBy(asc(projects.id));
 
+    const lockedProjects: Array<typeof projects.$inferSelect> = [];
+
     for (const { id: projectId } of projectIds) {
       // Lock AND re-read project row so activeStagingRunId is strictly fresh (never stale snapshot)
       const [project] = await tx
@@ -744,6 +746,7 @@ export async function claimNextRun(
         .where(eq(projects.id, projectId))
         .for("update");
       if (!project) continue;
+      lockedProjects.push(project);
 
       const sharedMergeSet = buildNormalizedScopeSet(
         input.shared_merge_files_by_project?.[project.slug]
@@ -1566,14 +1569,30 @@ export async function claimNextRun(
         }
       }
 
-      // (e) Highest-priority QUEUED package whose dependencies are all SHIPPED and external_gates all satisfied
+      // in-flight branches (a)..(d3) handled per project before claiming brand-new QUEUED packages
+    }
+
+    // (e) Global highest-priority QUEUED package across all locked projects
+    if (lockedProjects.length > 0) {
+      const lockedProjectMap = new Map(lockedProjects.map((p) => [p.id, p]));
       const queuedPackages = await tx
         .select()
         .from(packages)
-        .where(and(eq(packages.projectId, project.id), eq(packages.status, "QUEUED")))
-        .orderBy(desc(packages.priorityScore), asc(packages.createdAt));
+        .where(
+          and(
+            inArray(
+              packages.projectId,
+              lockedProjects.map((p) => p.id)
+            ),
+            eq(packages.status, "QUEUED")
+          )
+        )
+        .orderBy(desc(packages.priorityScore), asc(packages.createdAt), asc(packages.id));
 
       for (const pkg of queuedPackages) {
+        const project = lockedProjectMap.get(pkg.projectId);
+        if (!project) continue;
+
         const deps = await tx
           .select({ dependsOnId: packageDependencies.dependsOnPackageId })
           .from(packageDependencies)

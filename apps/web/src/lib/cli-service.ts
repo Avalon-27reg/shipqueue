@@ -322,21 +322,34 @@ export async function importPackages(
       );
       const combinedText = [
         item.title,
+        item.outcome_summary ?? "",
         item.plan_path,
         ...gateTexts,
         ...item.depends_on.filter((d) => !knownKeys.has(d))
       ].join(" ");
       const destructive = item.destructive_gate || DESTRUCTIVE_MARKER_RE.test(combinedText);
+      const redactedOutcomeSummary =
+        item.outcome_summary === undefined
+          ? undefined
+          : item.outcome_summary === null || item.outcome_summary.trim().length === 0
+            ? null
+            : redactor.redactString(item.outcome_summary.trim());
 
       const existing = keyToPackage.get(item.key);
       if (existing) {
+        const nextPriority = input.preserve_existing_priority
+          ? existing.priorityScore
+          : item.priority_score;
+        const nextOutcomeSummary =
+          redactedOutcomeSummary !== undefined ? redactedOutcomeSummary : existing.outcomeSummary;
         const [updated] = await tx
           .update(packages)
           .set({
             title: item.title,
+            outcomeSummary: nextOutcomeSummary,
             planPath: item.plan_path,
             auditPath: item.audit_path ?? existing.auditPath,
-            priorityScore: item.priority_score,
+            priorityScore: nextPriority,
             destructiveGate: existing.destructiveGate || destructive,
             updatedAt: now
           })
@@ -353,6 +366,7 @@ export async function importPackages(
             projectId: project.id,
             key: item.key,
             title: item.title,
+            outcomeSummary: redactedOutcomeSummary ?? null,
             planPath: item.plan_path,
             auditPath: item.audit_path ?? null,
             status: "QUEUED",

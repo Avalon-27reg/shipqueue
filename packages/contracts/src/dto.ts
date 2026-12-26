@@ -47,6 +47,7 @@ export interface PublicPackageDto {
   project_id: string;
   key: string;
   title: string;
+  outcome_summary?: string | null;
   plan_path: string;
   audit_path: string | null;
   inline_plan_md?: string | null;
@@ -187,6 +188,7 @@ export function toPublicProjectDto(row: Record<string, unknown>): PublicProjectD
 }
 
 export function toPublicPackageDto(row: Record<string, unknown>): PublicPackageDto {
+  const outcomeSummary = pickField(row, "outcome_summary", "outcomeSummary");
   const auditPath = pickField(row, "audit_path", "auditPath");
   const inlinePlanMd = pickField(row, "inline_plan_md", "inlinePlanMd");
   return {
@@ -194,6 +196,7 @@ export function toPublicPackageDto(row: Record<string, unknown>): PublicPackageD
     project_id: String(pickField(row, "project_id", "projectId")),
     key: String(row.key),
     title: String(row.title),
+    outcome_summary: outcomeSummary == null ? null : String(outcomeSummary),
     plan_path: String(pickField(row, "plan_path", "planPath")),
     audit_path: auditPath == null ? null : String(auditPath),
     inline_plan_md: inlinePlanMd == null ? null : String(inlinePlanMd),

@@ -58,6 +58,7 @@ export const packages = pgTable(
       .references(() => projects.id, { onDelete: "cascade" }),
     key: text("key").notNull(),
     title: text("title").notNull(),
+    outcomeSummary: text("outcome_summary"),
     planPath: text("plan_path").notNull(),
     auditPath: text("audit_path"),
     inlinePlanMd: text("inline_plan_md"),
