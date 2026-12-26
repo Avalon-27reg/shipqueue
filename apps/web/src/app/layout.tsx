@@ -6,7 +6,7 @@ export const metadata: Metadata = {
   description: "Open-source autonomous development harness and delivery queue"
 };
 
-const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem('sq_theme');if(t==='dark'){document.documentElement.dataset.theme='dark';document.documentElement.style.colorScheme='dark';}}catch(e){}})();`;
+const THEME_INIT_SCRIPT = `(function(){try{var s=window.localStorage;if(s&&s.getItem('sq_theme')==='dark'){document.documentElement.dataset.theme='dark';document.documentElement.style.colorScheme='dark';}}catch(err){document.documentElement.dataset.theme='light';}})();`;
 
 export default function RootLayout({
   children
