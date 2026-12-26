@@ -13,6 +13,7 @@ export function buildClaudeArgs(params: {
   model: string;
   prompt: string;
   readOnly: boolean;
+  addDirs?: readonly string[];
 }): string[] {
   const args = ["-p", "--output-format", "json"];
   if (params.readOnly) {
@@ -20,6 +21,11 @@ export function buildClaudeArgs(params: {
   }
   if (params.model.trim()) {
     args.push("--model", params.model.trim());
+  }
+  if (params.addDirs) {
+    for (const dir of params.addDirs) {
+      if (dir.trim()) args.push("--add-dir", dir.trim());
+    }
   }
   args.push("--", params.prompt);
   return args;
@@ -33,11 +39,18 @@ export function createClaudeAdapter(binary = "claude"): AgentAdapter {
       assertAdapterSupportsRole(adapter, input.role);
       const model = input.model.trim();
       const readOnly = input.readOnly || input.role !== "implement";
-      const args = buildClaudeArgs({ model, prompt: input.prompt, readOnly });
-
       const res = await runInSandbox({
         command: binary,
-        args,
+        promptSpill: {
+          prompt: input.prompt,
+          buildArgs: (effectivePrompt, spill) =>
+            buildClaudeArgs({
+              model,
+              prompt: effectivePrompt,
+              readOnly,
+              addDirs: spill ? [spill.dir] : undefined
+            })
+        },
         cwd: input.cwd,
         timeoutMs: input.timeoutMs,
         signal: input.signal,

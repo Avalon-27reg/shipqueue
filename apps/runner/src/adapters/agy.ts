@@ -31,6 +31,7 @@ export function buildAgyArgs(params: {
   prompt: string;
   readOnly: boolean;
   jsonSchema?: string | Record<string, unknown>;
+  addDirs?: readonly string[];
 }): string[] {
   const args: string[] = ["--model", params.model.trim()];
 
@@ -49,6 +50,12 @@ export function buildAgyArgs(params: {
   }
 
   args.push("--no-server", "--output-format", "json");
+
+  if (params.addDirs) {
+    for (const dir of params.addDirs) {
+      if (dir.trim()) args.push("--add-dir", dir.trim());
+    }
+  }
 
   if (params.jsonSchema !== undefined) {
     const schemaArg =
@@ -199,16 +206,19 @@ export function createAgyAdapter(options: AgyAdapterOptions = {}): AgentAdapter 
       assertAdapterSupportsRole(adapter, input.role);
       const model = input.model.trim();
       const readOnly = input.readOnly || input.role !== "implement";
-      const args = buildAgyArgs({
-        model,
-        prompt: input.prompt,
-        readOnly,
-        jsonSchema: input.jsonSchema
-      });
-
       const res = await runInSandbox({
         command: binary,
-        args,
+        promptSpill: {
+          prompt: input.prompt,
+          buildArgs: (effectivePrompt, spill) =>
+            buildAgyArgs({
+              model,
+              prompt: effectivePrompt,
+              readOnly,
+              jsonSchema: input.jsonSchema,
+              addDirs: spill ? [spill.dir] : undefined
+            })
+        },
         cwd: input.cwd,
         timeoutMs: input.timeoutMs,
         signal: input.signal,

@@ -1222,7 +1222,17 @@ export class HarnessRunner {
           }
 
           if (!auditOut || auditOut.exitCode !== 0) {
-            return await blockRun(`AUDIT_FAILED: exit=${auditOut?.exitCode}`);
+            const auditErrDetail = auditOut
+              ? this.redactor.redactString(
+                  formatCommandFailureOutput(
+                    `${auditOut.stderr}\n${auditOut.stdout}`,
+                    600
+                  )
+                )
+              : "";
+            return await blockRun(
+              `AUDIT_FAILED: exit=${auditOut?.exitCode}${auditErrDetail ? ` (${auditErrDetail})` : ""}`
+            );
           }
 
           let extractedAudit: unknown;

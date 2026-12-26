@@ -16,19 +16,24 @@ export function buildCodexArgs(params: {
   cwd: string;
   sandboxMode: "read-only" | "workspace-write";
   prompt: string;
+  addDirs?: readonly string[];
 }): string[] {
-  return [
+  const args = [
     "exec",
     "-m",
     params.model,
     "-C",
     params.cwd,
     "-s",
-    params.sandboxMode,
-    "--json",
-    "--",
-    params.prompt
+    params.sandboxMode
   ];
+  if (params.addDirs) {
+    for (const dir of params.addDirs) {
+      if (dir.trim()) args.push("--add-dir", dir.trim());
+    }
+  }
+  args.push("--json", "--", params.prompt);
+  return args;
 }
 
 export function createCodexAdapter(binary = "codex"): AgentAdapter {
@@ -43,7 +48,17 @@ export function createCodexAdapter(binary = "codex"): AgentAdapter {
 
       const res = await runInSandbox({
         command: binary,
-        args: buildCodexArgs({ model, cwd: input.cwd, sandboxMode, prompt: input.prompt }),
+        promptSpill: {
+          prompt: input.prompt,
+          buildArgs: (effectivePrompt, spill) =>
+            buildCodexArgs({
+              model,
+              cwd: input.cwd,
+              sandboxMode,
+              prompt: effectivePrompt,
+              addDirs: spill ? [spill.dir] : undefined
+            })
+        },
         cwd: input.cwd,
         timeoutMs: input.timeoutMs,
         signal: input.signal,

@@ -16,6 +16,7 @@ export function buildOpenCodeArgs(params: {
   prompt: string;
   readOnly: boolean;
   format?: "default" | "json";
+  files?: readonly string[];
 }): string[] {
   const args = ["run", "--pure", "-m", params.model];
   if (!params.readOnly) {
@@ -23,6 +24,11 @@ export function buildOpenCodeArgs(params: {
   }
   if (params.format === "json") {
     args.push("--format", "json");
+  }
+  if (params.files) {
+    for (const file of params.files) {
+      if (file.trim()) args.push("-f", file.trim());
+    }
   }
   args.push("--", params.prompt);
   return args;
@@ -55,13 +61,6 @@ export function createOpenCodeAdapter(options: OpenCodeAdapterOptions = {}): Age
 
       const model = input.model.trim();
       const effectiveReadOnly = policy === "read-only" || input.readOnly || input.role !== "implement";
-      const args = buildOpenCodeArgs({
-        model,
-        prompt: input.prompt,
-        readOnly: effectiveReadOnly,
-        format: "json"
-      });
-
       const allowedEnv = filterAllowedAdapterEnv(input.extraEnv, { includeHostSecrets: true }) ?? {};
       const roConfig = input.readOnlyConfigPath ?? options.readOnlyConfigPath;
       if (effectiveReadOnly && roConfig) {
@@ -70,7 +69,17 @@ export function createOpenCodeAdapter(options: OpenCodeAdapterOptions = {}): Age
 
       const res = await runInSandbox({
         command: binary,
-        args,
+        promptSpill: {
+          prompt: input.prompt,
+          buildArgs: (effectivePrompt, spill) =>
+            buildOpenCodeArgs({
+              model,
+              prompt: effectivePrompt,
+              readOnly: effectiveReadOnly,
+              format: "json",
+              files: spill ? [spill.filePath] : undefined
+            })
+        },
         cwd: input.cwd,
         timeoutMs: input.timeoutMs,
         signal: input.signal,

@@ -30,9 +30,21 @@ export const SANDBOX_ENV_ALLOWLIST: readonly string[] = [
   "COREPACK_HOME"
 ];
 
+export const MAX_INLINE_ARGV_PROMPT_BYTES = 96_000;
+
+export interface SandboxPromptSpillConfig {
+  prompt: string;
+  maxArgvBytes?: number;
+  buildArgs: (
+    effectivePrompt: string,
+    spill?: { dir: string; filePath: string }
+  ) => readonly string[];
+}
+
 export interface SandboxRunOptions {
   command: string;
   args?: readonly string[];
+  promptSpill?: SandboxPromptSpillConfig;
   cwd: string;
   agentHomeBaseDir?: string;
   sandboxUser?: string;
@@ -207,14 +219,23 @@ export function buildSandboxSpawnSpec(params: {
   };
 }
 
-function runSudoHelper(args: readonly string[]): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
+function runSudoHelper(
+  args: readonly string[],
+  stdinText?: string
+): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const child = spawn("sudo", [...args], { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn("sudo", [...args], {
+      stdio: [stdinText !== undefined ? "pipe" : "ignore", "pipe", "pipe"]
+    });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
-    child.stdout.on("data", (c: Buffer) => out.push(c));
-    child.stderr.on("data", (c: Buffer) => err.push(c));
+    child.stdout?.on("data", (c: Buffer) => out.push(c));
+    child.stderr?.on("data", (c: Buffer) => err.push(c));
     child.on("error", reject);
+    if (stdinText !== undefined && child.stdin) {
+      child.stdin.on("error", () => undefined);
+      child.stdin.end(stdinText, "utf8");
+    }
     child.on("close", (code) => {
       resolve({
         exitCode: code,
@@ -223,6 +244,30 @@ function runSudoHelper(args: readonly string[]): Promise<{ exitCode: number | nu
       });
     });
   });
+}
+
+async function writeSpilledPromptFile(
+  ephemeralHome: string,
+  promptText: string,
+  safeUser?: string
+): Promise<{ dir: string; filePath: string }> {
+  const spillDir = path.join(ephemeralHome, "tmp");
+  const filePath = path.join(spillDir, "sq-prompt.md");
+  if (safeUser) {
+    const teeRes = await runSudoHelper(
+      ["-n", "-u", safeUser, "--", "tee", "--", filePath],
+      promptText
+    );
+    if (teeRes.exitCode !== 0) {
+      throw new Error(
+        `Failed to write spilled prompt for ${safeUser}: ${teeRes.stderr.trim() || `exit ${teeRes.exitCode}`}`
+      );
+    }
+    await runSudoHelper(["-n", "-u", safeUser, "--", "chmod", "0400", "--", filePath]);
+  } else {
+    await fs.writeFile(filePath, promptText, { encoding: "utf8", mode: 0o400 });
+  }
+  return { dir: spillDir, filePath };
 }
 
 export interface KillProcessGroupDeps {
@@ -359,17 +404,34 @@ export async function runInSandbox(options: SandboxRunOptions): Promise<SandboxR
   const agyTokenFile = options.extraEnv?.AGY_TOKEN_FILE?.trim();
   const sanitizedEnv = buildSanitizedEnv(ephemeralHome, options.extraEnv);
   const killGraceMs = options.killGraceMs ?? 1000;
-  const { spawnCmd, spawnArgs } = buildSandboxSpawnSpec({
-    command: options.command,
-    args: options.args,
-    sanitizedEnv,
-    sandboxUser: safeUser
-  });
 
   try {
     if (agyTokenFile) {
       await prepareAgyTokenSymlink(ephemeralHome, agyTokenFile, safeUser);
     }
+
+    let resolvedArgs: readonly string[] | undefined = options.args;
+    if (options.promptSpill) {
+      const maxBytes = options.promptSpill.maxArgvBytes ?? MAX_INLINE_ARGV_PROMPT_BYTES;
+      if (Buffer.byteLength(options.promptSpill.prompt, "utf8") > maxBytes) {
+        const spill = await writeSpilledPromptFile(
+          ephemeralHome,
+          options.promptSpill.prompt,
+          safeUser
+        );
+        const directive = `Read the complete prompt instructions from file "${spill.filePath}" using your file-reading tool and execute every instruction in that file verbatim.`;
+        resolvedArgs = options.promptSpill.buildArgs(directive, spill);
+      } else {
+        resolvedArgs = options.promptSpill.buildArgs(options.promptSpill.prompt, undefined);
+      }
+    }
+
+    const { spawnCmd, spawnArgs } = buildSandboxSpawnSpec({
+      command: options.command,
+      args: resolvedArgs,
+      sanitizedEnv,
+      sandboxUser: safeUser
+    });
 
     if (options.signal?.aborted) {
       throw new SandboxAbortedError("Aborted before process spawn", null, "", "");
