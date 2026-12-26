@@ -154,6 +154,7 @@ export const decideActionSchema = z.enum([
   "cancel",
   "release_staging",
   "approve_protected_paths",
+  "approve_data_migration",
   "retry",
   "rescope_restart",
   "request_revision",
@@ -818,7 +819,9 @@ export async function decideRun(
     }
 
     if (
-      (input.action === "approve_protected_paths" || input.action === "ship") &&
+      (input.action === "approve_protected_paths" ||
+        input.action === "approve_data_migration" ||
+        input.action === "ship") &&
       !input.expected_commit_sha
     ) {
       return {
@@ -842,6 +845,135 @@ export async function decideRun(
         }
       };
     }
+
+    const [approvedDataMigRow] = await tx
+      .select({ id: ownerDecisions.id })
+      .from(ownerDecisions)
+      .where(
+        and(
+          eq(ownerDecisions.runId, run.id),
+          eq(ownerDecisions.decisionType, "approve_data_migration")
+        )
+      )
+      .limit(1);
+    const hasApprovedDataMigration = Boolean(approvedDataMigRow);
+
+    const verifyTwoStepConfirmationNonce = async (): Promise<
+      { ok: true } | { ok: false; status: number; body: Record<string, unknown> }
+    > => {
+      const actor = input.actor ?? defaultActor;
+      if (!input.confirm_nonce) {
+        const nonce = crypto.randomBytes(8).toString("hex");
+        const nonceHash = sha256Hex(nonce);
+        const expiresAt = new Date(now.getTime() + DESTRUCTIVE_SHIP_NONCE_TTL_MS).toISOString();
+        await tx
+          .insert(stepCheckpoints)
+          .values({
+            runId: run.id,
+            stepKey: DESTRUCTIVE_SHIP_NONCE_STEP_KEY,
+            commitSha: run.headCommitSha,
+            payloadJson: {
+              nonce_hash: nonceHash,
+              commit_sha: run.headCommitSha,
+              actor,
+              expires_at: expiresAt
+            }
+          })
+          .onConflictDoUpdate({
+            target: [stepCheckpoints.runId, stepCheckpoints.stepKey],
+            set: {
+              commitSha: run.headCommitSha,
+              payloadJson: {
+                nonce_hash: nonceHash,
+                commit_sha: run.headCommitSha,
+                actor,
+                expires_at: expiresAt
+              }
+            }
+          });
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            code: "DESTRUCTIVE_CONFIRMATION_REQUIRED",
+            error: "Destructive/data-migration gate requires a server-issued 2-step confirm_nonce",
+            confirm_nonce: nonce,
+            expires_at: expiresAt
+          }
+        };
+      }
+
+      const [checkpoint] = await tx
+        .select()
+        .from(stepCheckpoints)
+        .where(
+          and(
+            eq(stepCheckpoints.runId, run.id),
+            eq(stepCheckpoints.stepKey, DESTRUCTIVE_SHIP_NONCE_STEP_KEY)
+          )
+        )
+        .for("update");
+
+      const payload = checkpoint?.payloadJson ?? null;
+      const storedHash = typeof payload?.nonce_hash === "string" ? payload.nonce_hash : "";
+      const storedCommitSha = typeof payload?.commit_sha === "string" ? payload.commit_sha : "";
+      const storedActor = typeof payload?.actor === "string" ? payload.actor : "";
+      const storedExpiresAt = typeof payload?.expires_at === "string" ? payload.expires_at : "";
+
+      if (!checkpoint || !storedHash || !storedExpiresAt) {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            code: "DESTRUCTIVE_CONFIRMATION_INVALID",
+            error: "No pending server confirmation nonce found for this run"
+          }
+        };
+      }
+
+      const serverExpiresMs = Date.parse(storedExpiresAt);
+      if (Number.isNaN(serverExpiresMs) || serverExpiresMs < now.getTime()) {
+        await tx
+          .delete(stepCheckpoints)
+          .where(
+            and(
+              eq(stepCheckpoints.runId, run.id),
+              eq(stepCheckpoints.stepKey, DESTRUCTIVE_SHIP_NONCE_STEP_KEY)
+            )
+          );
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            code: "DESTRUCTIVE_CONFIRMATION_EXPIRED",
+            error: "Server confirmation nonce has expired"
+          }
+        };
+      }
+
+      const providedHash = sha256Hex(input.confirm_nonce);
+      const hashMatches = timingSafeEqualHex(providedHash, storedHash);
+      if (!hashMatches || storedCommitSha !== run.headCommitSha || storedActor !== actor) {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            code: "DESTRUCTIVE_CONFIRMATION_INVALID",
+            error: "Invalid or mismatched confirmation nonce"
+          }
+        };
+      }
+
+      await tx
+        .delete(stepCheckpoints)
+        .where(
+          and(
+            eq(stepCheckpoints.runId, run.id),
+            eq(stepCheckpoints.stepKey, DESTRUCTIVE_SHIP_NONCE_STEP_KEY)
+          )
+        );
+      return { ok: true };
+    };
 
     let targetStatus: PackageRunStatus | null = null;
     if (input.action === "rescope_restart") {
@@ -894,6 +1026,66 @@ export async function decideRun(
           }
         };
       }
+    } else if (input.action === "approve_data_migration") {
+      const [projPkg] = await tx
+        .select({
+          projectSlug: projects.slug,
+          packageKey: packages.key,
+          destructiveGate: packages.destructiveGate
+        })
+        .from(packages)
+        .innerJoin(projects, eq(packages.projectId, projects.id))
+        .where(eq(packages.id, run.packageId))
+        .limit(1);
+      if (projPkg && isSelfImprovePackage(projPkg.projectSlug, projPkg.packageKey)) {
+        return {
+          ok: false as const,
+          status: 400,
+          body: {
+            code: "SELF_IMPROVE_APPROVE_DATA_MIGRATION_FORBIDDEN",
+            error: "approve_data_migration is strictly forbidden for Self-Improve packages"
+          }
+        };
+      }
+      if (
+        run.status !== "AWAITING_ACCEPTANCE" &&
+        run.status !== "BLOCKED" &&
+        run.status !== "AWAITING_OWNER_MIGRATION"
+      ) {
+        return {
+          ok: false as const,
+          status: 400,
+          body: {
+            code: "INVALID_TRANSITION",
+            error: `approve_data_migration requires AWAITING_ACCEPTANCE, BLOCKED, or AWAITING_OWNER_MIGRATION status, got ${run.status}`
+          }
+        };
+      }
+      if (!run.stageVerifiedSha || run.stageVerifiedSha !== run.headCommitSha) {
+        return {
+          ok: false as const,
+          status: 409,
+          body: {
+            code: "STAGING_NOT_VERIFIED",
+            error: "Run must have stage_verified_sha matching head_commit_sha before approving data migration"
+          }
+        };
+      }
+      if (!run.premergeVerdictJson || !isPremergeGreen(run.premergeVerdictJson)) {
+        return {
+          ok: false as const,
+          status: 400,
+          body: {
+            code: "PREMERGE_NOT_GREEN",
+            error: "approve_data_migration requires a green premerge_verdict_json"
+          }
+        };
+      }
+      const nonceCheck = await verifyTwoStepConfirmationNonce();
+      if (!nonceCheck.ok) {
+        return nonceCheck;
+      }
+      targetStatus = "SHIPPING";
     } else if (input.action === "ship") {
       if (run.status !== "AWAITING_ACCEPTANCE") {
         return {
@@ -905,7 +1097,7 @@ export async function decideRun(
           }
         };
       }
-      if (run.hasContractMigration) {
+      if (run.hasContractMigration && !hasApprovedDataMigration) {
         return {
           ok: false as const,
           status: 409,
@@ -941,120 +1133,10 @@ export async function decideRun(
         .where(eq(packages.id, run.packageId))
         .limit(1);
       if (pkg?.destructiveGate) {
-        const actor = input.actor ?? defaultActor;
-        if (!input.confirm_nonce) {
-          // Server-side cryptographic nonce issuance persisted in step_checkpoints
-          const nonce = crypto.randomBytes(8).toString("hex");
-          const nonceHash = sha256Hex(nonce);
-          const expiresAt = new Date(now.getTime() + DESTRUCTIVE_SHIP_NONCE_TTL_MS).toISOString();
-          await tx
-            .insert(stepCheckpoints)
-            .values({
-              runId: run.id,
-              stepKey: DESTRUCTIVE_SHIP_NONCE_STEP_KEY,
-              commitSha: run.headCommitSha,
-              payloadJson: {
-                nonce_hash: nonceHash,
-                commit_sha: run.headCommitSha,
-                actor,
-                expires_at: expiresAt
-              }
-            })
-            .onConflictDoUpdate({
-              target: [stepCheckpoints.runId, stepCheckpoints.stepKey],
-              set: {
-                commitSha: run.headCommitSha,
-                payloadJson: {
-                  nonce_hash: nonceHash,
-                  commit_sha: run.headCommitSha,
-                  actor,
-                  expires_at: expiresAt
-                }
-              }
-            });
-          return {
-            ok: false as const,
-            status: 409,
-            body: {
-              code: "DESTRUCTIVE_CONFIRMATION_REQUIRED",
-              error: "Destructive gate requires a server-issued 2-step confirm_nonce",
-              confirm_nonce: nonce,
-              expires_at: expiresAt
-            }
-          };
+        const nonceCheck = await verifyTwoStepConfirmationNonce();
+        if (!nonceCheck.ok) {
+          return nonceCheck;
         }
-
-        // Verify server-stored nonce strictly against server clock (ignoring any client confirm_nonce_expires_at)
-        const [checkpoint] = await tx
-          .select()
-          .from(stepCheckpoints)
-          .where(
-            and(
-              eq(stepCheckpoints.runId, run.id),
-              eq(stepCheckpoints.stepKey, DESTRUCTIVE_SHIP_NONCE_STEP_KEY)
-            )
-          )
-          .for("update");
-
-        const payload = checkpoint?.payloadJson ?? null;
-        const storedHash = typeof payload?.nonce_hash === "string" ? payload.nonce_hash : "";
-        const storedCommitSha = typeof payload?.commit_sha === "string" ? payload.commit_sha : "";
-        const storedActor = typeof payload?.actor === "string" ? payload.actor : "";
-        const storedExpiresAt = typeof payload?.expires_at === "string" ? payload.expires_at : "";
-
-        if (!checkpoint || !storedHash || !storedExpiresAt) {
-          return {
-            ok: false as const,
-            status: 409,
-            body: {
-              code: "DESTRUCTIVE_CONFIRMATION_INVALID",
-              error: "No pending server confirmation nonce found for this run"
-            }
-          };
-        }
-
-        const serverExpiresMs = Date.parse(storedExpiresAt);
-        if (Number.isNaN(serverExpiresMs) || serverExpiresMs < now.getTime()) {
-          await tx
-            .delete(stepCheckpoints)
-            .where(
-              and(
-                eq(stepCheckpoints.runId, run.id),
-                eq(stepCheckpoints.stepKey, DESTRUCTIVE_SHIP_NONCE_STEP_KEY)
-              )
-            );
-          return {
-            ok: false as const,
-            status: 409,
-            body: {
-              code: "DESTRUCTIVE_CONFIRMATION_EXPIRED",
-              error: "Server confirmation nonce has expired"
-            }
-          };
-        }
-
-        const providedHash = sha256Hex(input.confirm_nonce);
-        const hashMatches = timingSafeEqualHex(providedHash, storedHash);
-        if (!hashMatches || storedCommitSha !== run.headCommitSha || storedActor !== actor) {
-          return {
-            ok: false as const,
-            status: 409,
-            body: {
-              code: "DESTRUCTIVE_CONFIRMATION_INVALID",
-              error: "Invalid or mismatched confirmation nonce"
-            }
-          };
-        }
-
-        // Single-use: atomically consume checkpoint inside the same SQL transaction
-        await tx
-          .delete(stepCheckpoints)
-          .where(
-            and(
-              eq(stepCheckpoints.runId, run.id),
-              eq(stepCheckpoints.stepKey, DESTRUCTIVE_SHIP_NONCE_STEP_KEY)
-            )
-          );
       }
       targetStatus = input.requires_expand_migration ? "AWAITING_OWNER_MIGRATION" : "SHIPPING";
     } else if (input.action === "apply_expand_migrations") {
@@ -1298,7 +1380,7 @@ export async function decideRun(
                 }
               };
             }
-            if (run.hasContractMigration) {
+            if (run.hasContractMigration && !hasApprovedDataMigration) {
               return {
                 ok: false as const,
                 status: 409,
@@ -1542,15 +1624,15 @@ export async function decideRun(
 
     let nextRun: typeof runs.$inferSelect | undefined;
     try {
-      if (input.action === "ship") {
-        // Atomic SQL CAS on status='AWAITING_ACCEPTANCE' AND head_commit_sha=$expected
+      if (input.action === "ship" || input.action === "approve_data_migration") {
+        // Atomic SQL CAS on current status AND head_commit_sha=$expected
         const [casUpdated] = await tx
           .update(runs)
           .set(runUpdate)
           .where(
             and(
               eq(runs.id, run.id),
-              eq(runs.status, "AWAITING_ACCEPTANCE"),
+              eq(runs.status, run.status),
               eq(runs.headCommitSha, input.expected_commit_sha!)
             )
           )

@@ -1424,4 +1424,299 @@ describe("ShellProdAdapter, StageAdapter, SQL migration analyzer, and rollback c
     });
     expect(capturedTimeoutMs).toBe(3_600_000);
   });
+
+  it("executes migrate_cmd + ship_cmd for approvedDataMigration on reviewed bounded UPDATE backfill, still blocks destructive SQL fail-closed, and preserves approved protected_paths across clean trunk rebase", async () => {
+    const fixture = await createTempGitRepoWithPlan({
+      planMarkdown: "# Data Backfill\n\n## Phase 1: Backfill\n- Run bounded update\n"
+    });
+    tempDirs.push(fixture.rootDir);
+
+    const scriptsDir = path.join(fixture.rootDir, "trusted-data-scripts");
+    await fs.mkdir(scriptsDir, { recursive: true });
+    const traceFile = path.join(scriptsDir, "trace.log");
+    const migOk = await writeExecutableScript(
+      scriptsDir,
+      "mig-ok.sh",
+      [
+        "#!/bin/sh",
+        `echo "MIGRATE:$SHIPQUEUE_MIGRATION_FILES" >> "${traceFile}"`,
+        'printf "DEPLOY_START=1\\nSTATUS=ok\\nAPPLIED=%s\\n" "$SHIPQUEUE_MIGRATION_FILES" > "$SHIPQUEUE_OUTPUT"',
+        "exit 0"
+      ].join("\n")
+    );
+    const shipOk = await writeExecutableScript(
+      scriptsDir,
+      "ship-ok.sh",
+      [
+        "#!/bin/sh",
+        `echo "SHIP:APPLIED=$SHIPQUEUE_MIGRATIONS_APPLIED" >> "${traceFile}"`,
+        'printf "DEPLOY_START=1\\nSTATUS=ok\\nROLLBACK_TARGET=%s\\n" "$SHIPQUEUE_BASE_TRUNK_SHA" > "$SHIPQUEUE_OUTPUT"',
+        "exit 0"
+      ].join("\n")
+    );
+
+    await fs.mkdir(path.join(fixture.repoDir, "infra/selfhost"), { recursive: true });
+    await fs.writeFile(path.join(fixture.repoDir, "infra/selfhost/env.example"), "# base\n", "utf8");
+    await commitAll(fixture.repoDir, "chore: add base env.example");
+    const initialBaseSha = await getHeadSha(fixture.repoDir);
+
+    // Create feature branch touching protected path + safe reviewed UPDATE backfill migration
+    await runGit(fixture.repoDir, ["checkout", "-b", "feat/data-backfill"]);
+    await fs.writeFile(
+      path.join(fixture.repoDir, "infra/selfhost/env.example"),
+      "# base\n# EMAIL_DB_CONFIG=true\n",
+      "utf8"
+    );
+    await fs.mkdir(path.join(fixture.repoDir, "migrations"), { recursive: true });
+    await fs.writeFile(
+      path.join(fixture.repoDir, "migrations/0190_kpi_backfill.sql"),
+      [
+        "SET LOCAL lock_timeout = '5s';",
+        "DO $$",
+        "DECLARE v_org_id text; v_tz text;",
+        "BEGIN",
+        "  FOR v_org_id, v_tz IN SELECT id, timezone FROM public.organization LOOP",
+        "    PERFORM set_config('app.current_org_id', v_org_id, true);",
+        "    UPDATE public.badges SET is_active = false WHERE organization_id = v_org_id AND is_active;",
+        "  END LOOP;",
+        "END $$;"
+      ].join("\n"),
+      "utf8"
+    );
+    await commitAll(fixture.repoDir, "feat: add reviewed data backfill and env comment");
+    const approvedProtectedSha = await getHeadSha(fixture.repoDir);
+
+    // Advance main on an unrelated file, then rebase feature branch onto main so HEAD SHA changes while protected diff stays identical
+    await runGit(fixture.repoDir, ["checkout", "main"]);
+    await fs.writeFile(path.join(fixture.repoDir, "README-main.md"), "trunk advanced\n", "utf8");
+    await commitAll(fixture.repoDir, "chore: advance main");
+    const newMainSha = await getHeadSha(fixture.repoDir);
+
+    await runGit(fixture.repoDir, ["checkout", "feat/data-backfill"]);
+    await runGit(fixture.repoDir, ["rebase", "main"]);
+    const rebasedHeadSha = await getHeadSha(fixture.repoDir);
+    expect(rebasedHeadSha).not.toBe(approvedProtectedSha);
+    expect(newMainSha).not.toBe(initialBaseSha);
+
+    const api1 = createInMemoryRunnerApi({
+      projectSlug: "demo-data-mig",
+      planPath: fixture.planRelPath,
+      initialStatusOverride: "SHIPPING",
+      enforceStateMachine: true
+    });
+    const cfg = fixture.makeRunnerConfig("demo-data-mig", {
+      base_ref: "main",
+      has_remote: false,
+      protected_paths: ["infra/**"],
+      trusted_scripts: {
+        migrate_cmd: migOk.scriptPath,
+        migrate_cmd_sha256: migOk.sha256,
+        ship_cmd: shipOk.scriptPath,
+        ship_cmd_sha256: shipOk.sha256
+      }
+    });
+
+    const resApproved = await executeShipFlow({
+      apiClient: api1.client,
+      project: {
+        id: api1.projectId,
+        slug: "demo-data-mig",
+        name: "Demo Data Mig",
+        stage_url_template: null,
+        active_staging_run_id: null,
+        last_event_seq: 0,
+        created_at: new Date().toISOString()
+      },
+      pkg: {
+        id: api1.packageId,
+        project_id: api1.projectId,
+        key: "DATA-01",
+        title: "Reviewed Data Backfill",
+        plan_path: fixture.planRelPath,
+        audit_path: null,
+        status: "SHIPPING",
+        priority_score: 100,
+        destructive_gate: false,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      },
+      run: {
+        id: api1.runId,
+        package_id: api1.packageId,
+        project_id: api1.projectId,
+        status: "SHIPPING",
+        attempt_no: 1,
+        revision_no: 0,
+        runner_id: "runner-1",
+        lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+        base_trunk_sha: newMainSha,
+        head_commit_sha: rebasedHeadSha,
+        stage_verified_sha: rebasedHeadSha,
+        plan_sha256: null,
+        stage_url: null,
+        rollback_target_sha: null,
+        min_compatible_rollback_sha: null,
+        has_contract_migration: true,
+        premerge_verdict_json: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      },
+      projectConfig: cfg.projects["demo-data-mig"]!,
+      worktreePath: fixture.repoDir,
+      approvedProtectedCommitSha: approvedProtectedSha,
+      approvedDataMigration: true,
+      ownerApprovedExpandMigrations: true
+    });
+
+    expect(resApproved.outcome).toBe("shipped");
+    expect(resApproved.status).toBe("SHIPPED");
+    const traceLines = (await fs.readFile(traceFile, "utf8")).trim().split(/\r?\n/);
+    expect(traceLines).toEqual([
+      "MIGRATE:migrations/0190_kpi_backfill.sql",
+      "SHIP:APPLIED=1"
+    ]);
+
+    // Modifying the protected file after approvedProtectedSha MUST fail-closed with preflight_blocked
+    await fs.writeFile(
+      path.join(fixture.repoDir, "infra/selfhost/env.example"),
+      "# base\n# EMAIL_DB_CONFIG=true\nUNAPPROVED_SECRET_CHANGE=1\n",
+      "utf8"
+    );
+    await commitAll(fixture.repoDir, "feat: unapproved protected edit");
+    const unapprovedProtSha = await getHeadSha(fixture.repoDir);
+    const apiUnapprovedProt = createInMemoryRunnerApi({
+      projectSlug: "demo-data-mig",
+      planPath: fixture.planRelPath,
+      initialStatusOverride: "SHIPPING",
+      enforceStateMachine: true
+    });
+    const resUnapprovedProt = await executeShipFlow({
+      apiClient: apiUnapprovedProt.client,
+      project: {
+        id: apiUnapprovedProt.projectId,
+        slug: "demo-data-mig",
+        name: "Demo Data Mig",
+        stage_url_template: null,
+        active_staging_run_id: null,
+        last_event_seq: 0,
+        created_at: new Date().toISOString()
+      },
+      pkg: {
+        id: apiUnapprovedProt.packageId,
+        project_id: apiUnapprovedProt.projectId,
+        key: "DATA-01B",
+        title: "Unapproved Protected Edit",
+        plan_path: fixture.planRelPath,
+        audit_path: null,
+        status: "SHIPPING",
+        priority_score: 100,
+        destructive_gate: false,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      },
+      run: {
+        id: apiUnapprovedProt.runId,
+        package_id: apiUnapprovedProt.packageId,
+        project_id: apiUnapprovedProt.projectId,
+        status: "SHIPPING",
+        attempt_no: 1,
+        revision_no: 0,
+        runner_id: "runner-1",
+        lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+        base_trunk_sha: newMainSha,
+        head_commit_sha: unapprovedProtSha,
+        stage_verified_sha: unapprovedProtSha,
+        plan_sha256: null,
+        stage_url: null,
+        rollback_target_sha: null,
+        min_compatible_rollback_sha: null,
+        has_contract_migration: true,
+        premerge_verdict_json: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      },
+      projectConfig: cfg.projects["demo-data-mig"]!,
+      worktreePath: fixture.repoDir,
+      approvedProtectedCommitSha: approvedProtectedSha,
+      approvedDataMigration: true,
+      ownerApprovedExpandMigrations: true
+    });
+    expect(resUnapprovedProt.outcome).toBe("preflight_blocked");
+    expect(resUnapprovedProt.status).toBe("BLOCKED");
+
+    // Restore approved protected file and add a destructive DROP statement -> even with approvedDataMigration: true, executeShipFlow MUST block fail-closed!
+    await fs.writeFile(
+      path.join(fixture.repoDir, "infra/selfhost/env.example"),
+      "# base\n# EMAIL_DB_CONFIG=true\n",
+      "utf8"
+    );
+    await fs.writeFile(
+      path.join(fixture.repoDir, "migrations/0191_drop_col.sql"),
+      `ALTER TABLE public.badges DROP COLUMN IF EXISTS legacy_col;\n`,
+      "utf8"
+    );
+    await commitAll(fixture.repoDir, "feat: unsafe drop");
+    const unsafeHeadSha = await getHeadSha(fixture.repoDir);
+
+    const api2 = createInMemoryRunnerApi({
+      projectSlug: "demo-data-mig",
+      planPath: fixture.planRelPath,
+      initialStatusOverride: "SHIPPING",
+      enforceStateMachine: true
+    });
+    const resDestructive = await executeShipFlow({
+      apiClient: api2.client,
+      project: {
+        id: api2.projectId,
+        slug: "demo-data-mig",
+        name: "Demo Data Mig",
+        stage_url_template: null,
+        active_staging_run_id: null,
+        last_event_seq: 0,
+        created_at: new Date().toISOString()
+      },
+      pkg: {
+        id: api2.packageId,
+        project_id: api2.projectId,
+        key: "DATA-02",
+        title: "Destructive Drop",
+        plan_path: fixture.planRelPath,
+        audit_path: null,
+        status: "SHIPPING",
+        priority_score: 100,
+        destructive_gate: true,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      },
+      run: {
+        id: api2.runId,
+        package_id: api2.packageId,
+        project_id: api2.projectId,
+        status: "SHIPPING",
+        attempt_no: 1,
+        revision_no: 0,
+        runner_id: "runner-1",
+        lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+        base_trunk_sha: newMainSha,
+        head_commit_sha: unsafeHeadSha,
+        stage_verified_sha: unsafeHeadSha,
+        plan_sha256: null,
+        stage_url: null,
+        rollback_target_sha: null,
+        min_compatible_rollback_sha: null,
+        has_contract_migration: true,
+        premerge_verdict_json: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      },
+      projectConfig: cfg.projects["demo-data-mig"]!,
+      worktreePath: fixture.repoDir,
+      approvedProtectedCommitSha: approvedProtectedSha,
+      approvedDataMigration: true,
+      ownerApprovedExpandMigrations: true
+    });
+
+    expect(resDestructive.status).toBe("BLOCKED");
+    expect(api2.state.currentStatus).toBe("BLOCKED");
+  });
 });

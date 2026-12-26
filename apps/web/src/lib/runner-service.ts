@@ -563,44 +563,63 @@ async function fetchClaimExtras(db: ShipQueueDb, runId: string, packageId?: stri
     resolvedPackageId = runRow?.packageId;
   }
 
-  const [[draft], checkpoints, [approvedProtected], [latestShipOrExpandDecision], gates] =
-    await Promise.all([
-      db.select().from(revisionDrafts).where(eq(revisionDrafts.runId, runId)).limit(1),
-      db
-        .select()
-        .from(stepCheckpoints)
-        .where(eq(stepCheckpoints.runId, runId))
-        .orderBy(asc(stepCheckpoints.createdAt)),
-      db
-        .select()
-        .from(ownerDecisions)
-        .where(
-          and(
-            eq(ownerDecisions.runId, runId),
-            eq(ownerDecisions.decisionType, "approve_protected_paths")
-          )
+  const [
+    [draft],
+    checkpoints,
+    [approvedProtected],
+    [approvedDataMig],
+    [latestShipOrExpandDecision],
+    gates
+  ] = await Promise.all([
+    db.select().from(revisionDrafts).where(eq(revisionDrafts.runId, runId)).limit(1),
+    db
+      .select()
+      .from(stepCheckpoints)
+      .where(eq(stepCheckpoints.runId, runId))
+      .orderBy(asc(stepCheckpoints.createdAt)),
+    db
+      .select()
+      .from(ownerDecisions)
+      .where(
+        and(
+          eq(ownerDecisions.runId, runId),
+          eq(ownerDecisions.decisionType, "approve_protected_paths")
         )
-        .orderBy(desc(ownerDecisions.createdAt))
-        .limit(1),
-      db
-        .select({ decisionType: ownerDecisions.decisionType })
-        .from(ownerDecisions)
-        .where(
-          and(
-            eq(ownerDecisions.runId, runId),
-            inArray(ownerDecisions.decisionType, ["ship", "apply_expand_migrations"])
-          )
+      )
+      .orderBy(desc(ownerDecisions.createdAt))
+      .limit(1),
+    db
+      .select({ id: ownerDecisions.id })
+      .from(ownerDecisions)
+      .where(
+        and(
+          eq(ownerDecisions.runId, runId),
+          eq(ownerDecisions.decisionType, "approve_data_migration")
         )
-        .orderBy(desc(ownerDecisions.createdAt))
-        .limit(1),
-      resolvedPackageId
-        ? db
-            .select()
-            .from(externalGates)
-            .where(eq(externalGates.packageId, resolvedPackageId))
-            .orderBy(asc(externalGates.createdAt))
-        : Promise.resolve([])
-    ]);
+      )
+      .orderBy(desc(ownerDecisions.createdAt))
+      .limit(1),
+    db
+      .select({ decisionType: ownerDecisions.decisionType })
+      .from(ownerDecisions)
+      .where(
+        and(
+          eq(ownerDecisions.runId, runId),
+          inArray(ownerDecisions.decisionType, ["ship", "apply_expand_migrations"])
+        )
+      )
+      .orderBy(desc(ownerDecisions.createdAt))
+      .limit(1),
+    resolvedPackageId
+      ? db
+          .select()
+          .from(externalGates)
+          .where(eq(externalGates.packageId, resolvedPackageId))
+          .orderBy(asc(externalGates.createdAt))
+      : Promise.resolve([])
+  ]);
+
+  const hasApprovedDataMigration = Boolean(approvedDataMig);
 
   return {
     revision_draft: Array.isArray(draft?.itemsJson) ? draft.itemsJson : [],
@@ -611,7 +630,9 @@ async function fetchClaimExtras(db: ShipQueueDb, runId: string, packageId?: stri
     })),
     external_gates: gates.map(toPublicExternalGateDto),
     approved_protected_commit_sha: approvedProtected?.expectedCommitSha ?? null,
+    approved_data_migration: hasApprovedDataMigration,
     owner_approved_expand_migrations:
+      hasApprovedDataMigration ||
       latestShipOrExpandDecision?.decisionType === "apply_expand_migrations"
   };
 }
@@ -758,16 +779,97 @@ export async function claimNextRun(
         .for("no key update");
       if (!project) continue;
       lockedProjects.push(project);
+    }
 
+    const resolveProjectAutoShipPolicy = (
+      project: typeof projects.$inferSelect
+    ): ProjectAutoShipPolicy => {
+      const rawFallback = input.default_auto_ship_by_project?.[project.slug];
+      return (
+        uiAutoShipPoliciesMap[project.slug] ??
+        (rawFallback ? projectAutoShipPolicySchema.parse(rawFallback) : null) ??
+        makeDefaultProjectAutoShipPolicy()
+      );
+    };
+
+    // (a) Global highest-priority unassigned SHIPPING runs across ALL locked projects
+    // (prevents a lower-UUID project's READY_FOR_STAGING/EXECUTING work from starving a higher-UUID project's SHIPPING run)
+    if (lockedProjects.length > 0) {
+      const lockedProjectMap = new Map(lockedProjects.map((p) => [p.id, p]));
+      const shippingCandidates = await tx
+        .select({
+          runId: runs.id,
+          packageId: runs.packageId,
+          projectId: runs.projectId
+        })
+        .from(runs)
+        .innerJoin(packages, eq(runs.packageId, packages.id))
+        .where(
+          and(
+            inArray(
+              runs.projectId,
+              lockedProjects.map((p) => p.id)
+            ),
+            eq(runs.status, "SHIPPING"),
+            isNull(runs.runnerId)
+          )
+        )
+        .orderBy(desc(packages.priorityScore), asc(runs.updatedAt), asc(runs.id));
+
+      for (const cand of shippingCandidates) {
+        if (excludedRunIds.has(cand.runId)) continue;
+        const project = lockedProjectMap.get(cand.projectId);
+        if (!project) continue;
+
+        const [shippingRun] = await tx
+          .select()
+          .from(runs)
+          .where(
+            and(
+              eq(runs.id, cand.runId),
+              eq(runs.status, "SHIPPING"),
+              isNull(runs.runnerId)
+            )
+          )
+          .limit(1)
+          .for("update");
+        if (!shippingRun) continue;
+
+        const [pkg] = await tx
+          .select()
+          .from(packages)
+          .where(eq(packages.id, shippingRun.packageId))
+          .limit(1);
+        if (!pkg) continue;
+
+        const [updatedRun] = await tx
+          .update(runs)
+          .set({
+            runnerId,
+            leaseExpiresAt,
+            updatedAt: now
+          })
+          .where(eq(runs.id, shippingRun.id))
+          .returning();
+
+        if (updatedRun) {
+          return {
+            run: updatedRun,
+            pkg,
+            project,
+            mode: "ship" as const,
+            effectiveAutoShipPolicy: resolveProjectAutoShipPolicy(project)
+          };
+        }
+      }
+    }
+
+    for (const project of lockedProjects) {
       const sharedMergeSet = buildNormalizedScopeSet(
         input.shared_merge_files_by_project?.[project.slug]
       );
       const currentBaseSha = input.base_ref_sha_by_project?.[project.slug];
-      const rawFallback = input.default_auto_ship_by_project?.[project.slug];
-      const effectiveAutoShipPolicy: ProjectAutoShipPolicy =
-        uiAutoShipPoliciesMap[project.slug] ??
-        (rawFallback ? projectAutoShipPolicySchema.parse(rawFallback) : null) ??
-        makeDefaultProjectAutoShipPolicy();
+      const effectiveAutoShipPolicy = resolveProjectAutoShipPolicy(project);
 
       // All active working/shipping runs AND WAITING_QUOTA runs in this project hold their scope_files_json
       const scopeHoldingRuns = await tx
@@ -808,50 +910,6 @@ export async function claimNextRun(
         )
         .limit(1);
       const hasActiveOrLeasedStaging = hasActiveStagingRun || leasedReadyStage.length > 0;
-
-      // (a) Unassigned SHIPPING runs (owner clicked "ship" or "apply_expand_migrations")
-      const [shippingRun] = await tx
-        .select()
-        .from(runs)
-        .where(
-          and(
-            eq(runs.projectId, project.id),
-            eq(runs.status, "SHIPPING"),
-            isNull(runs.runnerId)
-          )
-        )
-        .orderBy(asc(runs.updatedAt), asc(runs.id))
-        .limit(1)
-        .for("update");
-
-      if (shippingRun && !excludedRunIds.has(shippingRun.id)) {
-        const [pkg] = await tx
-          .select()
-          .from(packages)
-          .where(eq(packages.id, shippingRun.packageId))
-          .limit(1);
-        if (pkg) {
-          const [updatedRun] = await tx
-            .update(runs)
-            .set({
-              runnerId,
-              leaseExpiresAt,
-              updatedAt: now
-            })
-            .where(eq(runs.id, shippingRun.id))
-            .returning();
-
-          if (updatedRun) {
-            return {
-              run: updatedRun,
-              pkg,
-              project,
-              mode: "ship" as const,
-              effectiveAutoShipPolicy
-            };
-          }
-        }
-      }
 
       const hasActiveLeasedShipping = scopeHoldingRuns.some(
         (r) => r.status === "SHIPPING" && r.runnerId !== null
@@ -2980,6 +3038,7 @@ export async function getRunnerRunContext(
           payload_json: Record<string, unknown> | null;
         }>;
         approved_protected_commit_sha: string | null;
+        approved_data_migration: boolean;
         external_gates: PublicExternalGateDto[];
         revision_draft: unknown[];
       };
@@ -3017,6 +3076,7 @@ export async function getRunnerRunContext(
       project: toPublicProjectDto(project as unknown as Record<string, unknown>),
       checkpoints: extras.checkpoints,
       approved_protected_commit_sha: extras.approved_protected_commit_sha,
+      approved_data_migration: extras.approved_data_migration,
       external_gates: extras.external_gates,
       revision_draft: extras.revision_draft
     }

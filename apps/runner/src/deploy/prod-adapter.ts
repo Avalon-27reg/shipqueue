@@ -2,6 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   checkSelfImproveAllowlist,
+  classifyReviewedDataMigrations,
   classifySqlMigrations,
   isSelfImprovePackage,
   type MultiMigrationClassification,
@@ -22,7 +23,11 @@ import {
   parseGitDiffRawZ,
   runGit
 } from "../engine/git.js";
-import { matchProtectedPaths, resolveSafeRepoFile } from "../security/protected-paths.js";
+import {
+  areProtectedPathsApproved,
+  matchProtectedPaths,
+  resolveSafeRepoFile
+} from "../security/protected-paths.js";
 import { SecretRedactor } from "../security/redactor.js";
 import {
   enqueueShipAutoHealRevision,
@@ -115,8 +120,11 @@ export interface MigrationAnalysisResult {
   files: string[];
   txFiles: string[];
   noTxFiles: string[];
+  reviewedTxFiles: string[];
+  reviewedNoTxFiles: string[];
   hasMigrations: boolean;
   classification: MultiMigrationClassification;
+  isSafeReviewedDataBackfill: boolean;
   hasContractMigration: boolean;
   destructiveGate: boolean;
   requiresExpandApproval: boolean;
@@ -160,6 +168,8 @@ export async function analyzePendingMigrations(options: {
     files,
     txFiles: [],
     noTxFiles: [],
+    reviewedTxFiles: [],
+    reviewedNoTxFiles: [],
     hasMigrations: true,
     classification: {
       safe: false,
@@ -171,6 +181,7 @@ export async function analyzePendingMigrations(options: {
       statements: [],
       reasons
     },
+    isSafeReviewedDataBackfill: false,
     hasContractMigration: true,
     destructiveGate: true,
     requiresExpandApproval: false,
@@ -210,8 +221,11 @@ export async function analyzePendingMigrations(options: {
       files: [],
       txFiles: [],
       noTxFiles: [],
+      reviewedTxFiles: [],
+      reviewedNoTxFiles: [],
       hasMigrations: false,
       classification: emptyClassification,
+      isSafeReviewedDataBackfill: false,
       hasContractMigration: false,
       destructiveGate: false,
       requiresExpandApproval: false,
@@ -292,12 +306,16 @@ export async function analyzePendingMigrations(options: {
   }
 
   const classification = classifySqlMigrations(loadedFiles);
+  const reviewedClassification = classifyReviewedDataMigrations(loadedFiles);
   return {
     files: matchedFiles.map((f) => f.path),
     txFiles: classification.tx_files,
     noTxFiles: classification.no_tx_files,
+    reviewedTxFiles: reviewedClassification.tx_files,
+    reviewedNoTxFiles: reviewedClassification.no_tx_files,
     hasMigrations: true,
     classification,
+    isSafeReviewedDataBackfill: reviewedClassification.safe,
     hasContractMigration: classification.has_contract_migration,
     destructiveGate: classification.destructive_gate,
     requiresExpandApproval: classification.safe,
@@ -719,6 +737,7 @@ export interface ExecuteShipFlowInput {
     payload_json: Record<string, unknown> | null;
   }>;
   approvedProtectedCommitSha?: string | null;
+  approvedDataMigration?: boolean;
   ownerApprovedExpandMigrations?: boolean;
   migrationPathRegexes?: readonly RegExp[];
   buildSemaphore?: BuildSemaphore;
@@ -946,12 +965,23 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
           input.projectConfig.protected_paths
         );
         if (touchedProtected.length > 0) {
-          return {
-            ok: false,
-            kind: "conflict_blocked",
-            code: "PROTECTED_PATHS_MODIFIED",
-            reason: `PROTECTED_PATHS_MODIFIED during ship conflict resolution: ${touchedProtected.join(", ")}`
-          };
+          const curResolvedHead = await getRefSha(worktreePath, "HEAD");
+          const protectedApproved = await areProtectedPathsApproved({
+            worktreePath,
+            baseRef: input.projectConfig.base_ref,
+            protectedPatterns: input.projectConfig.protected_paths,
+            touchedProtected,
+            approvedProtectedCommitSha: input.approvedProtectedCommitSha,
+            targetHeadSha: curResolvedHead
+          });
+          if (!protectedApproved) {
+            return {
+              ok: false,
+              kind: "conflict_blocked",
+              code: "PROTECTED_PATHS_MODIFIED",
+              reason: `PROTECTED_PATHS_MODIFIED during ship conflict resolution: ${touchedProtected.join(", ")}`
+            };
+          }
         }
         return { ok: true };
       }
@@ -1096,29 +1126,36 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
         changedPaths,
         input.projectConfig.protected_paths
       );
-      if (
-        touchedProtected.length > 0 &&
-        input.approvedProtectedCommitSha !== effectiveHeadForProtected
-      ) {
-        const reason = `PROTECTED_PATHS_MODIFIED: ${touchedProtected.join(", ")} (requires approve_protected_paths for ${effectiveHeadForProtected})`;
-        await input.apiClient.appendEvent({
-          run_id: input.run.id,
-          project_id: input.project.id,
-          event_type: "ship.protected_paths.blocked",
-          level: "error",
-          message: reason
+      if (touchedProtected.length > 0) {
+        const protectedApproved = await areProtectedPathsApproved({
+          worktreePath: input.worktreePath,
+          baseRef: input.projectConfig.base_ref,
+          protectedPatterns: input.projectConfig.protected_paths,
+          touchedProtected,
+          approvedProtectedCommitSha: input.approvedProtectedCommitSha,
+          targetHeadSha: effectiveHeadForProtected
         });
-        await input.beforeLeaseRelease?.();
-        await input.apiClient.transition({
-          run_id: input.run.id,
-          to_status: "BLOCKED",
-          reason
-        });
-        return {
-          outcome: "preflight_blocked",
-          status: "BLOCKED",
-          reason
-        };
+        if (!protectedApproved) {
+          const reason = `PROTECTED_PATHS_MODIFIED: ${touchedProtected.join(", ")} (requires approve_protected_paths for ${effectiveHeadForProtected})`;
+          await input.apiClient.appendEvent({
+            run_id: input.run.id,
+            project_id: input.project.id,
+            event_type: "ship.protected_paths.blocked",
+            level: "error",
+            message: reason
+          });
+          await input.beforeLeaseRelease?.();
+          await input.apiClient.transition({
+            run_id: input.run.id,
+            to_status: "BLOCKED",
+            reason
+          });
+          return {
+            outcome: "preflight_blocked",
+            status: "BLOCKED",
+            reason
+          };
+        }
       }
     }
   }
@@ -1130,8 +1167,11 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
         files: [],
         txFiles: [],
         noTxFiles: [],
+        reviewedTxFiles: [],
+        reviewedNoTxFiles: [],
         hasMigrations: false,
         classification: emptyMigClassification,
+        isSafeReviewedDataBackfill: false,
         hasContractMigration: false,
         destructiveGate: false,
         requiresExpandApproval: false,
@@ -1143,7 +1183,15 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
         migrationPathRegexes: input.migrationPathRegexes
       });
 
-  if (migrationAnalysis.hasContractMigration || input.run.has_contract_migration) {
+  const canApplyReviewedDataMigration =
+    Boolean(input.approvedDataMigration) &&
+    migrationAnalysis.isSafeReviewedDataBackfill &&
+    !input.pkg.destructive_gate;
+
+  if (
+    (migrationAnalysis.hasContractMigration || input.run.has_contract_migration) &&
+    !canApplyReviewedDataMigration
+  ) {
     const reasons =
       migrationAnalysis.reasons.length > 0
         ? migrationAnalysis.reasons
@@ -1210,12 +1258,19 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
     )
   );
   let migrationsApplied = alreadyAppliedForHeadCp;
-  if (migrationAnalysis.requiresExpandApproval) {
+  const effectiveTxFiles = canApplyReviewedDataMigration
+    ? migrationAnalysis.reviewedTxFiles
+    : migrationAnalysis.txFiles;
+  const effectiveNoTxFiles = canApplyReviewedDataMigration
+    ? migrationAnalysis.reviewedNoTxFiles
+    : migrationAnalysis.noTxFiles;
+
+  if (migrationAnalysis.requiresExpandApproval || canApplyReviewedDataMigration) {
     const alreadyAppliedForHead = alreadyAppliedForHeadCp;
     if (alreadyAppliedForHead) {
       migrationsApplied = true;
     } else {
-      if (!input.ownerApprovedExpandMigrations) {
+      if (!input.ownerApprovedExpandMigrations && !canApplyReviewedDataMigration) {
         await input.apiClient.appendEvent({
           run_id: input.run.id,
           project_id: input.project.id,
@@ -1265,8 +1320,8 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
         expectedSha256: input.projectConfig.trusted_scripts?.migrate_cmd_sha256,
         worktreePath: input.worktreePath,
         headCommitSha,
-        migrationFiles: migrationAnalysis.txFiles,
-        noTxMigrationFiles: migrationAnalysis.noTxFiles,
+        migrationFiles: effectiveTxFiles,
+        noTxMigrationFiles: effectiveNoTxFiles,
         runId: input.run.id,
         projectSlug: input.project.slug,
         timeoutMs: input.timeoutMs,
@@ -1306,7 +1361,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
         }
 
         // Pure transactional (--single-transaction) expand migration rolled back cleanly without partial DDL
-        if (!migRes.deployStarted && migrationAnalysis.noTxFiles.length === 0) {
+        if (!migRes.deployStarted && effectiveNoTxFiles.length === 0) {
           const healMig = await enqueueShipAutoHealRevision({
             apiClient: input.apiClient,
             project: input.project,
@@ -1317,7 +1372,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
             stage: "tx_migration_rolled_back",
             summary: `Transactional expand SQL migration failed and rolled back cleanly: ${safeReason}`,
             details: [
-              `Files: ${migrationAnalysis.txFiles.join(", ")}`,
+              `Files: ${effectiveTxFiles.join(", ")}`,
               migDetails
             ]
               .filter(Boolean)
@@ -1365,8 +1420,8 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
           commit_sha: headCommitSha,
           payload_json: {
             files: migrationAnalysis.files,
-            tx_files: migrationAnalysis.txFiles,
-            no_tx_files: migrationAnalysis.noTxFiles
+            tx_files: effectiveTxFiles,
+            no_tx_files: effectiveNoTxFiles
           }
         }
       });

@@ -201,6 +201,7 @@ export const STAGING_LOCK_RELEASE_STATES: readonly PackageRunStatus[] = [
   "SHIPPED",
   "CANCELLED",
   "BLOCKED",
+  "CONFLICT_BLOCKED",
   "FAILED",
   "NEEDS_RESCOPE"
 ];

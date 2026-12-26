@@ -779,4 +779,114 @@ describe("Phase 3 HTTP API: /api/runner/revision-drafts and extended /api/cli/ru
     expect(busyOk.status).toBe(200);
     expect(((await busyOk.json()) as { run: { status: string } }).run.status).toBe("SHIPPING");
   });
+
+  it("approve_data_migration requires 2-step nonce, forbids self-improve, preserves has_contract_migration=true, and unlocks post-rebase ship", async () => {
+    const slug = `p3-data-mig-${Date.now()}`;
+    const [proj] = await db.insert(projects).values({ slug, name: "Data Mig Proj" }).returning();
+    if (!proj) throw new Error("Missing proj");
+    createdProjectIds.push(proj.id);
+
+    const sha1 = "d".repeat(40);
+    const sha2 = "e".repeat(40);
+
+    const [pkg] = await db
+      .insert(packages)
+      .values({
+        projectId: proj.id,
+        key: "DATA-MIG-1",
+        title: "Reviewed bounded UPDATE backfill",
+        planPath: "p.md",
+        status: "AWAITING_ACCEPTANCE",
+        destructiveGate: false
+      })
+      .returning();
+    if (!pkg) throw new Error("Missing pkg");
+
+    const [run] = await db
+      .insert(runs)
+      .values({
+        packageId: pkg.id,
+        projectId: proj.id,
+        status: "AWAITING_ACCEPTANCE",
+        headCommitSha: sha1,
+        stageVerifiedSha: sha1,
+        hasContractMigration: true,
+        premergeVerdictJson: GREEN_VERDICT
+      })
+      .returning();
+    if (!run) throw new Error("Missing run");
+
+    // Step 1 without confirm_nonce -> 409 DESTRUCTIVE_CONFIRMATION_REQUIRED with server nonce
+    const step1 = await decideRunPost(
+      makeRequest(
+        "POST",
+        "/api/cli/runs/decide",
+        {
+          run_id: run.id,
+          action: "approve_data_migration",
+          expected_commit_sha: sha1,
+          idempotency_key: `adm-step1-${Date.now()}`
+        },
+        CLI_TOKEN
+      )
+    );
+    expect(step1.status).toBe(409);
+    const step1Body = (await step1.json()) as { code: string; confirm_nonce?: string };
+    expect(step1Body.code).toBe("DESTRUCTIVE_CONFIRMATION_REQUIRED");
+    expect(typeof step1Body.confirm_nonce).toBe("string");
+
+    // Step 2 with confirm_nonce -> 200 SHIPPING while preserving has_contract_migration = true
+    const step2 = await decideRunPost(
+      makeRequest(
+        "POST",
+        "/api/cli/runs/decide",
+        {
+          run_id: run.id,
+          action: "approve_data_migration",
+          expected_commit_sha: sha1,
+          confirm_nonce: step1Body.confirm_nonce,
+          idempotency_key: `adm-step2-${Date.now()}`
+        },
+        CLI_TOKEN
+      )
+    );
+    expect(step2.status).toBe(200);
+    const step2Body = (await step2.json()) as {
+      run: { status: string; has_contract_migration: boolean };
+    };
+    expect(step2Body.run.status).toBe("SHIPPING");
+    expect(step2Body.run.has_contract_migration).toBe(true);
+
+    // Simulate post-rebase re-verification at sha2 -> auto-ship decide("ship") is now permitted for this run
+    await db
+      .update(runs)
+      .set({
+        status: "AWAITING_ACCEPTANCE",
+        headCommitSha: sha2,
+        stageVerifiedSha: sha2,
+        hasContractMigration: true,
+        premergeVerdictJson: GREEN_VERDICT
+      })
+      .where(eq(runs.id, run.id));
+
+    const postRebaseShip = await decideRunPost(
+      makeRequest(
+        "POST",
+        "/api/cli/runs/decide",
+        {
+          run_id: run.id,
+          action: "ship",
+          expected_commit_sha: sha2,
+          idempotency_key: `adm-post-rebase-ship-${Date.now()}`
+        },
+        CLI_TOKEN
+      )
+    );
+    expect(postRebaseShip.status).toBe(200);
+    const postRebaseBody = (await postRebaseShip.json()) as {
+      run: { status: string; has_contract_migration: boolean };
+    };
+    expect(postRebaseBody.run.status).toBe("SHIPPING");
+    expect(postRebaseBody.run.has_contract_migration).toBe(true);
+  });
 });

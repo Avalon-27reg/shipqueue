@@ -13,6 +13,7 @@ export type SafeDdlRule =
   | "TRIGGER_UPSERT"
   | "GRANT_PRIVILEGES"
   | "INSERT_ON_CONFLICT_DO_NOTHING"
+  | "UPDATE_BOUNDED_WHERE"
   | "DO_PLPGSQL_ADDITIVE"
   | "COMMENT_ON";
 
@@ -108,6 +109,11 @@ const INSERT_INTO_HEADER_RE = new RegExp(
   "i"
 );
 
+const UPDATE_BOUNDED_HEADER_RE = new RegExp(
+  `^UPDATE\\s+(?:ONLY\\s+)?(${QUALIFIED_IDENT})(?:\\s+(?:AS\\s+)?(?!SET\\b)${IDENT})?\\s+SET\\b([\\s\\S]+)$`,
+  "i"
+);
+
 const DISALLOWED_ADD_COLUMN_KEYWORDS_RE =
   /\b(?:DROP|RENAME|ALTER|GENERATED|VALIDATE|SMALLSERIAL|BIGSERIAL|SERIAL2|SERIAL4|SERIAL8|SERIAL)\b/i;
 
@@ -133,6 +139,7 @@ interface MigrationContext {
   newlyCreatedTables: ReadonlySet<string>;
   createdPolicies: ReadonlySet<string>;
   createdTriggers: ReadonlySet<string>;
+  allowReviewedDataBackfill?: boolean;
 }
 
 interface SplitResult {
@@ -835,7 +842,7 @@ function classifyInsertOnConflictDoNothing(
     };
   }
 
-  if (!context.newlyCreatedTables.has(targetTable)) {
+  if (!context.newlyCreatedTables.has(targetTable) && !context.allowReviewedDataBackfill) {
     return {
       statement,
       safe: false,
@@ -847,7 +854,77 @@ function classifyInsertOnConflictDoNothing(
     statement,
     safe: true,
     matchedRule: "INSERT_ON_CONFLICT_DO_NOTHING",
-    reason: "Allowed idempotent INSERT ... ON CONFLICT DO NOTHING into newly created table"
+    reason: context.newlyCreatedTables.has(targetTable)
+      ? "Allowed idempotent INSERT ... ON CONFLICT DO NOTHING into newly created table"
+      : "Allowed reviewed idempotent INSERT ... ON CONFLICT DO NOTHING backfill"
+  };
+}
+
+function classifyReviewedBoundedUpdate(
+  statement: string,
+  context: MigrationContext
+): SqlStatementClassification | null {
+  if (!context.allowReviewedDataBackfill) return null;
+  const match = UPDATE_BOUNDED_HEADER_RE.exec(statement);
+  if (!match) return null;
+
+  const afterSet = (match[2] ?? "").trim();
+  const scanned = stripQuotedLiteralsForScan(statement).trim();
+  if (
+    /\b(?:DROP|DELETE|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|EXECUTE|COPY|RETURNING)\b/i.test(scanned)
+  ) {
+    return {
+      statement,
+      safe: false,
+      reason: "Reviewed UPDATE contains disallowed DDL/DML keyword (fail-closed)"
+    };
+  }
+
+  const whereIdx = findKeywordAtTopLevel(afterSet, "WHERE");
+  if (whereIdx === -1) {
+    return {
+      statement,
+      safe: false,
+      reason: "Unbounded UPDATE without top-level WHERE clause is disallowed (fail-closed)"
+    };
+  }
+
+  const setClause = afterSet.slice(0, whereIdx).trim();
+  const whereClause = afterSet.slice(whereIdx + 5).trim();
+  if (!setClause || !whereClause) {
+    return {
+      statement,
+      safe: false,
+      reason: "UPDATE missing non-empty SET or WHERE clause (fail-closed)"
+    };
+  }
+
+  let coreWhere = stripQuotedLiteralsForScan(whereClause).trim();
+  while (
+    coreWhere.startsWith("(") &&
+    coreWhere.endsWith(")") &&
+    isSingleOuterParenGroup(coreWhere)
+  ) {
+    coreWhere = coreWhere.slice(1, -1).trim();
+  }
+
+  if (
+    !coreWhere ||
+    /^(?:true|not\s+false)$/i.test(coreWhere) ||
+    /^(\d+|''|""|[A-Za-z_][A-Za-z0-9_$]*)\s*=\s*\1$/i.test(coreWhere)
+  ) {
+    return {
+      statement,
+      safe: false,
+      reason: "Tautological UPDATE WHERE clause is disallowed (fail-closed)"
+    };
+  }
+
+  return {
+    statement,
+    safe: true,
+    matchedRule: "UPDATE_BOUNDED_WHERE",
+    reason: "Allowed reviewed bounded UPDATE ... WHERE backfill"
   };
 }
 
@@ -1160,8 +1237,11 @@ function validatePlpgsqlStatementList(
       }
       const header = stmt.slice(0, loopIdx).trim();
       const scannedHeader = stripQuotedLiteralsForScan(header);
+      const forHeaderPattern = context.allowReviewedDataBackfill
+        ? new RegExp(`^FOR\\s+${IDENT}(?:\\s*,\\s*${IDENT})*\\s+IN\\s+SELECT\\b[\\s\\S]*$`, "i")
+        : /^FOR\s+[A-Za-z_][A-Za-z0-9_$]*\s+IN\s+SELECT\b[\s\S]*$/i;
       if (
-        !/^FOR\s+[A-Za-z_][A-Za-z0-9_$]*\s+IN\s+SELECT\b[\s\S]*$/i.test(header) ||
+        !forHeaderPattern.test(header) ||
         /\b(?:DROP|DELETE|UPDATE|INSERT|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|EXECUTE)\b/i.test(
           scannedHeader
         )
@@ -1225,7 +1305,10 @@ function validatePlpgsqlStatementList(
   return { ok: true };
 }
 
-function buildMigrationContext(statements: readonly string[]): MigrationContext {
+function buildMigrationContext(
+  statements: readonly string[],
+  allowReviewedDataBackfill = false
+): MigrationContext {
   const newlyCreatedTables = new Set<string>();
   const createdPolicies = new Set<string>();
   const createdTriggers = new Set<string>();
@@ -1258,7 +1341,12 @@ function buildMigrationContext(statements: readonly string[]): MigrationContext 
     }
   }
 
-  return { newlyCreatedTables, createdPolicies, createdTriggers };
+  return {
+    newlyCreatedTables,
+    createdPolicies,
+    createdTriggers,
+    allowReviewedDataBackfill
+  };
 }
 
 function classifySingleStatement(
@@ -1486,6 +1574,11 @@ function classifySingleStatement(
     return insertRes;
   }
 
+  const updateRes = classifyReviewedBoundedUpdate(statement, context);
+  if (updateRes !== null) {
+    return updateRes;
+  }
+
   if (COMMENT_ON_RE.test(statement)) {
     return {
       statement,
@@ -1502,7 +1595,10 @@ function classifySingleStatement(
   };
 }
 
-export function classifySqlMigration(sql: string): MigrationClassification {
+function classifySqlMigrationInternal(
+  sql: string,
+  allowReviewedDataBackfill: boolean
+): MigrationClassification {
   const split = splitSqlStatements(sql);
   if (!split.ok) {
     return {
@@ -1526,7 +1622,7 @@ export function classifySqlMigration(sql: string): MigrationClassification {
     };
   }
 
-  const context = buildMigrationContext(split.statements);
+  const context = buildMigrationContext(split.statements, allowReviewedDataBackfill);
   const classified = split.statements.map((stmt) => classifySingleStatement(stmt, context));
   const unsafe = classified.filter((item) => !item.safe);
   const hasConcurrently = classified.some(
@@ -1557,8 +1653,17 @@ export function classifySqlMigration(sql: string): MigrationClassification {
   };
 }
 
-export function classifySqlMigrations(
-  files: readonly { path: string; sql: string }[]
+export function classifySqlMigration(sql: string): MigrationClassification {
+  return classifySqlMigrationInternal(sql, false);
+}
+
+export function classifyReviewedDataMigration(sql: string): MigrationClassification {
+  return classifySqlMigrationInternal(sql, true);
+}
+
+function classifySqlMigrationsInternal(
+  files: readonly { path: string; sql: string }[],
+  allowReviewedDataBackfill: boolean
 ): MultiMigrationClassification {
   if (files.length === 0) {
     return {
@@ -1580,7 +1685,7 @@ export function classifySqlMigrations(
   let safe = true;
 
   for (const file of files) {
-    const result = classifySqlMigration(file.sql);
+    const result = classifySqlMigrationInternal(file.sql, allowReviewedDataBackfill);
     allStatements.push(...result.statements);
     if (!result.safe) {
       safe = false;
@@ -1604,4 +1709,16 @@ export function classifySqlMigrations(
     statements: allStatements,
     reasons: allReasons
   };
+}
+
+export function classifySqlMigrations(
+  files: readonly { path: string; sql: string }[]
+): MultiMigrationClassification {
+  return classifySqlMigrationsInternal(files, false);
+}
+
+export function classifyReviewedDataMigrations(
+  files: readonly { path: string; sql: string }[]
+): MultiMigrationClassification {
+  return classifySqlMigrationsInternal(files, true);
 }

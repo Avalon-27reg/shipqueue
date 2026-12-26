@@ -450,4 +450,98 @@ describe("Daemon server endpoints: GET /api/runner/runs/[id], claim priority, GE
     expect(inputCard?.latest_event?.event_type).toBe("audit.needs_owner_input");
     expect(inputCard?.latest_event?.payload_json?.open_questions).toEqual(["Which retention period?"]);
   });
+
+  it("claimNextRun prioritizes unassigned SHIPPING in a higher-UUID project over READY_FOR_STAGING in a lower-UUID project and surfaces approved_data_migration", async () => {
+    const idLow = `00000000-0000-4000-8000-${crypto.randomBytes(6).toString("hex")}`;
+    const idHigh = `ffffffff-ffff-4fff-8fff-${crypto.randomBytes(6).toString("hex")}`;
+    const slugLow = `daemon-xproj-low-${Date.now()}`;
+    const slugHigh = `daemon-xproj-high-${Date.now()}`;
+
+    const [projLow] = await db
+      .insert(projects)
+      .values({ id: idLow, slug: slugLow, name: "Low UUID Proj" })
+      .returning();
+    const [projHigh] = await db
+      .insert(projects)
+      .values({ id: idHigh, slug: slugHigh, name: "High UUID Proj" })
+      .returning();
+    if (!projLow || !projHigh) throw new Error("Missing cross-project rows");
+    createdProjectIds.push(projLow.id, projHigh.id);
+
+    const [pkgLowStage] = await db
+      .insert(packages)
+      .values({
+        projectId: projLow.id,
+        key: "LOW-STAGE",
+        title: "Low Stage",
+        planPath: "p.md",
+        status: "READY_FOR_STAGING"
+      })
+      .returning();
+    const [pkgHighShip] = await db
+      .insert(packages)
+      .values({
+        projectId: projHigh.id,
+        key: "HIGH-SHIP",
+        title: "High Ship",
+        planPath: "p.md",
+        status: "SHIPPING"
+      })
+      .returning();
+    if (!pkgLowStage || !pkgHighShip) throw new Error("Missing cross-project packages");
+
+    await db.insert(runs).values({
+      packageId: pkgLowStage.id,
+      projectId: projLow.id,
+      status: "READY_FOR_STAGING",
+      headCommitSha: "a".repeat(40),
+      premergeVerdictJson: GREEN_VERDICT,
+      runnerId: null
+    });
+    const [runHighShip] = await db
+      .insert(runs)
+      .values({
+        packageId: pkgHighShip.id,
+        projectId: projHigh.id,
+        status: "SHIPPING",
+        headCommitSha: "b".repeat(40),
+        hasContractMigration: true,
+        runnerId: null
+      })
+      .returning();
+    if (!runHighShip) throw new Error("Missing runHighShip");
+
+    await db.insert(ownerDecisions).values({
+      runId: runHighShip.id,
+      decisionType: "approve_data_migration",
+      expectedCommitSha: "b".repeat(40),
+      idempotencyKey: `adm-claim-${runHighShip.id}`,
+      actor: "owner",
+      source: "cli"
+    });
+
+    const claimRes = await claimPost(
+      makeRequest(
+        "POST",
+        "/api/runner/claim",
+        { project_slugs: [slugLow, slugHigh], max_concurrent_runs: 8 },
+        runnerToken
+      )
+    );
+    expect(claimRes.status).toBe(200);
+    const body = (await claimRes.json()) as {
+      claimed: boolean;
+      mode: string;
+      run: { id: string };
+      project: { slug: string };
+      approved_data_migration?: boolean;
+      owner_approved_expand_migrations?: boolean;
+    };
+    expect(body.claimed).toBe(true);
+    expect(body.mode).toBe("ship");
+    expect(body.project.slug).toBe(slugHigh);
+    expect(body.run.id).toBe(runHighShip.id);
+    expect(body.approved_data_migration).toBe(true);
+    expect(body.owner_approved_expand_migrations).toBe(true);
+  });
 });

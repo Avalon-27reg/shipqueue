@@ -128,6 +128,7 @@ function usageText(): string {
     "  shipqueue queue pause [--reason <text>] [--by <actor>]",
     "  shipqueue queue resume [--by <actor>]",
     "  shipqueue decide <run_id> <action> [--commit-sha <sha>] [--confirm-nonce <nonce>] [--idempotency-key <key>] [--target-status <status>] [--comment <text>] [--actor <actor>]",
+    "    (actions: ship, approve_protected_paths, approve_data_migration, apply_expand_migrations, release_staging, resume, retry, pause, cancel, request_revision, rescope_restart, submit_owner_input, mark_shipped, rollback)",
     "",
     "Common flags / env:",
     "  --api-url <url>   (env: SHIPQUEUE_API_URL, default: http://127.0.0.1:3200)",

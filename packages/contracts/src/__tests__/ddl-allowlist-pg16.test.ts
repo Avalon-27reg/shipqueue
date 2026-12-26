@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { classifySqlMigration, classifySqlMigrations } from "../index.js";
+import {
+  classifyReviewedDataMigration,
+  classifySqlMigration,
+  classifySqlMigrations
+} from "../index.js";
 
 describe("PostgreSQL 16 + RLS additive DDL allowlist", () => {
   it("accepts full org-isolated table expand migration with lock_timeout, indexes on new table, RLS, audit trigger, DO grants, and DO ON CONFLICT DO NOTHING backfill", () => {
@@ -275,5 +279,81 @@ describe("PostgreSQL 16 + RLS additive DDL allowlist", () => {
     expect(res.safe).toBe(false);
     expect(res.has_contract_migration).toBe(true);
     expect(res.destructive_gate).toBe(true);
+  });
+
+  it("classifyReviewedDataMigration accepts FORCE-RLS multi-variable FOR loop with bounded UPDATE backfills while classifySqlMigration keeps flagging it for review", () => {
+    const sql0190 = `
+      SET LOCAL lock_timeout = '5s';
+      --> statement-breakpoint
+      DO $$
+      DECLARE
+        v_org_id text;
+        v_tz text;
+        v_switch_from text;
+        v_updated integer;
+      BEGIN
+        FOR v_org_id, v_tz IN
+          SELECT id, coalesce(nullif(btrim(timezone), ''), 'Asia/Vladivostok')
+            FROM "public"."organization"
+        LOOP
+          PERFORM set_config('app.current_org_id', v_org_id, true);
+          v_switch_from := to_char(date_trunc('month', (now() AT TIME ZONE v_tz)::date + 6) + interval '1 month', 'YYYY-MM-DD');
+
+          UPDATE "public"."organizations_meta"
+             SET settings = coalesce(settings, '{}'::jsonb) || jsonb_build_object('kpiMeetingsSetFrom', v_switch_from),
+                 updated_at = now()
+           WHERE organization_id = v_org_id
+             AND NOT (coalesce(settings, '{}'::jsonb) ? 'kpiMeetingsSetFrom');
+          GET DIAGNOSTICS v_updated = ROW_COUNT;
+
+          UPDATE "public"."badges"
+             SET is_active = false,
+                 updated_at = now()
+           WHERE organization_id = v_org_id
+             AND rule_json->>'kind' = 'top_1_monthly'
+             AND is_active;
+        END LOOP;
+        PERFORM set_config('app.current_org_id', '', true);
+      END $$;
+    `;
+
+    // Unreviewed auto-ship classifier still requires review
+    expect(classifySqlMigration(sql0190).safe).toBe(false);
+
+    // Reviewed data-migration classifier accepts it as non-destructive transactional SQL
+    const reviewed = classifyReviewedDataMigration(sql0190);
+    expect(reviewed.reasons).toEqual([]);
+    expect(reviewed.safe).toBe(true);
+    expect(reviewed.requires_no_tx).toBe(false);
+  });
+
+  it.each([
+    [
+      "unbounded UPDATE without WHERE",
+      `DO $$ BEGIN UPDATE "public"."badges" SET is_active = false; END $$;`
+    ],
+    [
+      "tautological UPDATE WHERE TRUE",
+      `DO $$ BEGIN UPDATE "public"."badges" SET is_active = false WHERE true; END $$;`
+    ],
+    [
+      "DELETE FROM inside DO block",
+      `DO $$ BEGIN DELETE FROM "public"."badges" WHERE is_active = false; END $$;`
+    ],
+    [
+      "DROP COLUMN inside DO block",
+      `DO $$ BEGIN ALTER TABLE "public"."badges" DROP COLUMN IF EXISTS "legacy"; END $$;`
+    ],
+    [
+      "dynamic EXECUTE inside DO block",
+      `DO $$ BEGIN EXECUTE 'UPDATE badges SET is_active = false WHERE id = 1'; END $$;`
+    ],
+    [
+      "INSERT ON CONFLICT DO UPDATE",
+      `DO $$ BEGIN INSERT INTO "public"."badges" ("id") VALUES ('1') ON CONFLICT ("id") DO UPDATE SET "id" = EXCLUDED."id"; END $$;`
+    ]
+  ])("classifyReviewedDataMigration still rejects %s fail-closed", (_label, sql) => {
+    const reviewed = classifyReviewedDataMigration(sql);
+    expect(reviewed.safe).toBe(false);
   });
 });

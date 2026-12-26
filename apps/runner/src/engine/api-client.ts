@@ -53,6 +53,7 @@ export interface ClaimedWorkResponse {
   }>;
   external_gates?: RunnerExternalGateDto[];
   approved_protected_commit_sha: string | null;
+  approved_data_migration?: boolean;
   owner_approved_expand_migrations?: boolean;
   project_auto_ship_policy?: ProjectAutoShipPolicy;
 }
@@ -83,6 +84,7 @@ export interface RunnerRunContextResponse {
     payload_json: Record<string, unknown> | null;
   }>;
   approved_protected_commit_sha: string | null;
+  approved_data_migration?: boolean;
   external_gates: RunnerExternalGateDto[];
   revision_draft: unknown[];
 }

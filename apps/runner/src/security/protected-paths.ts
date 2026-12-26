@@ -1,6 +1,7 @@
 import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { getDiffFilesBetween, runGit } from "../engine/git.js";
 
 export async function resolveSafeRepoFile(repoRoot: string, relPath: string): Promise<string> {
   const trimmed = relPath.trim();
@@ -155,4 +156,93 @@ export function matchProtectedPaths(
     }
   }
   return matched;
+}
+
+/**
+ * Verifies whether all currently touched protected_paths were already approved at
+ * `approvedProtectedCommitSha` AND have identical base/target blobs, modes, and working-tree
+ * state after a rebase or merge onto `baseRef`. Fails closed if any protected path changed.
+ */
+export async function areProtectedPathsApproved(params: {
+  worktreePath: string;
+  baseRef: string;
+  protectedPatterns: readonly string[];
+  touchedProtected: readonly string[];
+  approvedProtectedCommitSha: string | null | undefined;
+  targetHeadSha: string;
+}): Promise<boolean> {
+  if (params.touchedProtected.length === 0) {
+    return true;
+  }
+  const approvedSha = (params.approvedProtectedCommitSha ?? "").trim();
+  if (!approvedSha || !/^[0-9a-f]{7,64}$/i.test(approvedSha)) {
+    return false;
+  }
+
+  // Always verify working tree has zero uncommitted modifications on any touched protected path
+  const wtCleanRes = await runGit(
+    params.worktreePath,
+    ["diff", "--quiet", params.targetHeadSha, "--", ...params.touchedProtected],
+    { allowFailure: true }
+  );
+  if (wtCleanRes.exitCode !== 0) {
+    return false;
+  }
+
+  if (approvedSha === params.targetHeadSha) {
+    return true;
+  }
+
+  const catRes = await runGit(
+    params.worktreePath,
+    ["cat-file", "-e", `${approvedSha}^{commit}`],
+    { allowFailure: true }
+  );
+  if (catRes.exitCode !== 0) {
+    return false;
+  }
+
+  const mbRes = await runGit(
+    params.worktreePath,
+    ["merge-base", params.baseRef, approvedSha],
+    { allowFailure: true }
+  );
+  if (mbRes.exitCode !== 0 || !mbRes.stdout.trim()) {
+    return false;
+  }
+  const approvedBaseSha = mbRes.stdout.trim();
+
+  const approvedChanged = await getDiffFilesBetween(
+    params.worktreePath,
+    approvedBaseSha,
+    approvedSha
+  ).catch(() => null);
+  if (!approvedChanged) {
+    return false;
+  }
+  const approvedProtectedSet = new Set(
+    matchProtectedPaths(approvedChanged, params.protectedPatterns)
+  );
+  for (const p of params.touchedProtected) {
+    if (!approvedProtectedSet.has(p)) {
+      return false;
+    }
+  }
+
+  // Ensure neither trunk (approvedBaseSha..baseRef) nor branch (approvedSha..targetHeadSha)
+  // modified any of the touched protected files since approval
+  const [baseUnchanged, headUnchanged] = await Promise.all([
+    runGit(
+      params.worktreePath,
+      ["diff", "--quiet", approvedBaseSha, params.baseRef, "--", ...params.touchedProtected],
+      { allowFailure: true }
+    ),
+    runGit(
+      params.worktreePath,
+      ["diff", "--quiet", approvedSha, params.targetHeadSha, "--", ...params.touchedProtected],
+      { allowFailure: true }
+    )
+  ]);
+
+  return baseUnchanged.exitCode === 0 && headUnchanged.exitCode === 0;
 }

@@ -38,6 +38,7 @@ import {
   type RunnerConfig
 } from "../config.js";
 import {
+  areProtectedPathsApproved,
   matchProtectedPaths,
   normalizeRelPath,
   resolveSafeRepoFile,
@@ -1685,7 +1686,14 @@ export class HarnessRunner {
             const touchedProtected = matchProtectedPaths(changed, projectCfg.protected_paths);
             if (
               touchedProtected.length > 0 &&
-              claimed.approved_protected_commit_sha !== curHead
+              !(await areProtectedPathsApproved({
+                worktreePath: resolvedWt,
+                baseRef: projectCfg.base_ref,
+                protectedPatterns: projectCfg.protected_paths,
+                touchedProtected,
+                approvedProtectedCommitSha: claimed.approved_protected_commit_sha,
+                targetHeadSha: curHead
+              }))
             ) {
               return {
                 ok: false,
@@ -1945,9 +1953,17 @@ export class HarnessRunner {
               ]);
               const allRevTouched = Array.from(new Set([...committedDiffFiles, ...wtChangedFiles]));
               const touchedProt = matchProtectedPaths(allRevTouched, projectCfg.protected_paths);
+              const curRevHead = await getHeadSha(worktreePath);
               if (
                 touchedProt.length > 0 &&
-                claimed.approved_protected_commit_sha !== revStartHeadSha
+                !(await areProtectedPathsApproved({
+                  worktreePath,
+                  baseRef: projectCfg.base_ref,
+                  protectedPatterns: projectCfg.protected_paths,
+                  touchedProtected: touchedProt,
+                  approvedProtectedCommitSha: claimed.approved_protected_commit_sha,
+                  targetHeadSha: curRevHead
+                }))
               ) {
                 await runGit(worktreePath, ["reset", "--hard", revStartHeadSha], {
                   allowFailure: true
@@ -2366,7 +2382,14 @@ export class HarnessRunner {
 
         if (
           touchedProtected.length > 0 &&
-          claimed.approved_protected_commit_sha !== headCommitSha
+          !(await areProtectedPathsApproved({
+            worktreePath,
+            baseRef: projectCfg.base_ref,
+            protectedPatterns: projectCfg.protected_paths,
+            touchedProtected,
+            approvedProtectedCommitSha: claimed.approved_protected_commit_sha,
+            targetHeadSha: headCommitSha
+          }))
         ) {
           return await blockRun(
             `PROTECTED_PATHS_MODIFIED: ${touchedProtected.join(", ")} (requires approve_protected_paths for ${headCommitSha})`
@@ -2388,7 +2411,14 @@ export class HarnessRunner {
           const currentProtected = matchProtectedPaths(currentChanged, projectCfg.protected_paths);
           if (
             currentProtected.length > 0 &&
-            claimed.approved_protected_commit_sha !== headCommitSha
+            !(await areProtectedPathsApproved({
+              worktreePath,
+              baseRef: projectCfg.base_ref,
+              protectedPatterns: projectCfg.protected_paths,
+              touchedProtected: currentProtected,
+              approvedProtectedCommitSha: claimed.approved_protected_commit_sha,
+              targetHeadSha: headCommitSha
+            }))
           ) {
             return await blockRun(
               `PROTECTED_PATHS_MODIFIED: ${currentProtected.join(", ")} (requires approve_protected_paths for ${headCommitSha})`

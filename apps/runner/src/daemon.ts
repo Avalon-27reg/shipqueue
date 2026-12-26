@@ -52,6 +52,7 @@ import {
   type RunnerApiClient
 } from "./engine/api-client.js";
 import { BuildSemaphore } from "./engine/build-semaphore.js";
+import { areProtectedPathsApproved, matchProtectedPaths } from "./security/protected-paths.js";
 import {
   cleanupWorktree,
   createCleanWorktree,
@@ -1068,6 +1069,7 @@ export class ShipQueueDaemon {
       premergeVerdict: PremergeVerdict | null;
       checkpoints?: readonly RunCheckpointItem[];
       approvedProtectedCommitSha?: string | null;
+      approvedDataMigration?: boolean;
       projectAutoShipPolicy?: ProjectAutoShipPolicy | null;
     },
     signal?: AbortSignal
@@ -1142,6 +1144,7 @@ export class ShipQueueDaemon {
         baseRef: projectCfg.base_ref
       }).catch(() => ({
         files: [] as string[],
+        isSafeReviewedDataBackfill: false,
         hasContractMigration: Boolean(params.run.has_contract_migration)
       }));
 
@@ -1248,6 +1251,23 @@ export class ShipQueueDaemon {
             const changedFiles = await getDiffFiles(worktreePath, projectCfg.base_ref).catch(
               () => []
             );
+            const touchedProtectedForAutoShip = matchProtectedPaths(
+              changedFiles,
+              projectCfg.protected_paths
+            );
+            const effectiveApprovedProtectedSha =
+              touchedProtectedForAutoShip.length > 0 &&
+              (await areProtectedPathsApproved({
+                worktreePath,
+                baseRef: projectCfg.base_ref,
+                protectedPatterns: projectCfg.protected_paths,
+                touchedProtected: touchedProtectedForAutoShip,
+                approvedProtectedCommitSha: params.approvedProtectedCommitSha,
+                targetHeadSha: headCommitSha
+              }))
+                ? headCommitSha
+                : params.approvedProtectedCommitSha;
+
             const eligibility = evaluateAutoShipEligibility({
               projectSlug: params.project.slug,
               packageKey: params.pkg.key,
@@ -1256,7 +1276,9 @@ export class ShipQueueDaemon {
               premergeVerdict: params.premergeVerdict,
               headCommitSha,
               stageVerifiedSha: stageRes.stageVerifiedSha,
-              approvedProtectedCommitSha: params.approvedProtectedCommitSha,
+              approvedProtectedCommitSha: effectiveApprovedProtectedSha,
+              approvedDataMigration: Boolean(params.approvedDataMigration),
+              isSafeReviewedDataBackfill: Boolean(stageMigAnalysis.isSafeReviewedDataBackfill),
               destructiveGate: params.pkg.destructive_gate,
               hasContractMigration: stageRes.brief.hasContractMigration,
               migrationFiles: stageRes.brief.migrationFiles,
@@ -1463,6 +1485,7 @@ export class ShipQueueDaemon {
         worktreePath,
         checkpoints: claimed.checkpoints,
         approvedProtectedCommitSha: claimed.approved_protected_commit_sha,
+        approvedDataMigration: Boolean(claimed.approved_data_migration),
         ownerApprovedExpandMigrations: Boolean(claimed.owner_approved_expand_migrations),
         buildSemaphore: this.buildSemaphore,
         agentHomeBaseDir: this.config.runner.agent_home,
@@ -1901,6 +1924,7 @@ export class ShipQueueDaemon {
           premergeVerdict: claimRes.run.premerge_verdict_json,
           checkpoints: claimRes.checkpoints,
           approvedProtectedCommitSha: claimRes.approved_protected_commit_sha,
+          approvedDataMigration: Boolean(claimRes.approved_data_migration),
           projectAutoShipPolicy: claimRes.project_auto_ship_policy ?? null
         },
         signal
@@ -1931,6 +1955,7 @@ export class ShipQueueDaemon {
             premergeVerdict: readyRun.premerge_verdict_json,
             checkpoints: claimRes.checkpoints,
             approvedProtectedCommitSha: claimRes.approved_protected_commit_sha,
+            approvedDataMigration: Boolean(claimRes.approved_data_migration),
             projectAutoShipPolicy: claimRes.project_auto_ship_policy ?? null
           },
           signal

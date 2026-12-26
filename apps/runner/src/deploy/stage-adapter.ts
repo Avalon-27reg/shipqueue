@@ -392,6 +392,8 @@ export interface AutoShipEligibilityInput {
   headCommitSha: string;
   stageVerifiedSha: string;
   approvedProtectedCommitSha?: string | null;
+  approvedDataMigration?: boolean;
+  isSafeReviewedDataBackfill?: boolean;
   destructiveGate: boolean;
   hasContractMigration: boolean;
   migrationFiles?: readonly string[];
@@ -428,7 +430,10 @@ export function evaluateAutoShipEligibility(
   if (input.destructiveGate) {
     return { eligible: false, reason: "destructive_gate is enabled", policyMode: policy.mode };
   }
-  if (input.hasContractMigration) {
+  if (
+    input.hasContractMigration &&
+    !(input.approvedDataMigration === true && input.isSafeReviewedDataBackfill === true)
+  ) {
     return {
       eligible: false,
       reason: "contract SQL migrations require manual owner review",
