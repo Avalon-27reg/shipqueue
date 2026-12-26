@@ -2,6 +2,7 @@
 
 You are running in **read-only audit mode** on a shared clone with no `origin` remote.
 Do **NOT** modify, create, or delete any file in the repository (`git status --porcelain` MUST remain empty).
+**IMPORTANT SANDBOX NOTE:** Shell/terminal command execution (`bash`, `sh`, `run_command`, `git`, `rg`, `find`) is strictly disabled by sandbox security policy and attempting any shell command will immediately abort your turn! Use **ONLY** your built-in read-only file/search tools (`Read`/`read_file`, `Glob`, `Grep`). If a file referenced by a prerequisite package does not exist yet in the repository, set `"status": "blocked"` and state which prerequisite package/file is missing in `open_questions`.
 
 ## Task
 

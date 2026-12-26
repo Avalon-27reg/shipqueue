@@ -2010,6 +2010,7 @@ export class HarnessRunner {
             const boundedRevDiff = formatBoundedDiffForPrompt(diffText, revDiffFiles);
             const revReviewPrompt = [
               `Review revision #${revisionNo}. Output strict JSON ONLY with no extra keys: {"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...","findings":[]}.`,
+              "IMPORTANT SANDBOX NOTE: Shell/terminal command execution is strictly disabled in this read-only review sandbox and attempting a shell command will abort your turn. Use ONLY built-in read-only file/search tools (Read/Glob/Grep).",
               ownerDecisionsContext,
               `Diff:\n${this.redactor.redactString(boundedRevDiff)}`
             ]
@@ -2243,6 +2244,7 @@ export class HarnessRunner {
                 const boundedPhaseDiff = formatBoundedDiffForPrompt(diffText, phaseDiffFiles);
                 const phaseReviewPrompt = [
                   `Independently review phase "${phase.title}". Output strict JSON ONLY with no extra keys: {"verdict":"APPROVED"|"CHANGES_REQUESTED","summary":"...","findings":[]}.`,
+                  "IMPORTANT SANDBOX NOTE: Shell/terminal command execution is strictly disabled in this read-only review sandbox and attempting a shell command will abort your turn. Use ONLY built-in read-only file/search tools (Read/Glob/Grep).",
                   ownerDecisionsContext,
                   `Diff:\n${this.redactor.redactString(boundedPhaseDiff)}`
                 ]
