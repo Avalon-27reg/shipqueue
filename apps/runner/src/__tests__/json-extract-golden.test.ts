@@ -283,4 +283,44 @@ describe("Golden corpus: json-extract verdict extraction and NDJSON parsers", ()
     expect(extractedAudit).toHaveProperty("plan_sha256", "deadbeef");
     expect(auditReportSchema.safeParse(extractedAudit).success).toBe(false);
   });
+
+  it("10. parseOpenCodeNdjson counts cache.read in inputTokens and reasoning in outputTokens across multi-turn agent loops", () => {
+    const ndjson = [
+      JSON.stringify({
+        type: "step_finish",
+        part: {
+          reason: "tool-calls",
+          tokens: {
+            input: 2500,
+            output: 400,
+            reasoning: 12000,
+            cache: { read: 180000, write: 0 }
+          }
+        }
+      }),
+      JSON.stringify({
+        type: "text",
+        part: {
+          type: "text",
+          text: '{"verdict":"APPROVED","summary":"Checked all callers","findings":[]}'
+        }
+      }),
+      JSON.stringify({
+        type: "step_finish",
+        part: {
+          reason: "stop",
+          tokens: {
+            input: 1500,
+            output: 600,
+            reasoning: 8000,
+            cache: { read: 195000, write: 0 }
+          }
+        }
+      })
+    ].join("\n");
+
+    const parsed = parseOpenCodeNdjson(ndjson);
+    expect(parsed.inputTokens).toBe(2500 + 180000 + 1500 + 195000);
+    expect(parsed.outputTokens).toBe(400 + 12000 + 600 + 8000);
+  });
 });

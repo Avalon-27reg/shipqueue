@@ -284,14 +284,20 @@ export function parseOpenCodeNdjson(rawStdout: string): ParsedAgentStreamOutput 
     ];
     for (const src of tokenSources) {
       if (!src) continue;
+      const cacheObj = isPlainObject(src.cache) ? src.cache : null;
+      const cacheRead =
+        (cacheObj ? toFiniteNumber(cacheObj.read) : undefined) ??
+        toFiniteNumber(src.cache_read_input_tokens);
+      const reasoning =
+        toFiniteNumber(src.reasoning) ?? toFiniteNumber(src.reasoning_tokens);
       const inp = toFiniteNumber(src.input) ?? toFiniteNumber(src.input_tokens);
       const out = toFiniteNumber(src.output) ?? toFiniteNumber(src.output_tokens);
-      if (inp !== undefined) {
-        inputTokens += inp;
+      if (inp !== undefined || cacheRead !== undefined) {
+        inputTokens += (inp ?? 0) + (cacheRead ?? 0);
         hasInputTokens = true;
       }
-      if (out !== undefined) {
-        outputTokens += out;
+      if (out !== undefined || reasoning !== undefined) {
+        outputTokens += (out ?? 0) + (reasoning ?? 0);
         hasOutputTokens = true;
       }
     }

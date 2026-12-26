@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { canTransition } from "@shipqueue/contracts";
 import { parseOpenPhases } from "../engine/phase-parser.js";
 import { HeartbeatController } from "../engine/heartbeat.js";
+import { PoolSemaphore } from "../engine/pool-semaphore.js";
+import { normalizeProviderPools } from "../config.js";
 import { runInSandbox } from "../security/sandbox.js";
 import { HarnessRunner } from "../engine/harness.js";
 import { runCli } from "../cli.js";
@@ -675,5 +677,67 @@ describe("Harness engine, CLI, heartbeat, crash recovery, and git edge cases", (
     await expect(fs.stat(wtPath)).rejects.toThrow();
     const casStat = await fs.stat(casExecPath);
     expect(casStat.mode & 0o777).toBe(0o755);
+  });
+
+  it("17. excludes poolSemaphore queue-wait duration from BUDGET_MAX_PHASE_MINUTES and BUDGET_MAX_RUN_MINUTES", async () => {
+    const repo = await createTempGitRepoWithPlan({
+      planMarkdown: "# Plan\n\n## Фаза 1. Semaphore wait budget - `[ ]`\n"
+    });
+    tempDirs.push(repo.rootDir);
+
+    const api = createInMemoryRunnerApi({
+      projectSlug: "acme-app",
+      planPath: repo.planRelPath
+    });
+    const cfg = repo.makeRunnerConfig("acme-app", {
+      // 0.015 min = 900ms active phase budget, 0.025 min = 1500ms active run budget;
+      // we hold the semaphore for 1700ms (> both budgets) while idle so without exclusion both budgets trip
+      budget_cap: { max_phase_minutes: 0.015, max_run_minutes: 0.025, max_tokens: 100_000 },
+      phase_verify_cmds: [],
+      verify_cmds: []
+    });
+    const pools = normalizeProviderPools(cfg);
+    const execPoolId = pools.find((p) => p.roles.includes("implement"))!.id;
+    const poolSemaphore = new PoolSemaphore(pools);
+
+    const adapters = repo.makeMockAdapters({ planPath: repo.planRelPath });
+    const origClaude = adapters.get("mock-claude")!;
+    let reviewCalls = 0;
+    adapters.set("mock-claude", {
+      ...origClaude,
+      async run(input) {
+        if (input.role === "review") {
+          reviewCalls += 1;
+          if (reviewCalls === 1) {
+            return {
+              stdout: JSON.stringify({
+                verdict: "CHANGES_REQUESTED",
+                summary: "Add edge case guard",
+                findings: ["guard null"]
+              }),
+              stderr: "",
+              exitCode: 0,
+              durationMs: 1
+            };
+          }
+        }
+        return origClaude.run(input);
+      }
+    });
+
+    // Hold the implement pool permit externally for 1700ms (> 1500ms run budget) before releasing
+    const releasePermit = await poolSemaphore.acquire(execPoolId, undefined, 1);
+    setTimeout(() => releasePermit(), 1700);
+
+    const harness = new HarnessRunner({
+      apiClient: api.client,
+      config: cfg,
+      adapters,
+      poolSemaphore
+    });
+    const res = await harness.runOnce();
+    // 2 phase review attempts + 1 premerge review = 3 review invocations, proving neither phase nor run budget tripped
+    expect(reviewCalls).toBe(3);
+    expect(res.status).toBe("READY_FOR_STAGING");
   });
 });

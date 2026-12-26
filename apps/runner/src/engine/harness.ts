@@ -530,17 +530,58 @@ export class HarnessRunner {
     });
 
     const runStartedAt = Date.now();
+    let totalSemaphoreWaitMs = 0;
+    const markBudgetStart = () => ({
+      startedAt: Date.now(),
+      waitMsAtStart: totalSemaphoreWaitMs
+    });
+    const runWithPoolPermit = async <T>(
+      poolId: string,
+      fn: () => Promise<T>,
+      signal?: AbortSignal,
+      limitOverride?: number
+    ): Promise<T> => {
+      const waitStart = Date.now();
+      const release = await this.poolSemaphore.acquire(poolId, signal, limitOverride);
+      totalSemaphoreWaitMs += Math.max(0, Date.now() - waitStart);
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    };
+    const runWithBuildPermit = async <T>(
+      fn: () => Promise<T>,
+      signal?: AbortSignal
+    ): Promise<T> => {
+      const waitStart = Date.now();
+      const release = await this.buildSemaphore.acquire(signal);
+      totalSemaphoreWaitMs += Math.max(0, Date.now() - waitStart);
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    };
     let totalTokens = 0;
     const trackTokens = (inputTokens?: number, outputTokens?: number) => {
       totalTokens += (inputTokens ?? 0) + (outputTokens ?? 0);
     };
-    const isBudgetExceeded = (phaseStartedAt?: number): string | null => {
-      const elapsedRunMin = (Date.now() - runStartedAt) / 60_000;
+    const isBudgetExceeded = (
+      phaseMark?: { startedAt: number; waitMsAtStart: number }
+    ): string | null => {
+      const elapsedRunMin =
+        Math.max(0, Date.now() - runStartedAt - totalSemaphoreWaitMs) / 60_000;
       if (elapsedRunMin > projectCfg.budget_cap.max_run_minutes) {
         return `BUDGET_MAX_RUN_MINUTES: ${elapsedRunMin.toFixed(1)} > ${projectCfg.budget_cap.max_run_minutes}`;
       }
-      if (phaseStartedAt !== undefined) {
-        const elapsedPhaseMin = (Date.now() - phaseStartedAt) / 60_000;
+      if (phaseMark !== undefined) {
+        const phaseSemaphoreWaitMs = Math.max(
+          0,
+          totalSemaphoreWaitMs - phaseMark.waitMsAtStart
+        );
+        const elapsedPhaseMin =
+          Math.max(0, Date.now() - phaseMark.startedAt - phaseSemaphoreWaitMs) / 60_000;
         if (elapsedPhaseMin > projectCfg.budget_cap.max_phase_minutes) {
           return `BUDGET_MAX_PHASE_MINUTES: ${elapsedPhaseMin.toFixed(1)} > ${projectCfg.budget_cap.max_phase_minutes}`;
         }
@@ -792,7 +833,7 @@ export class HarnessRunner {
         const candidate = sel.candidate;
         const adapter = this.resolveAdapterForPool(candidate.pool);
         const headBefore = await getHeadSha(cwd);
-        const out = await this.poolSemaphore.withPermit(
+        const out = await runWithPoolPermit(
           candidate.pool.id,
           () =>
             adapter.run({
@@ -943,32 +984,39 @@ export class HarnessRunner {
 
           const reviewAbort = new AbortController();
           const combinedSignal = AbortSignal.any([heartbeat.signal, reviewAbort.signal]);
+          const batchWaitMs: number[] = [];
 
           const settled = await Promise.allSettled(
             candidates.map(async (candidate, idx) => {
               const cloneDir = cloneDirs[idx]!;
               const adapter = this.resolveAdapterForPool(candidate.pool);
               try {
-                const out = await this.poolSemaphore.withPermit(
+                const waitStart = Date.now();
+                const release = await this.poolSemaphore.acquire(
                   candidate.pool.id,
-                  () =>
-                    adapter.run({
-                      role: "review",
-                      model: candidate.model,
-                      familyOverride: candidate.family,
-                      cwd: cloneDir,
-                      prompt: params.prompt,
-                      readOnly: true,
-                      readOnlyConfigPath: candidate.pool.read_only_config_path,
-                      signal: combinedSignal,
-                      agentHomeBaseDir: this.config.runner.agent_home,
-                      sandboxUser: this.config.runner.sandbox_user,
-                      extraEnv: this.getPoolEnv(candidate.pool),
-                      onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
-                    }),
                   combinedSignal,
                   candidate.pool.max_concurrency
                 );
+                batchWaitMs.push(Math.max(0, Date.now() - waitStart));
+                let out: AgentInvocationResult;
+                try {
+                  out = await adapter.run({
+                    role: "review",
+                    model: candidate.model,
+                    familyOverride: candidate.family,
+                    cwd: cloneDir,
+                    prompt: params.prompt,
+                    readOnly: true,
+                    readOnlyConfigPath: candidate.pool.read_only_config_path,
+                    signal: combinedSignal,
+                    agentHomeBaseDir: this.config.runner.agent_home,
+                    sandboxUser: this.config.runner.sandbox_user,
+                    extraEnv: this.getPoolEnv(candidate.pool),
+                    onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
+                  });
+                } finally {
+                  release();
+                }
                 return { candidate, out, cloneDir };
               } catch (err) {
                 reviewAbort.abort(err);
@@ -976,6 +1024,9 @@ export class HarnessRunner {
               }
             })
           );
+          if (batchWaitMs.length > 0) {
+            totalSemaphoreWaitMs += Math.min(...batchWaitMs);
+          }
           heartbeat.setActivePgid(null);
 
           // All sibling processes have settled BEFORE finally deletes clones
@@ -1124,7 +1175,7 @@ export class HarnessRunner {
             auditorCandidate = auditSel.candidate;
             const auditor = this.resolveAdapterForPool(auditorCandidate.pool);
             const activeAuditor = auditorCandidate;
-            const out = await this.poolSemaphore.withPermit(
+            const out = await runWithPoolPermit(
               activeAuditor.pool.id,
               () =>
                 auditor.run({
@@ -1359,7 +1410,7 @@ export class HarnessRunner {
 
       const setupCmds = projectCfg.worktree_setup_cmds ?? [];
       if (setupCmds.length > 0) {
-        const setupError = await this.buildSemaphore.withPermit(async () => {
+        const setupError = await runWithBuildPermit(async () => {
           for (let idx = 0; idx < setupCmds.length; idx += 1) {
             const setupCmd = setupCmds[idx]!;
             const setupRes = await runInSandbox({
@@ -1391,7 +1442,7 @@ export class HarnessRunner {
         | { ok: false; cmd: string; cmdIndex: number; exitCode: number | null; output: string }
       > => {
         if (cmds.length === 0) return { ok: true };
-        return this.buildSemaphore.withPermit(async () => {
+        return runWithBuildPermit(async () => {
           for (let idx = 0; idx < cmds.length; idx += 1) {
             const cmd = cmds[idx]!;
             const res = await runInSandbox({
@@ -1526,7 +1577,7 @@ export class HarnessRunner {
       > => {
         const preSyncBaseTrunkSha = baseTrunkSha;
         const preSyncHeadSha = await getHeadSha(worktreePath!);
-        const conflictStart = Date.now();
+        const conflictStart = markBudgetStart();
         const verifyCmdsForConflict =
           projectCfg.phase_verify_cmds.length > 0
             ? projectCfg.phase_verify_cmds
@@ -1834,7 +1885,7 @@ export class HarnessRunner {
             };
           }
 
-          const phaseStart = Date.now();
+          const phaseStart = markBudgetStart();
           const revStartHeadSha = await getHeadSha(worktreePath);
           const revStartBaseTrunkSha = baseTrunkSha;
           const isAutoHealRevision = claimed.revision_draft.some(
@@ -2036,7 +2087,7 @@ export class HarnessRunner {
             }
           } else {
             for (const phase of openPhases) {
-              const phaseStart = Date.now();
+              const phaseStart = markBudgetStart();
               const phaseStartHeadSha = await getHeadSha(worktreePath);
               const phaseStartBaseTrunkSha = baseTrunkSha;
               let lastErrorSig: string | null = null;
@@ -2246,7 +2297,12 @@ export class HarnessRunner {
                   executor_model: lastExecutorModel,
                   reviewer_model: lastReviewerModels.join(", ") || null,
                   commit_sha: headCommitSha,
-                  duration_ms: Date.now() - phaseStart,
+                  duration_ms: Math.max(
+                    0,
+                    Date.now() -
+                      phaseStart.startedAt -
+                      Math.max(0, totalSemaphoreWaitMs - phaseStart.waitMsAtStart)
+                  ),
                   input_tokens: phaseInputTokens,
                   output_tokens: phaseOutputTokens
                 },
@@ -2305,7 +2361,7 @@ export class HarnessRunner {
           );
         }
 
-        const verifyStart = Date.now();
+        const verifyStart = markBudgetStart();
         let lastErrorSig: string | null = null;
         let lastFailedStepLabel: string | null = null;
         let verifyAllPassed = false;
@@ -2335,7 +2391,7 @@ export class HarnessRunner {
           } | null = null;
           const passedCmdRecords: string[] = [];
           if (projectCfg.verify_cmds.length > 0) {
-            failedCmd = await this.buildSemaphore.withPermit(async () => {
+            failedCmd = await runWithBuildPermit(async () => {
               for (let idx = 0; idx < projectCfg.verify_cmds.length; idx += 1) {
                 const cmd = projectCfg.verify_cmds[idx]!;
                 this.onVerifyCommandStart?.(cmd);
