@@ -56,7 +56,9 @@ export const importPackageItemSchema = z
     priority_score: z.number().int().default(0),
     depends_on: z.array(z.string().trim().min(1)).default([]),
     external_gates: z.array(importExternalGateItemSchema).default([]),
-    destructive_gate: z.boolean().default(false)
+    destructive_gate: z.boolean().default(false),
+    public_title: z.string().trim().min(1).max(160).optional(),
+    public_summary: z.string().trim().max(1000).optional()
   })
   .strict();
 

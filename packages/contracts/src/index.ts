@@ -8,3 +8,8 @@ export * from "./auto-ship-policy.js";
 export * from "./dto.js";
 export * from "./secret-redactor.js";
 export * from "./self-improve-allowlist.js";
+export * from "./phase-parser.js";
+export * from "./portal-schema.js";
+export * from "./pii-guard.js";
+export * from "./image-sanitize.js";
+export * from "./portal-bridge-token.js";

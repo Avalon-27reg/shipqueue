@@ -1,4 +1,5 @@
 import {
+  type AnyPgColumn,
   bigint,
   bigserial,
   boolean,
@@ -19,7 +20,16 @@ import {
 import { sql } from "drizzle-orm";
 import type {
   PackageRunStatus,
+  PortalAccessMode,
+  PortalAttachmentMime,
+  PortalItemKind,
+  PortalItemSeverity,
+  PortalItemVisibility,
+  PortalModerationStatus,
+  PortalNotificationStatus,
+  PortalNotificationTargetKind,
   PremergeVerdict,
+  ProjectQueueMode,
   RunArtifactKind,
   SystemIncidentCategory,
   SystemIncidentStatus
@@ -39,15 +49,33 @@ const STATUS_CHECK_SQL = sql`status IN (
   'DEPLOY_UNKNOWN','BLOCKED','FAILED','CANCELLED','WAITING_QUOTA','WAITING_SCOPE'
 )`;
 
-export const projects = pgTable("projects", {
-  id: uuid("id").defaultRandom().primaryKey(),
-  slug: text("slug").notNull().unique(),
-  name: text("name").notNull(),
-  stageUrlTemplate: text("stage_url_template"),
-  activeStagingRunId: uuid("active_staging_run_id"),
-  lastEventSeq: bigint("last_event_seq", { mode: "number" }).notNull().default(0),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
-});
+export const projects = pgTable(
+  "projects",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    slug: text("slug").notNull().unique(),
+    name: text("name").notNull(),
+    stageUrlTemplate: text("stage_url_template"),
+    activeStagingRunId: uuid("active_staging_run_id"),
+    lastEventSeq: bigint("last_event_seq", { mode: "number" }).notNull().default(0),
+    queueMode: text("queue_mode").$type<ProjectQueueMode>().notNull().default("runner"),
+    portalAccessMode: text("portal_access_mode")
+      .$type<PortalAccessMode>()
+      .notNull()
+      .default("disabled"),
+    portalTeamCodeHash: text("portal_team_code_hash"),
+    portalAutoPublishCards: boolean("portal_auto_publish_cards").notNull().default(false),
+    portalTagline: text("portal_tagline"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  () => [
+    check("projects_queue_mode_check", sql`queue_mode IN ('runner', 'manual')`),
+    check(
+      "projects_portal_access_mode_check",
+      sql`portal_access_mode IN ('disabled', 'public', 'team_bridge')`
+    )
+  ]
+);
 
 export const packages = pgTable(
   "packages",
@@ -62,6 +90,12 @@ export const packages = pgTable(
     planPath: text("plan_path").notNull(),
     auditPath: text("audit_path"),
     inlinePlanMd: text("inline_plan_md"),
+    draftPublicTitle: text("draft_public_title"),
+    draftPublicSummary: text("draft_public_summary"),
+    publishedPublicTitle: text("published_public_title"),
+    publishedPublicSummary: text("published_public_summary"),
+    publishedAt: timestamp("published_at", { withTimezone: true }),
+    shippedAt: timestamp("shipped_at", { withTimezone: true }),
     status: text("status").$type<PackageRunStatus>().notNull().default("DRAFT"),
     priorityScore: integer("priority_score").notNull().default(0),
     destructiveGate: boolean("destructive_gate").notNull().default(false),
@@ -373,6 +407,206 @@ export const systemState = pgTable("system_state", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
 });
 
+export const portalItemCounters = pgTable("portal_item_counters", {
+  projectId: uuid("project_id")
+    .primaryKey()
+    .references(() => projects.id, { onDelete: "cascade" }),
+  lastNo: integer("last_no").notNull().default(0)
+});
+
+export const projectPortalSecrets = pgTable("project_portal_secrets", {
+  projectId: uuid("project_id")
+    .primaryKey()
+    .references(() => projects.id, { onDelete: "cascade" }),
+  bridgeSecret: text("bridge_secret").notNull(),
+  rotatedAt: timestamp("rotated_at", { withTimezone: true }).notNull().defaultNow()
+});
+
+export const portalConsumedTickets = pgTable(
+  "portal_consumed_tickets",
+  {
+    jtiHash: text("jti_hash").primaryKey(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull()
+  },
+  (table) => [index("portal_consumed_tickets_expires_at_idx").on(table.expiresAt)]
+);
+
+export const portalRateBuckets = pgTable(
+  "portal_rate_buckets",
+  {
+    bucketKey: text("bucket_key").primaryKey(),
+    hits: integer("hits").notNull().default(0),
+    bytesTotal: bigint("bytes_total", { mode: "number" }).notNull().default(0),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull()
+  },
+  (table) => [index("portal_rate_buckets_expires_at_idx").on(table.expiresAt)]
+);
+
+export const portalItems = pgTable(
+  "portal_items",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    publicNumber: integer("public_number").notNull(),
+    kind: text("kind").$type<PortalItemKind>().notNull(),
+    title: text("title").notNull(),
+    body: text("body").notNull(),
+    sourceScreen: text("source_screen"),
+    sourceVersion: text("source_version"),
+    severity: text("severity").$type<PortalItemSeverity | null>(),
+    visibility: text("visibility").$type<PortalItemVisibility>().notNull(),
+    moderationStatus: text("moderation_status").$type<PortalModerationStatus>().notNull(),
+    decisionNote: text("decision_note"),
+    duplicateOfItemId: uuid("duplicate_of_item_id").references(
+      (): AnyPgColumn => portalItems.id,
+      { onDelete: "set null" }
+    ),
+    linkedPackageId: uuid("linked_package_id").references(() => packages.id, {
+      onDelete: "set null"
+    }),
+    authorVoterHash: text("author_voter_hash").notNull(),
+    authorDisplayLabel: text("author_display_label"),
+    votesCount: integer("votes_count").notNull().default(1),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    unique("portal_items_project_id_public_number_key").on(table.projectId, table.publicNumber),
+    index("portal_items_project_kind_status_votes_idx").on(
+      table.projectId,
+      table.kind,
+      table.moderationStatus,
+      sql`${table.votesCount} DESC`,
+      sql`${table.id} DESC`
+    ),
+    index("portal_items_project_kind_status_created_idx").on(
+      table.projectId,
+      table.kind,
+      table.moderationStatus,
+      sql`${table.createdAt} DESC`,
+      sql`${table.id} DESC`
+    ),
+    index("portal_items_project_author_created_idx").on(
+      table.projectId,
+      table.authorVoterHash,
+      sql`${table.createdAt} DESC`,
+      sql`${table.id} DESC`
+    ),
+    index("portal_items_linked_package_idx")
+      .on(table.linkedPackageId)
+      .where(sql`linked_package_id IS NOT NULL`),
+    index("portal_items_duplicate_of_idx")
+      .on(table.duplicateOfItemId)
+      .where(sql`duplicate_of_item_id IS NOT NULL`),
+    check("portal_items_kind_check", sql`kind IN ('idea', 'bug')`),
+    check("portal_items_title_len_check", sql`char_length(title) <= 160`),
+    check("portal_items_body_len_check", sql`char_length(body) <= 4000`),
+    check(
+      "portal_items_severity_check",
+      sql`severity IS NULL OR severity IN ('blocker', 'normal', 'minor')`
+    ),
+    check("portal_items_visibility_check", sql`visibility IN ('public', 'owner_only')`),
+    check(
+      "portal_items_moderation_status_check",
+      sql`moderation_status IN ('pending_triage', 'approved_public', 'owner_only_accepted', 'linked_to_queue', 'shipped', 'duplicate', 'declined')`
+    ),
+    check(
+      "portal_items_no_self_duplicate_check",
+      sql`duplicate_of_item_id IS NULL OR duplicate_of_item_id <> id`
+    ),
+    check(
+      "portal_items_decline_note_check",
+      sql`moderation_status <> 'declined' OR char_length(btrim(coalesce(decision_note, ''))) >= 10`
+    )
+  ]
+);
+
+export const portalVotes = pgTable(
+  "portal_votes",
+  {
+    itemId: uuid("item_id")
+      .notNull()
+      .references(() => portalItems.id, { onDelete: "cascade" }),
+    voterHash: text("voter_hash").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [primaryKey({ columns: [table.itemId, table.voterHash] })]
+);
+
+export const portalAttachments = pgTable(
+  "portal_attachments",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    itemId: uuid("item_id")
+      .notNull()
+      .references(() => portalItems.id, { onDelete: "cascade" }),
+    mimeType: text("mime_type").$type<PortalAttachmentMime>().notNull(),
+    sizeBytes: integer("size_bytes").notNull(),
+    sha256: text("sha256").notNull(),
+    contentBytes: bytea("content_bytes").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+  },
+  (table) => [
+    index("portal_attachments_item_id_idx").on(table.itemId),
+    check(
+      "portal_attachments_mime_type_check",
+      sql`mime_type IN ('image/png', 'image/jpeg', 'image/webp')`
+    ),
+    check("portal_attachments_size_bytes_check", sql`size_bytes > 0 AND size_bytes <= 3145728`)
+  ]
+);
+
+export const portalSubscriptions = pgTable("portal_subscriptions", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  voterHash: text("voter_hash").notNull().unique(),
+  telegramLinkTokenHash: text("telegram_link_token_hash").unique(),
+  telegramLinkTokenExpiresAt: timestamp("telegram_link_token_expires_at", {
+    withTimezone: true
+  }),
+  telegramChatId: text("telegram_chat_id"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  linkedAt: timestamp("linked_at", { withTimezone: true })
+});
+
+export const portalNotifications = pgTable(
+  "portal_notifications",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    projectId: uuid("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    itemId: uuid("item_id").references(() => portalItems.id, { onDelete: "cascade" }),
+    targetKind: text("target_kind").$type<PortalNotificationTargetKind>().notNull(),
+    targetRef: text("target_ref").notNull(),
+    eventKind: text("event_kind").notNull(),
+    messageText: text("message_text").notNull(),
+    dedupKey: text("dedup_key").notNull().unique(),
+    status: text("status").$type<PortalNotificationStatus>().notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+    lastError: text("last_error"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    sentAt: timestamp("sent_at", { withTimezone: true })
+  },
+  (table) => [
+    index("portal_notifications_dispatch_idx").on(
+      table.status,
+      table.leaseExpiresAt,
+      sql`${table.createdAt} ASC`
+    ),
+    check(
+      "portal_notifications_target_kind_check",
+      sql`target_kind IN ('owner_telegram', 'subscriber_telegram')`
+    ),
+    check(
+      "portal_notifications_status_check",
+      sql`status IN ('pending', 'sending', 'sent', 'failed')`
+    )
+  ]
+);
+
 export const schema = {
   projects,
   packages,
@@ -390,5 +624,14 @@ export const schema = {
   providerHealth,
   systemIncidents,
   selfImproveDailyQuota,
-  systemState
+  systemState,
+  portalItemCounters,
+  projectPortalSecrets,
+  portalConsumedTickets,
+  portalRateBuckets,
+  portalItems,
+  portalVotes,
+  portalAttachments,
+  portalSubscriptions,
+  portalNotifications
 };

@@ -1,5 +1,6 @@
 import type { PackageRunStatus } from "./state-machine.js";
 import type { PremergeVerdict } from "./premerge-schema.js";
+import type { PortalAccessMode, ProjectQueueMode } from "./portal-schema.js";
 import { defaultSecretRedactor } from "./secret-redactor.js";
 
 function toIsoString(value: unknown): string {
@@ -39,6 +40,10 @@ export interface PublicProjectDto {
   stage_url_template: string | null;
   active_staging_run_id: string | null;
   last_event_seq: number;
+  queue_mode?: ProjectQueueMode;
+  portal_access_mode?: PortalAccessMode;
+  portal_auto_publish_cards?: boolean;
+  portal_tagline?: string | null;
   created_at: string;
 }
 
@@ -51,6 +56,12 @@ export interface PublicPackageDto {
   plan_path: string;
   audit_path: string | null;
   inline_plan_md?: string | null;
+  draft_public_title?: string | null;
+  draft_public_summary?: string | null;
+  published_public_title?: string | null;
+  published_public_summary?: string | null;
+  published_at?: string | null;
+  shipped_at?: string | null;
   status: PackageRunStatus;
   priority_score: number;
   destructive_gate: boolean;
@@ -176,7 +187,12 @@ export interface PublicRunDto {
 export function toPublicProjectDto(row: Record<string, unknown>): PublicProjectDto {
   const stageUrl = pickField(row, "stage_url_template", "stageUrlTemplate");
   const activeRunId = pickField(row, "active_staging_run_id", "activeStagingRunId");
-  return {
+  const queueMode = pickField(row, "queue_mode", "queueMode");
+  const portalAccessMode = pickField(row, "portal_access_mode", "portalAccessMode");
+  const portalAutoPublish = pickField(row, "portal_auto_publish_cards", "portalAutoPublishCards");
+  const portalTagline = pickField(row, "portal_tagline", "portalTagline");
+
+  const dto: PublicProjectDto = {
     id: String(row.id),
     slug: String(row.slug),
     name: String(row.name),
@@ -185,13 +201,42 @@ export function toPublicProjectDto(row: Record<string, unknown>): PublicProjectD
     last_event_seq: toNumber(pickField(row, "last_event_seq", "lastEventSeq") ?? 0),
     created_at: toIsoString(pickField(row, "created_at", "createdAt"))
   };
+
+  if (queueMode !== undefined) {
+    dto.queue_mode = queueMode === "manual" ? "manual" : "runner";
+  }
+  if (portalAccessMode !== undefined) {
+    dto.portal_access_mode =
+      portalAccessMode === "public" || portalAccessMode === "team_bridge"
+        ? portalAccessMode
+        : "disabled";
+  }
+  if (portalAutoPublish !== undefined) {
+    dto.portal_auto_publish_cards = Boolean(portalAutoPublish);
+  }
+  if (portalTagline !== undefined) {
+    dto.portal_tagline = portalTagline == null ? null : String(portalTagline);
+  }
+
+  return dto;
 }
 
 export function toPublicPackageDto(row: Record<string, unknown>): PublicPackageDto {
   const outcomeSummary = pickField(row, "outcome_summary", "outcomeSummary");
   const auditPath = pickField(row, "audit_path", "auditPath");
   const inlinePlanMd = pickField(row, "inline_plan_md", "inlinePlanMd");
-  return {
+  const draftPublicTitle = pickField(row, "draft_public_title", "draftPublicTitle");
+  const draftPublicSummary = pickField(row, "draft_public_summary", "draftPublicSummary");
+  const publishedPublicTitle = pickField(row, "published_public_title", "publishedPublicTitle");
+  const publishedPublicSummary = pickField(
+    row,
+    "published_public_summary",
+    "publishedPublicSummary"
+  );
+  const publishedAt = pickField(row, "published_at", "publishedAt");
+  const shippedAt = pickField(row, "shipped_at", "shippedAt");
+
+  const dto: PublicPackageDto = {
     id: String(row.id),
     project_id: String(pickField(row, "project_id", "projectId")),
     key: String(row.key),
@@ -206,6 +251,28 @@ export function toPublicPackageDto(row: Record<string, unknown>): PublicPackageD
     created_at: toIsoString(pickField(row, "created_at", "createdAt")),
     updated_at: toIsoString(pickField(row, "updated_at", "updatedAt"))
   };
+
+  if (draftPublicTitle !== undefined) {
+    dto.draft_public_title = draftPublicTitle == null ? null : String(draftPublicTitle);
+  }
+  if (draftPublicSummary !== undefined) {
+    dto.draft_public_summary = draftPublicSummary == null ? null : String(draftPublicSummary);
+  }
+  if (publishedPublicTitle !== undefined) {
+    dto.published_public_title = publishedPublicTitle == null ? null : String(publishedPublicTitle);
+  }
+  if (publishedPublicSummary !== undefined) {
+    dto.published_public_summary =
+      publishedPublicSummary == null ? null : String(publishedPublicSummary);
+  }
+  if (publishedAt !== undefined) {
+    dto.published_at = toNullableIsoString(publishedAt);
+  }
+  if (shippedAt !== undefined) {
+    dto.shipped_at = toNullableIsoString(shippedAt);
+  }
+
+  return dto;
 }
 
 export function toPublicSystemIncidentDto(
