@@ -208,7 +208,47 @@ export class ModelRouter {
     localEligible: boolean;
     healthMap: ReadonlyMap<string, ProviderHealthState>;
     excludePoolIds?: ReadonlySet<string>;
+    currentExecutorFamilies?: ReadonlySet<string>;
   }): RoleSelectionResult {
+    const existingExecFamilies = new Set(
+      Array.from(params.currentExecutorFamilies ?? [])
+        .map((f) => f.trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const nonDisabledCloudReviewFamilies = new Set(
+      this.pools
+        .filter(
+          (p) =>
+            !p.local_fallback &&
+            p.roles.includes("review") &&
+            getPoolStatus(p, params.healthMap) !== "disabled"
+        )
+        .map((p) => resolvePoolFamily(p))
+    );
+    const nonDisabledCloudPremergeFamilies = new Set(
+      this.pools
+        .filter(
+          (p) =>
+            !p.local_fallback &&
+            p.roles.includes("premerge") &&
+            getPoolStatus(p, params.healthMap) !== "disabled"
+        )
+        .map((p) => resolvePoolFamily(p))
+    );
+
+    const wouldPreserveZarubinReviewer = (pool: ProviderPoolConfig): boolean => {
+      if (params.role !== "implement" || pool.local_fallback) return true;
+      const fam = resolvePoolFamily(pool);
+      if (existingExecFamilies.has(fam)) return true;
+      const nextExec = new Set([...existingExecFamilies, fam]);
+      const remRev = Array.from(nonDisabledCloudReviewFamilies).filter((f) => !nextExec.has(f));
+      const remPm = Array.from(nonDisabledCloudPremergeFamilies).filter((f) => !nextExec.has(f));
+      return (
+        remRev.length >= this.minIndependentReviewFamilies &&
+        remPm.length >= this.minIndependentReviewFamilies
+      );
+    };
+
     const eligible = this.pools.filter((pool) => {
       if (!pool.roles.includes(params.role)) return false;
       if (params.excludePoolIds?.has(pool.id)) return false;
@@ -230,7 +270,17 @@ export class ModelRouter {
       };
     }
 
-    for (const pool of nonDisabled) {
+    const zarubinSafe = nonDisabled.filter(wouldPreserveZarubinReviewer);
+    const candidatePools = zarubinSafe.length > 0 ? zarubinSafe : [];
+    if (candidatePools.length === 0) {
+      return {
+        kind: "blocked",
+        code: "NO_INDEPENDENT_REVIEWER",
+        reason: `Selecting another implement family beyond [${Array.from(existingExecFamilies).join(", ")}] would leave < ${this.minIndependentReviewFamilies} independent cloud review/premerge family`
+      };
+    }
+
+    for (const pool of candidatePools) {
       if (getPoolStatus(pool, params.healthMap) === "healthy") {
         const model =
           params.role === "audit"
@@ -249,10 +299,10 @@ export class ModelRouter {
       }
     }
 
-    const waitMeta = computeWaitMeta(nonDisabled, params.healthMap);
+    const waitMeta = computeWaitMeta(candidatePools, params.healthMap);
     return {
       kind: "wait_quota",
-      reason: `All ${nonDisabled.length} eligible pool(s) for ${params.role}/${params.tier} are in cooldown or exhausted`,
+      reason: `All ${candidatePools.length} eligible pool(s) for ${params.role}/${params.tier} are in cooldown or exhausted`,
       earliestResumeAt: waitMeta.earliestResumeAt,
       allCloudExhausted: waitMeta.allCloudExhausted
     };

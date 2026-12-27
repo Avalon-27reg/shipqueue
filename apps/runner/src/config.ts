@@ -75,7 +75,8 @@ export const providerPoolSchema = z
     local_fallback: z.boolean().default(false),
     probe_kind: z.enum(["agy_usage", "http_models", "none"]).default("none"),
     probe_url: z.string().url().optional(),
-    min_quota_pct: z.number().int().min(1).max(100).default(15)
+    min_quota_pct: z.number().int().min(1).max(100).default(15),
+    daily_pace_pct: z.number().min(0).max(50).optional()
   })
   .strict()
   .superRefine((pool, ctx) => {
@@ -119,7 +120,8 @@ export const routingConfigSchema = z
     preferred_review_families: z.number().int().min(1).max(4).default(2),
     min_independent_review_families: z.number().int().min(1).max(4).default(1),
     max_quota_wait_minutes: z.number().positive().default(480),
-    escalation_after_failures: z.number().int().min(1).default(2)
+    escalation_after_failures: z.number().int().min(1).default(2),
+    local_first_for_standard: z.boolean().default(false)
   })
   .strict();
 

@@ -480,7 +480,63 @@ describe("Phase 1B: parallel claim, WAITING_SCOPE, (d2) priority & trunk reset, 
     expect(wokeReaudit.run.executor_families_json).toEqual([]);
     expect(wokeReaudit.checkpoints.some((c) => c.step_key === "audit")).toBe(false);
     expect(wokeReaudit.checkpoints.some((c) => c.step_key.startsWith("phase:"))).toBe(false);
+    expect(wokeReaudit.checkpoints.some((c) => c.step_key === "re_audit_scope_hint")).toBe(true);
 
+    // Seed a 3rd overlapping WAITING_SCOPE package WS-A3 on src/shared.ts:
+    // While WS-A2 is leased in AUDITING with re_audit_scope_hint(["src/shared.ts"]),
+    // Slot 2 MUST NOT wake WS-A3 into duplicate parallel AUDITING!
+    const impA3 = await importPackagesPost(
+      makeRequest(
+        "POST",
+        "/api/cli/packages/import",
+        {
+          project_slug: projA.project.slug,
+          packages: [{ key: "WS-A3", title: "Blocked A3", plan_path: "plans/a3.md", priority_score: 40 }]
+        },
+        CLI_TOKEN
+      )
+    );
+    expect(impA3.status).toBe(200);
+    const [pkgA3] = await db
+      .select()
+      .from(packages)
+      .where(and(eq(packages.projectId, projA.project.id), eq(packages.key, "WS-A3")));
+    expect(pkgA3).toBeDefined();
+    await db
+      .update(packages)
+      .set({ status: "WAITING_SCOPE" })
+      .where(eq(packages.id, pkgA3!.id));
+    const [runA3] = await db
+      .insert(runs)
+      .values({
+        packageId: pkgA3!.id,
+        projectId: projA.project.id,
+        status: "WAITING_SCOPE",
+        attemptNo: 1,
+        revisionNo: 0,
+        baseTrunkSha: trunkSha1,
+        planSha256: "a3plan",
+        scopeFilesJson: ["src/shared.ts"]
+      })
+      .returning();
+
+    const dupReauditClaim = (await (
+      await claimPost(
+        makeRequest(
+          "POST",
+          "/api/runner/claim",
+          {
+            project_slugs: [projA.project.slug],
+            max_concurrent_runs: 2,
+            base_ref_sha_by_project: { [projA.project.slug]: trunkSha2 }
+          },
+          runnerToken
+        )
+      )
+    ).json()) as { claimed: boolean };
+    expect(dupReauditClaim.claimed).toBe(false);
+
+    await cancelRun(runA3!.id);
     await cancelRun(cA2.run.id);
 
     // Part B: blocker CANCELLED without trunk move -> (d2) wakes WAITING_SCOPE into EXECUTING BEFORE a higher-priority QUEUED package!

@@ -25,6 +25,73 @@ export interface PoolProbeOutcome {
   status: ProviderHealthState["status"];
 }
 
+const HTTP_MODELS_HEALTHY_PROBE_INTERVAL_MS = 60_000;
+const AGY_USAGE_HEALTHY_PROBE_INTERVAL_MS = 300_000;
+const HTTP_MODELS_PROBE_TIMEOUT_MS = 3_000;
+const MIN_PACE_COOLDOWN_MS = 15 * 60_000;
+
+function evaluateAgyPoolPacing(
+  pool: ProviderPoolConfig,
+  parsed: ReturnType<typeof parseAgyUsageJson>,
+  now: Date
+): { healthy: boolean; cooldownUntil: string | null } {
+  const meets5h = parsed.remaining5hPct >= pool.min_quota_pct;
+  const meetsHardWeekly = parsed.remainingWeeklyPct >= pool.min_quota_pct;
+
+  let dynamicWeeklyFloor = pool.min_quota_pct;
+  let paceUnlockIso: string | null = null;
+
+  if (
+    typeof pool.daily_pace_pct === "number" &&
+    pool.daily_pace_pct > 0 &&
+    parsed.resetWeeklyTime
+  ) {
+    const resetMs = Date.parse(parsed.resetWeeklyTime);
+    if (!Number.isNaN(resetMs) && resetMs > now.getTime()) {
+      const daysUntilReset = (resetMs - now.getTime()) / 86_400_000;
+      const futureDays = Math.max(0, daysUntilReset - 1);
+      dynamicWeeklyFloor = Math.min(
+        95,
+        Math.round(pool.min_quota_pct + futureDays * pool.daily_pace_pct)
+      );
+      if (meetsHardWeekly && parsed.remainingWeeklyPct < dynamicWeeklyFloor) {
+        const futureDaysAtUnlock =
+          (parsed.remainingWeeklyPct - pool.min_quota_pct) / pool.daily_pace_pct;
+        const rawUnlockMs = resetMs - (futureDaysAtUnlock + 1) * 86_400_000;
+        const clampedUnlockMs = Math.min(
+          resetMs,
+          Math.max(now.getTime() + MIN_PACE_COOLDOWN_MS, Math.round(rawUnlockMs))
+        );
+        paceUnlockIso = new Date(clampedUnlockMs).toISOString();
+      }
+    }
+  }
+
+  if (meets5h && parsed.remainingWeeklyPct >= dynamicWeeklyFloor) {
+    return { healthy: true, cooldownUntil: null };
+  }
+
+  const blockingCandidates: string[] = [];
+  if (!meets5h && parsed.reset5hTime) {
+    blockingCandidates.push(parsed.reset5hTime);
+  }
+  if (!meetsHardWeekly && parsed.resetWeeklyTime) {
+    blockingCandidates.push(parsed.resetWeeklyTime);
+  } else if (paceUnlockIso) {
+    blockingCandidates.push(paceUnlockIso);
+  }
+
+  let cooldownUntil: string | null = null;
+  if (blockingCandidates.length > 0) {
+    cooldownUntil =
+      blockingCandidates.sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null;
+  } else {
+    cooldownUntil = parsed.effectiveResetTime;
+  }
+
+  return { healthy: false, cooldownUntil };
+}
+
 export class QuotaManager {
   private readonly poolsById: Map<string, ProviderPoolConfig>;
   private readonly pools: readonly ProviderPoolConfig[];
@@ -246,6 +313,37 @@ export class QuotaManager {
     return next;
   }
 
+  async markTransientUnavailable(
+    pool: ProviderPoolConfig,
+    rawError: string,
+    cooldownSec = 180,
+    now: Date = new Date()
+  ): Promise<ProviderHealthState> {
+    const prev = this.healthMap.get(pool.id);
+    const failures = (prev?.consecutive_failures ?? 0) + 1;
+    const nextStatus = prev?.status === "exhausted" ? "exhausted" : "cooldown";
+    const cooldownUntil =
+      nextStatus === "cooldown"
+        ? new Date(now.getTime() + Math.max(15, cooldownSec) * 1000).toISOString()
+        : null;
+    const next: ProviderHealthState = {
+      pool_id: pool.id,
+      adapter: pool.adapter,
+      family: resolvePoolFamily(pool),
+      status: nextStatus,
+      cooldown_until: cooldownUntil,
+      remaining_5h_pct: prev?.remaining_5h_pct ?? null,
+      remaining_weekly_pct: prev?.remaining_weekly_pct ?? null,
+      consecutive_failures: failures,
+      last_error: this.redactor.redactString(rawError).slice(0, 1000),
+      last_probe_at: now.toISOString(),
+      probe_requested_at: prev?.probe_requested_at ?? null
+    };
+
+    await this.persistHealth(next);
+    return next;
+  }
+
   async probePool(
     pool: ProviderPoolConfig,
     now: Date = new Date()
@@ -277,9 +375,9 @@ export class QuotaManager {
       try {
         const stdout = await this.runAgyUsage(pool);
         const parsed = parseAgyUsageJson(stdout, pool.usage_group, pool.min_quota_pct);
-        const meetsThreshold = parsed.minPct >= pool.min_quota_pct;
+        const pacing = evaluateAgyPoolPacing(pool, parsed, now);
 
-        if (meetsThreshold) {
+        if (pacing.healthy) {
           const next: ProviderHealthState = {
             ...current,
             status: "healthy",
@@ -301,7 +399,7 @@ export class QuotaManager {
           status: nextStatus,
           cooldown_until:
             nextStatus === "cooldown"
-              ? (parsed.effectiveResetTime ?? current.cooldown_until)
+              ? (pacing.cooldownUntil ?? current.cooldown_until)
               : null,
           remaining_5h_pct: parsed.remaining5hPct,
           remaining_weekly_pct: parsed.remainingWeeklyPct,
@@ -351,7 +449,10 @@ export class QuotaManager {
         return { poolId: pool.id, recovered: false, status: current.status };
       }
       try {
-        const res = await this.fetchImpl(pool.probe_url, { method: "GET" });
+        const res = await this.fetchImpl(pool.probe_url, {
+          method: "GET",
+          signal: AbortSignal.timeout(HTTP_MODELS_PROBE_TIMEOUT_MS)
+        });
         if (res.status === 200) {
           const canRecoverNow = cooldownElapsed;
           const nextStatus = canRecoverNow ? "healthy" : current.status;
@@ -371,17 +472,31 @@ export class QuotaManager {
             status: nextStatus
           };
         }
+        const nextCooldownUntil =
+          current.status === "cooldown"
+            ? current.cooldown_until
+            : new Date(now.getTime() + HTTP_MODELS_HEALTHY_PROBE_INTERVAL_MS).toISOString();
         const next: ProviderHealthState = {
           ...current,
+          status: "cooldown",
+          cooldown_until: nextCooldownUntil,
+          consecutive_failures: current.consecutive_failures + 1,
           last_error: `HTTP ${res.status} from ${pool.probe_url}`,
           last_probe_at: now.toISOString(),
           probe_requested_at: null
         };
         await this.persistHealth(next, true);
-        return { poolId: pool.id, recovered: false, status: current.status };
+        return { poolId: pool.id, recovered: false, status: "cooldown" };
       } catch (err) {
+        const nextCooldownUntil =
+          current.status === "cooldown"
+            ? current.cooldown_until
+            : new Date(now.getTime() + HTTP_MODELS_HEALTHY_PROBE_INTERVAL_MS).toISOString();
         const next: ProviderHealthState = {
           ...current,
+          status: "cooldown",
+          cooldown_until: nextCooldownUntil,
+          consecutive_failures: current.consecutive_failures + 1,
           last_error: this.redactor.redactString(
             err instanceof Error ? err.message : String(err)
           ),
@@ -389,7 +504,7 @@ export class QuotaManager {
           probe_requested_at: null
         };
         await this.persistHealth(next, true);
-        return { poolId: pool.id, recovered: false, status: current.status };
+        return { poolId: pool.id, recovered: false, status: "cooldown" };
       }
     }
 
@@ -441,12 +556,20 @@ export class QuotaManager {
     const recoveredPoolIds: string[] = [];
     for (const pool of this.pools) {
       const health = this.healthMap.get(pool.id);
+      const lastProbeMs = health?.last_probe_at ? Date.parse(health.last_probe_at) : Number.NaN;
+      const periodicRefreshDue =
+        pool.probe_kind === "http_models"
+          ? Number.isNaN(lastProbeMs) ||
+            now.getTime() - lastProbeMs >= HTTP_MODELS_HEALTHY_PROBE_INTERVAL_MS
+          : pool.probe_kind === "agy_usage"
+            ? Number.isNaN(lastProbeMs) ||
+              now.getTime() - lastProbeMs >= AGY_USAGE_HEALTHY_PROBE_INTERVAL_MS
+            : false;
       const shouldProbe =
         !health ||
         health.status === "cooldown" ||
         health.probe_requested_at !== null ||
-        ((pool.probe_kind === "agy_usage" || pool.probe_kind === "http_models") &&
-          health.last_probe_at === null);
+        (health.status === "healthy" && periodicRefreshDue);
 
       if (shouldProbe) {
         const outcome = await this.probePool(pool, now);

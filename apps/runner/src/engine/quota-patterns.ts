@@ -27,9 +27,29 @@ const RATE_LIMIT_PATTERNS: ReadonlyArray<{ name: string; regex: RegExp }> = [
       /quota[_ -]?exceeded|exceeded\s+your\s+(?:current\s+)?quota|(?:reached|hit)\s+(?:your\s+)?quota(?:\s+limit)?|quota\s+limit\s+(?:reached|exceeded)/i
   },
   { name: "usage_limit", regex: /usage\s+limit/i },
+  {
+    name: "plan_or_window_limit",
+    regex:
+      /(?:plan|subscription|daily|weekly|monthly|session|codex)\s+(?:usage\s+)?limit\s*(?:reached|exceeded|hit)?|(?:reached|hit|exceeded)\s+(?:your\s+)?(?:plan|subscription|daily|weekly|monthly|session|codex)\s+(?:usage\s+)?limit/i
+  },
   { name: "resource_exhausted", regex: /resource[_ -]?exhausted/i },
   { name: "overloaded_error", regex: /overloaded[_ -]?error|capacity\s+exceeded/i }
 ];
+
+const PROVIDER_UNAVAILABLE_PATTERNS: readonly RegExp[] = [
+  /\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND)\b/i,
+  /\b(?:fetch\s+failed|socket\s+hang\s+up|connection\s+refused|connection\s+reset|network\s+error|stream\s+disconnected|unexpected\s+eof)\b/i,
+  /(?:^|[\s:(])(?:502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout)\b/i,
+  /\bupstream\s+connect\s+error\b/i,
+  /\b(?:authentication\s+failed|token\s+expired|not\s+logged\s+in|invalid[_ -]?api[_ -]?key|unauthorized|provideriniterror|model[_ -]?not[_ -]?found)\b/i,
+  /\bspawn\s+\S+\s+ENOENT\b/i
+];
+
+export function isProviderUnavailableError(text: string): boolean {
+  const haystack = text.trim();
+  if (!haystack) return false;
+  return PROVIDER_UNAVAILABLE_PATTERNS.some((re) => re.test(haystack));
+}
 
 function extractRetryAfterSec(text: string): number | undefined {
   const headerMatch = /retry-after\s*[:=]\s*(\d+)/i.exec(text);
@@ -39,13 +59,14 @@ function extractRetryAfterSec(text: string): number | undefined {
   }
 
   const relativeMatch =
-    /retry(?:ing)?\s+(?:after|in)\s+(\d+)\s*(s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)?\b/i.exec(
+    /(?:(?:re)?try(?:ing)?(?:\s+again)?\s+(?:after|in)|resets?\s+in)\s+(\d+)\s*(s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)?\b/i.exec(
       text
     );
   if (relativeMatch?.[1]) {
     const amount = Number(relativeMatch[1]);
     const unit = (relativeMatch[2] ?? "s").toLowerCase();
     if (Number.isFinite(amount) && amount > 0) {
+      if (unit.startsWith("d")) return amount * 86_400;
       if (unit.startsWith("h")) return amount * 3600;
       if (unit.startsWith("m")) return amount * 60;
       return amount;

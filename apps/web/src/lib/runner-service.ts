@@ -57,10 +57,12 @@ const PAUSE_ORIGIN_STEP_KEY = "pause_origin";
 const CONFLICT_AUTO_HEAL_STEP_KEY = "conflict_auto_heal";
 const SHIP_BLOCK_AUTO_HEAL_STEP_KEY = "ship_block_auto_heal";
 const SHIP_AUTO_RETRY_STEP_KEY = "ship_auto_retry";
+const RE_AUDIT_SCOPE_HINT_STEP_KEY = "re_audit_scope_hint";
 const RESERVED_SERVER_CHECKPOINT_KEYS = new Set<string>([
   "pause_origin",
   "conflict_auto_heal",
   "ship_block_auto_heal",
+  "re_audit_scope_hint",
   "destructive_ship_nonce",
   "owner_input"
 ]);
@@ -888,9 +890,43 @@ export async function claimNextRun(
 
       // Only runs actively holding a runner lease OR waiting on quota reserve scope against claims
       // (avoids mutual deadlock between unassigned runner_id IS NULL resumed runs in branches (c)/(d)/(d2))
-      const activeScopeHolders = scopeHoldingRuns.filter(
+      const rawActiveScopeHolders = scopeHoldingRuns.filter(
         (r) => r.runnerId !== null || r.status === "WAITING_QUOTA"
       );
+      const auditingWithoutScopeIds = rawActiveScopeHolders
+        .filter(
+          (r) =>
+            r.status === "AUDITING" &&
+            collectNormalizedScopePaths(r.scopeFilesJson).length === 0
+        )
+        .map((r) => r.id);
+      const reAuditHintScopeByRunId = new Map<string, string[]>();
+      if (auditingWithoutScopeIds.length > 0) {
+        const hintCps = await tx
+          .select({
+            runId: stepCheckpoints.runId,
+            payloadJson: stepCheckpoints.payloadJson
+          })
+          .from(stepCheckpoints)
+          .where(
+            and(
+              inArray(stepCheckpoints.runId, auditingWithoutScopeIds),
+              eq(stepCheckpoints.stepKey, RE_AUDIT_SCOPE_HINT_STEP_KEY)
+            )
+          );
+        for (const cp of hintCps) {
+          const hintedPaths = collectNormalizedScopePaths(
+            cp.payloadJson?.previous_scope_files
+          );
+          if (hintedPaths.length > 0) {
+            reAuditHintScopeByRunId.set(cp.runId, hintedPaths);
+          }
+        }
+      }
+      const activeScopeHolders = rawActiveScopeHolders.map((r) => {
+        const hinted = reAuditHintScopeByRunId.get(r.id);
+        return hinted ? { ...r, scopeFilesJson: hinted } : r;
+      });
 
       const hasActiveStagingRun = scopeHoldingRuns.some(
         (r) => r.status === "STAGING" && r.runnerId !== null
@@ -1394,6 +1430,10 @@ export async function claimNextRun(
             continue;
           }
 
+          const previousScopeFiles = collectNormalizedScopePaths(waitingRun.scopeFilesJson);
+          const previousBaseSha = waitingRun.baseTrunkSha;
+          const previousPlanSha256 = waitingRun.planSha256;
+
           const [reAuditRun] = await tx
             .update(runs)
             .set({
@@ -1428,6 +1468,32 @@ export async function claimNextRun(
                 sql`(${stepCheckpoints.stepKey} = 'audit' OR ${stepCheckpoints.stepKey} LIKE 'phase:%')`
               )
             );
+
+          if (previousScopeFiles.length > 0 && previousBaseSha) {
+            const hintPayload = {
+              previous_base_sha: previousBaseSha,
+              previous_plan_sha256: previousPlanSha256,
+              previous_scope_files: previousScopeFiles,
+              previous_tier: waitingRun.tier ?? "standard",
+              previous_local_eligible: Boolean(waitingRun.localEligible),
+              at: now.toISOString()
+            };
+            await tx
+              .insert(stepCheckpoints)
+              .values({
+                runId: waitingRun.id,
+                stepKey: RE_AUDIT_SCOPE_HINT_STEP_KEY,
+                commitSha: previousBaseSha,
+                payloadJson: hintPayload
+              })
+              .onConflictDoUpdate({
+                target: [stepCheckpoints.runId, stepCheckpoints.stepKey],
+                set: {
+                  commitSha: previousBaseSha,
+                  payloadJson: hintPayload
+                }
+              });
+          }
 
           await appendRunEventTx(tx, {
             runId: waitingRun.id,
@@ -2566,6 +2632,17 @@ export async function transitionRun(
     }
 
     if (run.status !== input.to_status) {
+      if (run.status === "AUDITING") {
+        await tx
+          .delete(stepCheckpoints)
+          .where(
+            and(
+              eq(stepCheckpoints.runId, run.id),
+              eq(stepCheckpoints.stepKey, RE_AUDIT_SCOPE_HINT_STEP_KEY)
+            )
+          );
+      }
+
       await tx
         .update(packages)
         .set({ status: input.to_status, updatedAt: now })

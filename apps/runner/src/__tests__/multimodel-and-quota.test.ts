@@ -1716,4 +1716,377 @@ describe("Phase 1A: provider_pools, adapters (agy + opencode), ModelRouter, Quot
     expect(wrapperCalled).toContain("invoked");
     expect(quotaManager.getHealth("deepseek-api")?.status).toBe("exhausted");
   });
+
+  it("18. QuotaManager periodic probeAll marks offline http_models in cooldown and enforces daily_pace_pct weekly glide-path", async () => {
+    const pools: ProviderPoolConfig[] = [
+      {
+        id: "local-qwen",
+        adapter: "opencode",
+        family: "qwen",
+        models_by_tier: { standard: "llama.cpp/coder" },
+        roles: ["implement"],
+        priority: 5,
+        max_concurrency: 1,
+        local_fallback: true,
+        probe_kind: "http_models",
+        probe_url: "http://127.0.0.1:8096/v1/models",
+        min_quota_pct: 15
+      },
+      {
+        id: "agy-gemini",
+        adapter: "agy",
+        family: "google",
+        usage_group: "Gemini Models",
+        models_by_tier: { standard: "gemini-4-carbon-medium", complex: "gemini-4-neon-medium" },
+        roles: ["implement", "audit", "review", "premerge"],
+        priority: 20,
+        max_concurrency: 1,
+        local_fallback: false,
+        probe_kind: "agy_usage",
+        min_quota_pct: 20,
+        daily_pace_pct: 4
+      },
+      {
+        id: "agy-claude",
+        adapter: "agy",
+        family: "anthropic",
+        usage_group: "Claude and GPT models",
+        models_by_tier: { standard: "claude-sonnet-5-5-low", complex: "claude-sonnet-5-5-medium" },
+        roles: ["implement", "audit", "review", "premerge"],
+        priority: 15,
+        max_concurrency: 1,
+        local_fallback: false,
+        probe_kind: "agy_usage",
+        min_quota_pct: 20,
+        daily_pace_pct: 4
+      }
+    ];
+
+    let localOnline = true;
+    let geminiWeeklyFrac = 0.36;
+    const claudeWeeklyFrac = 0.49;
+
+    const makeUsage = () =>
+      JSON.stringify({
+        status: "SUCCESS",
+        command: {
+          name: "usage",
+          data: {
+            groups: [
+              {
+                name: "Gemini Models",
+                buckets: [
+                  {
+                    window: "weekly",
+                    remaining_fraction: geminiWeeklyFrac,
+                    reset_time: "2026-12-31T14:00:00Z"
+                  },
+                  {
+                    window: "5h",
+                    remaining_fraction: 0.88,
+                    reset_time: "2026-12-27T07:00:00Z"
+                  }
+                ]
+              },
+              {
+                name: "Claude and GPT models",
+                buckets: [
+                  {
+                    window: "weekly",
+                    remaining_fraction: claudeWeeklyFrac,
+                    reset_time: "2026-12-31T14:00:00Z"
+                  },
+                  {
+                    window: "5h",
+                    remaining_fraction: 0.99,
+                    reset_time: "2026-12-27T07:00:00Z"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      });
+
+    const qm = new QuotaManager({
+      pools,
+      runAgyUsage: async () => makeUsage(),
+      fetchImpl: (async () => {
+        if (!localOnline) {
+          throw new Error("connect ECONNREFUSED 127.0.0.1:8096");
+        }
+        return new Response('{"data":[]}', { status: 200 });
+      }) as typeof fetch
+    });
+
+    // Initial probe at 4.5 days before weekly reset:
+    // futureDays = 3.5 -> dynamicWeeklyFloor = round(20 + 3.5 * 4) = 34%
+    // Gemini (36%) >= 34% -> healthy; Claude (49%) >= 34% -> healthy; local-qwen online -> healthy
+    const t0 = new Date("2026-12-27T02:00:00Z");
+    await qm.probeAll(t0);
+    expect(qm.getHealth("local-qwen")?.status).toBe("healthy");
+    expect(qm.getHealth("agy-gemini")?.status).toBe("healthy");
+    expect(qm.getHealth("agy-claude")?.status).toBe("healthy");
+
+    // 90s later: local-qwen goes offline -> periodic probeAll (>60s) MUST mark local-qwen as cooldown!
+    localOnline = false;
+    const t1 = new Date("2026-12-27T02:01:30Z");
+    await qm.probeAll(t1);
+    expect(qm.getHealth("local-qwen")?.status).toBe("cooldown");
+
+    // 6m later: Gemini drops to 31% (< 34% glide-path floor, though > 20% hard reserve), local-qwen comes back online
+    localOnline = true;
+    geminiWeeklyFrac = 0.31;
+    const t2 = new Date("2026-12-27T02:07:30Z");
+    const out2 = await qm.probeAll(t2);
+    expect(out2.recoveredPoolIds).toContain("local-qwen");
+    expect(qm.getHealth("local-qwen")?.status).toBe("healthy");
+    expect(qm.getHealth("agy-gemini")?.status).toBe("cooldown");
+    // Cooldown unlock is paced a few hours ahead, NOT all the way at 2026-12-31T14:00:00Z
+    const geminiUnlock = Date.parse(qm.getHealth("agy-gemini")?.cooldown_until ?? "");
+    expect(geminiUnlock).toBeGreaterThan(t2.getTime());
+    expect(geminiUnlock).toBeLessThan(Date.parse("2026-12-29T00:00:00Z"));
+    expect(qm.getHealth("agy-claude")?.status).toBe("healthy");
+  });
+
+  it("19. seamless non-blocking failover when local-qwen is unavailable AND codex hits usage limits, plus 0-token clean-scope re-audit skip", async () => {
+    const repo = await createTempGitRepoWithPlan({
+      planMarkdown: "# Plan\n\n## Фаза 1. Resilient feature - `[ ]`\n- create src/feature.ts\n"
+    });
+    tempDirs.push(repo.rootDir);
+
+    const oldTrunkSha = await getHeadSha(repo.repoDir);
+    // Advance trunk on an UNRELATED file (README.md) so scope_files ["src/feature.ts"] is untouched!
+    await fs.writeFile(path.join(repo.repoDir, "README.md"), "# Updated trunk\n");
+    await runGit(repo.repoDir, ["add", "README.md"]);
+    await runGit(repo.repoDir, [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-m",
+      "docs: unrelated trunk update"
+    ]);
+    const planBytes = await fs.readFile(path.join(repo.repoDir, repo.planRelPath));
+    const cryptoMod = await import("node:crypto");
+    const planSha = cryptoMod.createHash("sha256").update(planBytes).digest("hex");
+
+    const api = createInMemoryRunnerApi({
+      projectSlug: "acme-app",
+      planPath: repo.planRelPath
+    });
+
+    const pools: ProviderPoolConfig[] = [
+      {
+        id: "local-qwen",
+        adapter: "opencode",
+        family: "qwen",
+        models_by_tier: { standard: "llama.cpp/coder" },
+        roles: ["implement"],
+        priority: 5,
+        max_concurrency: 1,
+        local_fallback: true,
+        probe_kind: "http_models",
+        probe_url: "http://127.0.0.1:8096/v1/models",
+        min_quota_pct: 15
+      },
+      {
+        id: "codex-reserve",
+        adapter: "codex",
+        family: "openai",
+        models_by_tier: { standard: "gpt-6.1-sol", complex: "gpt-6.1-sol", review: "gpt-6.1-sol" },
+        roles: ["implement", "audit", "review", "premerge"],
+        priority: 10,
+        max_concurrency: 1,
+        local_fallback: false,
+        probe_kind: "none",
+        min_quota_pct: 15
+      },
+      {
+        id: "agy-claude",
+        adapter: "agy",
+        family: "anthropic",
+        usage_group: "Claude and GPT models",
+        models_by_tier: {
+          standard: "claude-sonnet-5-5-low",
+          complex: "claude-sonnet-5-5-medium",
+          review: "claude-sonnet-5-5-low"
+        },
+        roles: ["implement", "audit", "review", "premerge"],
+        priority: 15,
+        max_concurrency: 1,
+        local_fallback: false,
+        probe_kind: "none",
+        min_quota_pct: 20
+      },
+      {
+        id: "agy-gemini",
+        adapter: "agy",
+        family: "google",
+        usage_group: "Gemini Models",
+        models_by_tier: {
+          standard: "gemini-4-carbon-medium",
+          complex: "gemini-4-neon-medium",
+          review: "gemini-4-carbon-medium"
+        },
+        roles: ["implement", "audit", "review", "premerge"],
+        priority: 80,
+        reserve: true,
+        max_concurrency: 1,
+        local_fallback: false,
+        probe_kind: "none",
+        min_quota_pct: 20
+      }
+    ];
+
+    let auditAdapterCalls = 0;
+    const implementModelsTried: string[] = [];
+
+    const adapters = new Map<string, AgentAdapter>([
+      [
+        "opencode",
+        {
+          name: "opencode",
+          capabilities: ["implement"],
+          async run(input) {
+            implementModelsTried.push(input.model);
+            // Simulate partial broken edit before local-qwen crashes with ECONNREFUSED
+            await fs.mkdir(path.join(input.cwd, "src"), { recursive: true });
+            await fs.writeFile(path.join(input.cwd, "src/feature.ts"), "BROKEN PARTIAL QWEN EDIT");
+            return {
+              stdout: "",
+              stderr: "FetchError: connect ECONNREFUSED 127.0.0.1:8096",
+              exitCode: 1,
+              durationMs: 5,
+              model: input.model,
+              family: "qwen"
+            };
+          }
+        }
+      ],
+      [
+        "codex",
+        {
+          name: "codex",
+          capabilities: ["audit", "implement", "review"],
+          async run(input) {
+            if (input.role === "audit") auditAdapterCalls += 1;
+            if (input.role === "implement") implementModelsTried.push(input.model);
+            return {
+              stdout: "",
+              stderr: "You've hit your usage limit. Upgrade to Pro or try again in 45m.",
+              exitCode: 1,
+              durationMs: 5,
+              model: input.model,
+              family: "openai"
+            };
+          }
+        }
+      ],
+      [
+        "agy",
+        {
+          name: "agy",
+          capabilities: ["audit", "implement", "review"],
+          async run(input) {
+            if (input.role === "audit") {
+              auditAdapterCalls += 1;
+            }
+            if (input.role === "implement") {
+              implementModelsTried.push(input.model);
+              // Verify broken partial edit from crashed local-qwen was cleaned up!
+              const leftover = await fs
+                .readFile(path.join(input.cwd, "src/feature.ts"), "utf8")
+                .catch(() => null);
+              expect(leftover).toBeNull();
+              await fs.mkdir(path.join(input.cwd, "src"), { recursive: true });
+              await fs.writeFile(
+                path.join(input.cwd, "src/feature.ts"),
+                "export const resilient = true;\n"
+              );
+              return {
+                stdout: "done",
+                stderr: "",
+                exitCode: 0,
+                durationMs: 5,
+                model: input.model,
+                family: input.model.includes("claude") ? "anthropic" : "google"
+              };
+            }
+            if (input.prompt.toLowerCase().includes("premerge")) {
+              return {
+                stdout: JSON.stringify(GREEN_PREMERGE),
+                stderr: "",
+                exitCode: 0,
+                durationMs: 5,
+                model: input.model,
+                family: input.model.includes("claude") ? "anthropic" : "google"
+              };
+            }
+            return {
+              stdout: JSON.stringify({ verdict: "APPROVED", summary: "ok", findings: [] }),
+              stderr: "",
+              exitCode: 0,
+              durationMs: 5,
+              model: input.model,
+              family: input.model.includes("claude") ? "anthropic" : "google"
+            };
+          }
+        }
+      ]
+    ]);
+
+    const quotaManager = new QuotaManager({ pools });
+    const cfg: RunnerConfig = {
+      ...repo.makeRunnerConfig("acme-app"),
+      models: undefined,
+      provider_pools: pools,
+      routing: {
+        preferred_review_families: 2,
+        min_independent_review_families: 1,
+        max_quota_wait_minutes: 480,
+        escalation_after_failures: 2,
+        local_first_for_standard: true
+      }
+    };
+
+    const claimed = await api.client.claim({});
+    expect(claimed.claimed).toBe(true);
+    if (!claimed.claimed) return;
+
+    // Inject server-recorded re_audit_scope_hint from WAITING_SCOPE wake (local_eligible was false, tier standard)
+    claimed.checkpoints.push({
+      step_key: "re_audit_scope_hint",
+      commit_sha: oldTrunkSha,
+      payload_json: {
+        previous_base_sha: oldTrunkSha,
+        previous_plan_sha256: planSha,
+        previous_scope_files: ["src/feature.ts"],
+        previous_tier: "standard",
+        previous_local_eligible: false
+      }
+    });
+
+    const harness = new HarnessRunner({
+      apiClient: api.client,
+      config: cfg,
+      adapters,
+      quotaManager
+    });
+
+    const outcome = await harness.executeClaimedRun(claimed);
+    expect(outcome.status).toBe("READY_FOR_STAGING");
+    // 1. Clean-scope re-audit skipped LLM auditor completely (0 audit calls)!
+    expect(auditAdapterCalls).toBe(0);
+    // 2. local_first_for_standard tried local-qwen first -> failed over to codex -> failed over to agy-claude!
+    expect(implementModelsTried).toEqual([
+      "llama.cpp/coder",
+      "gpt-6.1-sol",
+      "claude-sonnet-5-5-low"
+    ]);
+    // 3. Both local-qwen and codex-reserve were placed into cooldown without blocking the pipeline!
+    expect(quotaManager.getHealth("local-qwen")?.status).toBe("cooldown");
+    expect(quotaManager.getHealth("codex-reserve")?.status).toBe("cooldown");
+  });
 });

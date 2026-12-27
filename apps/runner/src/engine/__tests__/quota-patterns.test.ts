@@ -1,12 +1,23 @@
 import { describe, expect, it } from "vitest";
-import { classifyQuotaError } from "../quota-patterns.js";
+import { classifyQuotaError, isProviderUnavailableError } from "../quota-patterns.js";
 
 describe("quota-patterns classifier", () => {
-  it("classifies 429 / rate limit / usage limit / quota exceeded / resource_exhausted as rate_limit", () => {
+  it("classifies 429 / rate limit / usage limit / quota exceeded / resource_exhausted / codex plan limits as rate_limit", () => {
     expect(classifyQuotaError("HTTP 429 Too Many Requests", 1).kind).toBe("rate_limit");
     expect(classifyQuotaError("Error: usage limit reached for Gemini Models", 1).kind).toBe("rate_limit");
     expect(classifyQuotaError("RESOURCE_EXHAUSTED: quota exceeded for model", 1).kind).toBe("rate_limit");
     expect(classifyQuotaError("rate_limit_exceeded: slow down", 1).kind).toBe("rate_limit");
+    expect(
+      classifyQuotaError("You've hit your usage limit. Upgrade to Pro or try again in 45m.", 1)
+    ).toMatchObject({
+      kind: "rate_limit",
+      retryAfterSec: 2700
+    });
+    expect(classifyQuotaError("Error: Plan limit reached for Codex CLI", 1).kind).toBe("rate_limit");
+    expect(classifyQuotaError("Subscription limit exceeded; resets in 2 hours", 1)).toMatchObject({
+      kind: "rate_limit",
+      retryAfterSec: 7200
+    });
   });
 
   it("extracts Retry-After seconds, relative durations, and ISO reset timestamps", () => {
@@ -35,6 +46,23 @@ describe("quota-patterns classifier", () => {
     expect(
       classifyQuotaError("APIError: Insufficient Balance (insufficient_balance_error)", 1).kind
     ).toBe("exhausted");
+  });
+
+  it("detects transient provider/local-LLM unavailability without matching normal code/test errors", () => {
+    expect(isProviderUnavailableError("FetchError: connect ECONNREFUSED 127.0.0.1:8096")).toBe(true);
+    expect(isProviderUnavailableError("TypeError: fetch failed (socket hang up)")).toBe(true);
+    expect(isProviderUnavailableError("HTTP 503 Service Unavailable from upstream")).toBe(true);
+    expect(isProviderUnavailableError("Error: 502 Bad Gateway")).toBe(true);
+    expect(isProviderUnavailableError("Error: Connection refused by llama-server")).toBe(true);
+    expect(isProviderUnavailableError("Authentication failed: token expired or not logged in")).toBe(
+      true
+    );
+
+    expect(isProviderUnavailableError("TypeError: Cannot read properties of undefined")).toBe(false);
+    expect(isProviderUnavailableError("AssertionError: expected 200 to be 404")).toBe(false);
+    expect(isProviderUnavailableError("TS2322: Type 'string' is not assignable to type 'number'")).toBe(
+      false
+    );
   });
 
   it("returns none for normal build, lint, or test failures", () => {

@@ -72,6 +72,7 @@ import {
   getHeadSha,
   getRefSha,
   getWorkingTreeChangedFiles,
+  isAncestor,
   keepFailedWorktree as preserveFailedWorktree,
   makeRunBranchAndWorktree,
   pruneExpiredFailedWorktrees,
@@ -88,7 +89,7 @@ import { countClosedPhases, markPhaseCompleted, parseOpenPhases } from "./phase-
 import { PoolSemaphore } from "./pool-semaphore.js";
 import { checkFreeDiskSpaceGb } from "./preflight.js";
 import { QuotaManager } from "./quota-manager.js";
-import { classifyQuotaError } from "./quota-patterns.js";
+import { classifyQuotaError, isProviderUnavailableError } from "./quota-patterns.js";
 
 const reviewFindingSchema = z.union([
   z.string(),
@@ -412,12 +413,14 @@ export class HarnessRunner {
     return {
       maxFixAttempts: this.config.runner.max_fix_attempts,
       runImplement: async ({ prompt }) => {
+        const triedPools = new Set<string>();
         while (true) {
           const sel = this.router.selectForRole({
             role: "implement",
             tier: "complex",
             localEligible: false,
-            healthMap: this.quotaManager.getHealthMap()
+            healthMap: this.quotaManager.getHealthMap(),
+            excludePoolIds: triedPools
           });
           if (sel.kind === "blocked") {
             return {
@@ -467,6 +470,23 @@ export class HarnessRunner {
                 await this.quotaManager.markRateLimited(candidate.pool, quotaErr, combinedErr);
               }
               continue;
+            }
+            if (candidate.pool.local_fallback || isProviderUnavailableError(combinedErr)) {
+              await this.quotaManager.markTransientUnavailable(
+                candidate.pool,
+                combinedErr,
+                candidate.pool.local_fallback ? 120 : 180
+              );
+              const nextSel = this.router.selectForRole({
+                role: "implement",
+                tier: "complex",
+                localEligible: false,
+                healthMap: this.quotaManager.getHealthMap(),
+                excludePoolIds: triedPools
+              });
+              if (nextSel.kind !== "blocked") {
+                continue;
+              }
             }
           }
 
@@ -793,6 +813,7 @@ export class HarnessRunner {
       options?: {
         tierOverride?: "standard" | "complex";
         localEligibleOverride?: boolean;
+        excludePoolIds?: ReadonlySet<string>;
         skipWipCommitOnQuota?: boolean;
         suppressHeadTracking?: boolean;
         onBeforeWaitQuota?: () => Promise<void>;
@@ -803,12 +824,15 @@ export class HarnessRunner {
     > => {
       const effectiveTier = options?.tierOverride ?? currentTier;
       const effectiveLocalEligible = options?.localEligibleOverride ?? localEligible;
+      const triedPools = new Set<string>(options?.excludePoolIds ?? []);
       while (true) {
         const sel = this.router.selectForRole({
           role: "implement",
           tier: effectiveTier,
           localEligible: effectiveLocalEligible,
-          healthMap: this.quotaManager.getHealthMap()
+          healthMap: this.quotaManager.getHealthMap(),
+          excludePoolIds: triedPools,
+          currentExecutorFamilies: executorFamilies
         });
         if (sel.kind === "blocked") {
           if (options?.onBeforeWaitQuota) {
@@ -860,9 +884,6 @@ export class HarnessRunner {
         const headAfter = await getHeadSha(cwd);
         const committedByAgent = headAfter !== headBefore;
         const hadFamilyBefore = executorFamilies.has(candidate.family);
-        if (dirty || committedByAgent || out.exitCode === 0) {
-          executorFamilies.add(candidate.family);
-        }
         if (committedByAgent && !options?.suppressHeadTracking) {
           headCommitSha = headAfter;
         }
@@ -886,6 +907,9 @@ export class HarnessRunner {
           const combinedErr = `${out.stderr}\n${out.stdout}`;
           const quotaErr = classifyQuotaError(combinedErr, out.exitCode);
           if (quotaErr.kind === "rate_limit" || quotaErr.kind === "exhausted") {
+            if (dirty || committedByAgent) {
+              executorFamilies.add(candidate.family);
+            }
             if (dirty && !options?.skipWipCommitOnQuota) {
               headCommitSha = await commitAll(
                 cwd,
@@ -914,8 +938,64 @@ export class HarnessRunner {
             );
             continue;
           }
+
+          if (candidate.pool.local_fallback || isProviderUnavailableError(combinedErr)) {
+            let wipPreserved = false;
+            if (candidate.pool.local_fallback && !committedByAgent) {
+              if (dirty) {
+                await runGit(cwd, ["checkout", "--", "."], { allowFailure: true });
+                await runGit(cwd, ["clean", "-fd"], { allowFailure: true });
+              }
+            } else {
+              if (dirty || committedByAgent) {
+                executorFamilies.add(candidate.family);
+              }
+              if (dirty && !options?.skipWipCommitOnQuota) {
+                headCommitSha = await commitAll(
+                  cwd,
+                  "wip(shipqueue): checkpoint before provider failover"
+                );
+                wipPreserved = true;
+              }
+              if (dirty || committedByAgent) {
+                await persistExecutorFamilyIfNew();
+              }
+            }
+            await this.quotaManager.markTransientUnavailable(
+              candidate.pool,
+              combinedErr,
+              candidate.pool.local_fallback ? 120 : 180
+            );
+            await this.emitEvent(
+              claimed,
+              "pool.failover",
+              `Pool ${candidate.pool.id} (${candidate.model}) unavailable/failed (exit=${String(out.exitCode)}); switching pool`,
+              "warn",
+              {
+                pool_id: candidate.pool.id,
+                model: candidate.model,
+                exit_code: out.exitCode,
+                local_fallback: candidate.pool.local_fallback,
+                wip_committed: wipPreserved
+              }
+            );
+            const nextSel = this.router.selectForRole({
+              role: "implement",
+              tier: effectiveTier,
+              localEligible: effectiveLocalEligible,
+              healthMap: this.quotaManager.getHealthMap(),
+              excludePoolIds: triedPools,
+              currentExecutorFamilies: executorFamilies
+            });
+            if (nextSel.kind !== "blocked") {
+              continue;
+            }
+          }
         }
 
+        if (dirty || committedByAgent || out.exitCode === 0) {
+          executorFamilies.add(candidate.family);
+        }
         await persistExecutorFamilyIfNew();
         return { kind: "ran", out, candidate };
       }
@@ -941,6 +1021,7 @@ export class HarnessRunner {
         string,
         { candidate: ResolvedPoolCandidate; out: AgentInvocationResult }
       >();
+      const failedPoolIds = new Set<string>();
 
       while (collectedByFamily.size < preferredFamilies) {
         const neededMin = Math.max(1, minIndependent - collectedByFamily.size);
@@ -954,7 +1035,8 @@ export class HarnessRunner {
           executorFamilies: alreadyExcluded,
           healthMap: this.quotaManager.getHealthMap(),
           preferredFamilies: remainingSlots,
-          minIndependentFamilies: neededMin
+          minIndependentFamilies: neededMin,
+          excludePoolIds: failedPoolIds
         });
         if (sel.kind === "blocked") {
           if (collectedByFamily.size >= minIndependent) {
@@ -1072,6 +1154,34 @@ export class HarnessRunner {
                 }
                 continue;
               }
+
+              if (isProviderUnavailableError(combinedErr)) {
+                await this.quotaManager.markTransientUnavailable(
+                  item.candidate.pool,
+                  combinedErr,
+                  180
+                );
+                hitQuota = true;
+                continue;
+              }
+
+              const nextExclude = new Set<string>([...failedPoolIds, item.candidate.pool.id]);
+              const altSel = this.router.selectReviewers({
+                role: params.role,
+                executorFamilies: [
+                  ...Array.from(executorFamilies),
+                  ...Array.from(collectedByFamily.keys())
+                ],
+                healthMap: this.quotaManager.getHealthMap(),
+                preferredFamilies: 1,
+                minIndependentFamilies: 1,
+                excludePoolIds: nextExclude
+              });
+              if (altSel.kind === "selected" || collectedByFamily.size >= minIndependent) {
+                hitQuota = true;
+                failedPoolIds.add(item.candidate.pool.id);
+                continue;
+              }
             }
             // Preserve valid/non-quota result for this independent family across quota retries
             collectedByFamily.set(item.candidate.family, {
@@ -1126,148 +1236,264 @@ export class HarnessRunner {
             planSha256 = crypto.createHash("sha256").update(planBytes).digest("hex");
           }
 
-          let auditNotesForPrompt = "";
-          if (
-            typeof claimed.package.audit_path === "string" &&
-            claimed.package.audit_path.trim().length > 0
-          ) {
-            const safeAuditFileInClone = await resolveSafeRepoFile(
-              auditCloneDir,
-              claimed.package.audit_path
-            );
-            const rawAuditBytes = await fs.readFile(safeAuditFileInClone, "utf8");
-            auditNotesForPrompt = this.redactor.redactString(rawAuditBytes);
-          }
-
-          const auditPromptTemplate = await loadBuiltinAuditPrompt();
-          const prompt = [
-            auditPromptTemplate,
-            workflowContext
-              ? `\n## Repository Context (.shipqueue/WORKFLOW.md)\n${this.redactor.redactString(workflowContext)}`
-              : "",
-            auditNotesForPrompt
-              ? `\n## Package Audit Notes (${claimed.package.audit_path})\n${auditNotesForPrompt}`
-              : "",
-            ownerDecisionsContext ? `\n${ownerDecisionsContext}` : "",
-            `\n## Target Plan (${claimed.package.plan_path})\n${planTextForAudit}`
-          ]
-            .filter(Boolean)
-            .join("\n");
-
-          let auditOut: AgentInvocationResult | null = null;
+          const reAuditHint = claimed.checkpoints.find(
+            (c) => c.step_key === "re_audit_scope_hint"
+          );
+          const hasOwnerInput = claimed.checkpoints.some((c) => c.step_key === "owner_input");
+          let resolvedAuditData: z.infer<typeof auditReportSchema> | null = null;
           let auditorCandidate: ResolvedPoolCandidate | null = null;
-          while (true) {
-            const auditSel = this.router.selectForRole({
-              role: "audit",
-              tier: currentTier,
-              localEligible: false,
-              healthMap: this.quotaManager.getHealthMap()
-            });
-            if (auditSel.kind === "blocked") {
-              return await blockRun(auditSel.reason);
-            }
-            if (auditSel.kind === "wait_quota") {
-              return await waitQuota(
-                auditSel.reason,
-                auditSel.earliestResumeAt,
-                auditSel.allCloudExhausted
+
+          if (reAuditHint && !hasOwnerInput && reAuditHint.payload_json) {
+            const hintPayload = reAuditHint.payload_json;
+            const prevBaseSha =
+              typeof hintPayload.previous_base_sha === "string"
+                ? hintPayload.previous_base_sha.trim()
+                : "";
+            const prevPlanSha =
+              typeof hintPayload.previous_plan_sha256 === "string"
+                ? hintPayload.previous_plan_sha256.trim()
+                : "";
+            const prevScopeFiles = Array.isArray(hintPayload.previous_scope_files)
+              ? hintPayload.previous_scope_files.filter(
+                  (f): f is string => typeof f === "string" && f.trim().length > 0
+                )
+              : [];
+            const prevTier: "standard" | "complex" =
+              hintPayload.previous_tier === "complex" ? "complex" : "standard";
+            const prevLocalEligible = Boolean(hintPayload.previous_local_eligible);
+
+            if (
+              prevBaseSha.length > 0 &&
+              prevPlanSha === planSha256 &&
+              prevScopeFiles.length > 0 &&
+              (await isAncestor(projectCfg.repo_path, prevBaseSha, auditTrunkSha))
+            ) {
+              const trunkChanged = await getDiffFilesBetween(
+                projectCfg.repo_path,
+                prevBaseSha,
+                auditTrunkSha
               );
-            }
-            auditorCandidate = auditSel.candidate;
-            const auditor = this.resolveAdapterForPool(auditorCandidate.pool);
-            const activeAuditor = auditorCandidate;
-            const out = await runWithPoolPermit(
-              activeAuditor.pool.id,
-              () =>
-                auditor.run({
-                  role: "audit",
-                  model: activeAuditor.model,
-                  familyOverride: activeAuditor.family,
-                  cwd: auditCloneDir,
-                  prompt,
-                  readOnly: true,
-                  readOnlyConfigPath: activeAuditor.pool.read_only_config_path,
-                  signal: heartbeat.signal,
-                  agentHomeBaseDir: this.config.runner.agent_home,
-                  sandboxUser: this.config.runner.sandbox_user,
-                  extraEnv: this.getPoolEnv(activeAuditor.pool),
-                  onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
-                }),
-              heartbeat.signal,
-              activeAuditor.pool.max_concurrency
-            );
-            heartbeat.setActivePgid(null);
-            trackTokens(out.inputTokens, out.outputTokens);
-
-            // Fail-closed: verify read-only clone was not modified
-            await assertCleanWorkingTree(auditCloneDir);
-
-            if (out.exitCode !== 0) {
-              const combinedErr = `${out.stderr}\n${out.stdout}`;
-              const quotaErr = classifyQuotaError(combinedErr, out.exitCode);
-              if (quotaErr.kind === "rate_limit" || quotaErr.kind === "exhausted") {
-                if (quotaErr.kind === "exhausted") {
-                  await this.quotaManager.markExhausted(auditorCandidate.pool, combinedErr);
-                } else {
-                  await this.quotaManager.markRateLimited(
-                    auditorCandidate.pool,
-                    quotaErr,
-                    combinedErr
+              const sharedMergeSet = new Set(
+                (projectCfg.shared_merge_files ?? [])
+                  .map((f) => normalizeRelPath(f).normalized)
+                  .filter(Boolean)
+              );
+              const prevScopeSet = new Set(
+                prevScopeFiles
+                  .map((f) => normalizeRelPath(f).normalized)
+                  .filter((f) => Boolean(f) && !sharedMergeSet.has(f))
+              );
+              const touchedScoped = trunkChanged.filter((f) =>
+                prevScopeSet.has(normalizeRelPath(f).normalized)
+              );
+              if (touchedScoped.length === 0) {
+                const candidateReport = auditReportSchema.safeParse({
+                  status: "ready",
+                  plan_path: claimed.package.plan_path,
+                  scope_files: prevScopeFiles,
+                  open_questions: [],
+                  tier: prevTier,
+                  local_eligible: prevLocalEligible
+                });
+                if (candidateReport.success) {
+                  resolvedAuditData = candidateReport.data;
+                  await this.emitEvent(
+                    claimed,
+                    "audit.reused_clean_scope",
+                    `Skipped LLM re-audit: trunk move (${prevBaseSha.slice(0, 12)} -> ${auditTrunkSha.slice(0, 12)}) touched 0 of ${prevScopeFiles.length} scoped file(s)`,
+                    "info",
+                    {
+                      previous_base_sha: prevBaseSha,
+                      audit_trunk_sha: auditTrunkSha,
+                      trunk_changed_count: trunkChanged.length,
+                      scope_files: prevScopeFiles
+                    }
                   );
                 }
-                continue;
               }
             }
-            auditOut = out;
-            break;
           }
 
-          if (!auditOut || auditOut.exitCode !== 0) {
-            const auditErrDetail = auditOut
-              ? this.redactor.redactString(
-                  formatCommandFailureOutput(
-                    `${auditOut.stderr}\n${auditOut.stdout}`,
-                    600
-                  )
-                )
-              : "";
-            return await blockRun(
-              `AUDIT_FAILED: exit=${auditOut?.exitCode}${auditErrDetail ? ` (${auditErrDetail})` : ""}`
-            );
-          }
+          if (!resolvedAuditData) {
+            let auditNotesForPrompt = "";
+            if (
+              typeof claimed.package.audit_path === "string" &&
+              claimed.package.audit_path.trim().length > 0
+            ) {
+              const safeAuditFileInClone = await resolveSafeRepoFile(
+                auditCloneDir,
+                claimed.package.audit_path
+              );
+              const rawAuditBytes = await fs.readFile(safeAuditFileInClone, "utf8");
+              auditNotesForPrompt = this.redactor.redactString(rawAuditBytes);
+            }
 
-          let extractedAudit: unknown;
-          try {
-            extractedAudit = extractJsonObject(auditOut.stdout, isAuditReportCandidate);
-          } catch (parseErr) {
-            const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
-            await reportSelfImproveIncident(
-              "adapter_parse",
-              `adapter_parse:audit:${computeErrorSignature("audit_parse", auditOut.exitCode, parseMsg)}`,
-              {
-                stage: "AUDITING",
-                adapter: auditorCandidate?.pool.adapter ?? "unknown",
-                error: parseMsg,
-                stdout_sample: auditOut.stdout.slice(0, 1000)
+            const auditPromptTemplate = await loadBuiltinAuditPrompt();
+            const prompt = [
+              auditPromptTemplate,
+              workflowContext
+                ? `\n## Repository Context (.shipqueue/WORKFLOW.md)\n${this.redactor.redactString(workflowContext)}`
+                : "",
+              auditNotesForPrompt
+                ? `\n## Package Audit Notes (${claimed.package.audit_path})\n${auditNotesForPrompt}`
+                : "",
+              ownerDecisionsContext ? `\n${ownerDecisionsContext}` : "",
+              `\n## Target Plan (${claimed.package.plan_path})\n${planTextForAudit}`
+            ]
+              .filter(Boolean)
+              .join("\n");
+
+            let auditOut: AgentInvocationResult | null = null;
+            const triedAuditPools = new Set<string>();
+            while (true) {
+              const auditSel = this.router.selectForRole({
+                role: "audit",
+                tier: currentTier,
+                localEligible: false,
+                healthMap: this.quotaManager.getHealthMap(),
+                excludePoolIds: triedAuditPools
+              });
+              if (auditSel.kind === "blocked") {
+                return await blockRun(auditSel.reason);
               }
-            );
-            return await blockRun(`AUDIT_PARSE_FAILED: ${parseMsg}`);
+              if (auditSel.kind === "wait_quota") {
+                return await waitQuota(
+                  auditSel.reason,
+                  auditSel.earliestResumeAt,
+                  auditSel.allCloudExhausted
+                );
+              }
+              auditorCandidate = auditSel.candidate;
+              const auditor = this.resolveAdapterForPool(auditorCandidate.pool);
+              const activeAuditor = auditorCandidate;
+              const out = await runWithPoolPermit(
+                activeAuditor.pool.id,
+                () =>
+                  auditor.run({
+                    role: "audit",
+                    model: activeAuditor.model,
+                    familyOverride: activeAuditor.family,
+                    cwd: auditCloneDir,
+                    prompt,
+                    readOnly: true,
+                    readOnlyConfigPath: activeAuditor.pool.read_only_config_path,
+                    signal: heartbeat.signal,
+                    agentHomeBaseDir: this.config.runner.agent_home,
+                    sandboxUser: this.config.runner.sandbox_user,
+                    extraEnv: this.getPoolEnv(activeAuditor.pool),
+                    onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
+                  }),
+                heartbeat.signal,
+                activeAuditor.pool.max_concurrency
+              );
+              heartbeat.setActivePgid(null);
+              trackTokens(out.inputTokens, out.outputTokens);
+
+              // Fail-closed: verify read-only clone was not modified
+              await assertCleanWorkingTree(auditCloneDir);
+
+              if (out.exitCode !== 0) {
+                const combinedErr = `${out.stderr}\n${out.stdout}`;
+                const quotaErr = classifyQuotaError(combinedErr, out.exitCode);
+                if (quotaErr.kind === "rate_limit" || quotaErr.kind === "exhausted") {
+                  if (quotaErr.kind === "exhausted") {
+                    await this.quotaManager.markExhausted(auditorCandidate.pool, combinedErr);
+                  } else {
+                    await this.quotaManager.markRateLimited(
+                      auditorCandidate.pool,
+                      quotaErr,
+                      combinedErr
+                    );
+                  }
+                  continue;
+                }
+
+                if (isProviderUnavailableError(combinedErr)) {
+                  await this.quotaManager.markTransientUnavailable(
+                    auditorCandidate.pool,
+                    combinedErr,
+                    180
+                  );
+                  const afterCooldownSel = this.router.selectForRole({
+                    role: "audit",
+                    tier: currentTier,
+                    localEligible: false,
+                    healthMap: this.quotaManager.getHealthMap(),
+                    excludePoolIds: triedAuditPools
+                  });
+                  if (afterCooldownSel.kind !== "blocked") {
+                    continue;
+                  }
+                }
+
+                const nextAuditExclude = new Set<string>([
+                  ...triedAuditPools,
+                  auditorCandidate.pool.id
+                ]);
+                const nextAuditSel = this.router.selectForRole({
+                  role: "audit",
+                  tier: currentTier,
+                  localEligible: false,
+                  healthMap: this.quotaManager.getHealthMap(),
+                  excludePoolIds: nextAuditExclude
+                });
+                if (nextAuditSel.kind === "selected") {
+                  triedAuditPools.add(auditorCandidate.pool.id);
+                  continue;
+                }
+              }
+              auditOut = out;
+              break;
+            }
+
+            if (!auditOut || auditOut.exitCode !== 0) {
+              const auditErrDetail = auditOut
+                ? this.redactor.redactString(
+                    formatCommandFailureOutput(
+                      `${auditOut.stderr}\n${auditOut.stdout}`,
+                      600
+                    )
+                  )
+                : "";
+              return await blockRun(
+                `AUDIT_FAILED: exit=${auditOut?.exitCode}${auditErrDetail ? ` (${auditErrDetail})` : ""}`
+              );
+            }
+
+            let extractedAudit: unknown;
+            try {
+              extractedAudit = extractJsonObject(auditOut.stdout, isAuditReportCandidate);
+            } catch (parseErr) {
+              const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+              await reportSelfImproveIncident(
+                "adapter_parse",
+                `adapter_parse:audit:${computeErrorSignature("audit_parse", auditOut.exitCode, parseMsg)}`,
+                {
+                  stage: "AUDITING",
+                  adapter: auditorCandidate?.pool.adapter ?? "unknown",
+                  error: parseMsg,
+                  stdout_sample: auditOut.stdout.slice(0, 1000)
+                }
+              );
+              return await blockRun(`AUDIT_PARSE_FAILED: ${parseMsg}`);
+            }
+
+            const parsedReport = auditReportSchema.safeParse(extractedAudit);
+            if (!parsedReport.success) {
+              return await blockRun(
+                `AUDIT_SCHEMA_INVALID: ${parsedReport.error.issues.map((i) => i.message).join("; ")}`
+              );
+            }
+            resolvedAuditData = parsedReport.data;
           }
 
-          const parsedReport = auditReportSchema.safeParse(extractedAudit);
-          if (!parsedReport.success) {
-            return await blockRun(
-              `AUDIT_SCHEMA_INVALID: ${parsedReport.error.issues.map((i) => i.message).join("; ")}`
-            );
-          }
-
-          if (parsedReport.data.status === "needs_owner_input") {
+          if (resolvedAuditData.status === "needs_owner_input") {
             await this.emitEvent(
               claimed,
               "audit.needs_owner_input",
               "Auditor requested owner clarification",
               "warn",
-              { open_questions: parsedReport.data.open_questions }
+              { open_questions: resolvedAuditData.open_questions }
             );
             await this.apiClient.transition({
               run_id: claimed.run.id,
@@ -1283,17 +1509,17 @@ export class HarnessRunner {
             };
           }
 
-          if (parsedReport.data.status === "blocked") {
+          if (resolvedAuditData.status === "blocked") {
             return await blockRun(
-              `AUDIT_BLOCKED: ${parsedReport.data.open_questions.join("; ") || "blocked by auditor"}`
+              `AUDIT_BLOCKED: ${resolvedAuditData.open_questions.join("; ") || "blocked by auditor"}`
             );
           }
 
-          currentTier = parsedReport.data.tier;
-          localEligible = parsedReport.data.local_eligible;
+          currentTier = resolvedAuditData.tier;
+          localEligible = resolvedAuditData.local_eligible;
           const scopeEscalation = shouldEscalateToComplex({
             diffLines: 0,
-            changedFiles: parsedReport.data.scope_files,
+            changedFiles: resolvedAuditData.scope_files,
             consecutiveTier2Failures: 0,
             escalationThreshold
           });
@@ -1306,7 +1532,7 @@ export class HarnessRunner {
             plan_sha256: planSha256,
             audit_code_sha: auditCodeSha,
             audit_trunk_sha: auditTrunkSha,
-            scope_files: parsedReport.data.scope_files,
+            scope_files: resolvedAuditData.scope_files,
             tier: currentTier,
             local_eligible: localEligible
           };
@@ -1317,7 +1543,7 @@ export class HarnessRunner {
               to_status: "EXECUTING",
               base_trunk_sha: auditTrunkSha,
               plan_sha256: planSha256,
-              scope_files_json: parsedReport.data.scope_files,
+              scope_files_json: resolvedAuditData.scope_files,
               shared_merge_files: projectCfg.shared_merge_files,
               tier: currentTier,
               local_eligible: localEligible,
@@ -1351,14 +1577,14 @@ export class HarnessRunner {
               await this.emitEvent(claimed, "scope.audit.conflict_deferred", reason, "warn", {
                 conflicting_files: conflictingFiles,
                 conflicting_run_ids: conflictingRunIds,
-                scope_files: parsedReport.data.scope_files
+                scope_files: resolvedAuditData.scope_files
               });
               await this.apiClient.transition({
                 run_id: claimed.run.id,
                 to_status: "WAITING_SCOPE",
                 base_trunk_sha: auditTrunkSha,
                 plan_sha256: planSha256,
-                scope_files_json: parsedReport.data.scope_files,
+                scope_files_json: resolvedAuditData.scope_files,
                 tier: currentTier,
                 local_eligible: localEligible,
                 active_pool_id: auditorCandidate?.pool.id ?? null,
@@ -1382,7 +1608,7 @@ export class HarnessRunner {
             throw transErr;
           }
           auditTrunkShaForDrift = auditTrunkSha;
-          auditScopeFiles = parsedReport.data.scope_files;
+          auditScopeFiles = resolvedAuditData.scope_files;
           currentStatus = "EXECUTING";
         } finally {
           await fs.rm(auditCloneDir, { recursive: true, force: true }).catch(() => undefined);
@@ -2125,6 +2351,7 @@ export class HarnessRunner {
               let lastExecutorModel: string | null = null;
               let lastReviewerModels: string[] = [];
               let consecutiveTier2Failures = 0;
+              const failedLocalPoolsForPhase = new Set<string>();
 
               for (let attempt = 1; attempt <= this.config.runner.max_fix_attempts; attempt += 1) {
                 const budgetHit = isBudgetExceeded(phaseStart);
@@ -2143,9 +2370,18 @@ export class HarnessRunner {
                   .filter(Boolean)
                   .join("\n\n");
 
-                const execRun = await runImplementWithFailover(worktreePath, phasePrompt);
+                const tryLocalFirst =
+                  attempt === 1 &&
+                  currentTier === "standard" &&
+                  Boolean(this.config.routing?.local_first_for_standard);
+                const execRun = await runImplementWithFailover(worktreePath, phasePrompt, {
+                  localEligibleOverride:
+                    (localEligible || tryLocalFirst) && failedLocalPoolsForPhase.size === 0,
+                  excludePoolIds: failedLocalPoolsForPhase
+                });
                 if (execRun.kind === "outcome") return execRun.outcome;
                 const execOut = execRun.out;
+                const ranOnLocalPool = Boolean(execRun.candidate.pool.local_fallback);
                 lastExecutorModel = execRun.candidate.model;
                 phaseInputTokens += execOut.inputTokens ?? 0;
                 phaseOutputTokens += execOut.outputTokens ?? 0;
@@ -2164,12 +2400,15 @@ export class HarnessRunner {
                 if (breachAfterExec) return breachAfterExec;
 
                 if (execOut.exitCode !== 0) {
+                  if (ranOnLocalPool) {
+                    failedLocalPoolsForPhase.add(execRun.candidate.pool.id);
+                  }
                   const sig = computeErrorSignature(`executor:${phase.index}`, execOut.exitCode, execOut.stderr);
-                  if (sig === lastErrorSig) {
+                  if (!ranOnLocalPool && sig === lastErrorSig) {
                     return await blockRun(`CIRCUIT_BREAKER: repeated executor failure on ${phase.title}`);
                   }
                   lastErrorSig = sig;
-                  if (currentTier === "standard") {
+                  if (currentTier === "standard" && !ranOnLocalPool) {
                     consecutiveTier2Failures += 1;
                     const esc = shouldEscalateToComplex({
                       diffLines: 0,
@@ -2195,14 +2434,17 @@ export class HarnessRunner {
                 // Mandatory trusted phase_verify_cmds
                 const verifyRes = await runPhaseVerifyCmds(worktreePath, projectCfg.phase_verify_cmds);
                 if (!verifyRes.ok) {
+                  if (ranOnLocalPool) {
+                    failedLocalPoolsForPhase.add(execRun.candidate.pool.id);
+                  }
                   const sig = computeErrorSignature(verifyRes.cmd, verifyRes.exitCode, verifyRes.output);
-                  if (sig === lastErrorSig) {
+                  if (!ranOnLocalPool && sig === lastErrorSig) {
                     return await blockRun(
                       `CIRCUIT_BREAKER: repeated phase_verify failure (phase_verify_cmds[${verifyRes.cmdIndex}] exited ${String(verifyRes.exitCode)})`
                     );
                   }
                   lastErrorSig = sig;
-                  if (currentTier === "standard") {
+                  if (currentTier === "standard" && !ranOnLocalPool) {
                     consecutiveTier2Failures += 1;
                     const esc = shouldEscalateToComplex({
                       diffLines: 0,
@@ -2274,7 +2516,10 @@ export class HarnessRunner {
                   phasePassed = true;
                   break;
                 }
-                if (currentTier === "standard") {
+                if (ranOnLocalPool) {
+                  failedLocalPoolsForPhase.add(execRun.candidate.pool.id);
+                }
+                if (currentTier === "standard" && !ranOnLocalPool) {
                   consecutiveTier2Failures += 1;
                   const esc = shouldEscalateToComplex({
                     diffLines: diffText.split(/\r?\n/).length,
