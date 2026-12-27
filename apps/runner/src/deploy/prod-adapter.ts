@@ -4,6 +4,7 @@ import {
   checkSelfImproveAllowlist,
   classifyReviewedDataMigrations,
   classifySqlMigrations,
+  isPostDeploySqlMigration,
   isSelfImprovePackage,
   type MultiMigrationClassification,
   type PublicPackageDto,
@@ -122,6 +123,7 @@ export interface MigrationAnalysisResult {
   noTxFiles: string[];
   reviewedTxFiles: string[];
   reviewedNoTxFiles: string[];
+  postDeployFiles: string[];
   hasMigrations: boolean;
   classification: MultiMigrationClassification;
   isSafeReviewedDataBackfill: boolean;
@@ -170,6 +172,7 @@ export async function analyzePendingMigrations(options: {
     noTxFiles: [],
     reviewedTxFiles: [],
     reviewedNoTxFiles: [],
+    postDeployFiles: [],
     hasMigrations: true,
     classification: {
       safe: false,
@@ -223,6 +226,7 @@ export async function analyzePendingMigrations(options: {
       noTxFiles: [],
       reviewedTxFiles: [],
       reviewedNoTxFiles: [],
+      postDeployFiles: [],
       hasMigrations: false,
       classification: emptyClassification,
       isSafeReviewedDataBackfill: false,
@@ -307,12 +311,16 @@ export async function analyzePendingMigrations(options: {
 
   const classification = classifySqlMigrations(loadedFiles);
   const reviewedClassification = classifyReviewedDataMigrations(loadedFiles);
+  const postDeployFiles = loadedFiles
+    .filter((f) => isPostDeploySqlMigration(f.sql))
+    .map((f) => f.path);
   return {
     files: matchedFiles.map((f) => f.path),
     txFiles: classification.tx_files,
     noTxFiles: classification.no_tx_files,
     reviewedTxFiles: reviewedClassification.tx_files,
     reviewedNoTxFiles: reviewedClassification.no_tx_files,
+    postDeployFiles,
     hasMigrations: true,
     classification,
     isSafeReviewedDataBackfill: reviewedClassification.safe,
@@ -1169,6 +1177,7 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
         noTxFiles: [],
         reviewedTxFiles: [],
         reviewedNoTxFiles: [],
+        postDeployFiles: [],
         hasMigrations: false,
         classification: emptyMigClassification,
         isSafeReviewedDataBackfill: false,
@@ -1257,6 +1266,14 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
       (cp) => cp.step_key === "expand_migrations_applied" && cp.commit_sha === headCommitSha
     )
   );
+  const alreadyAppliedPostDeployCp = Boolean(
+    input.checkpoints?.some(
+      (cp) => cp.step_key === "post_deploy_migrations_applied" && cp.commit_sha === headCommitSha
+    )
+  );
+  const savedPendingPostDeployCp = input.checkpoints?.find(
+    (cp) => cp.step_key === "pending_post_deploy_migrations" && cp.commit_sha === headCommitSha
+  );
   let migrationsApplied = alreadyAppliedForHeadCp;
   const effectiveTxFiles = canApplyReviewedDataMigration
     ? migrationAnalysis.reviewedTxFiles
@@ -1265,166 +1282,213 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
     ? migrationAnalysis.reviewedNoTxFiles
     : migrationAnalysis.noTxFiles;
 
-  if (migrationAnalysis.requiresExpandApproval || canApplyReviewedDataMigration) {
-    const alreadyAppliedForHead = alreadyAppliedForHeadCp;
-    if (alreadyAppliedForHead) {
-      migrationsApplied = true;
-    } else {
-      if (!input.ownerApprovedExpandMigrations && !canApplyReviewedDataMigration) {
-        await input.apiClient.appendEvent({
+  const postDeploySet = new Set(migrationAnalysis.postDeployFiles);
+  const preDeployTxFiles = effectiveTxFiles.filter((f) => !postDeploySet.has(f));
+  const preDeployNoTxFiles = effectiveNoTxFiles.filter((f) => !postDeploySet.has(f));
+  const savedPostTx = Array.isArray(savedPendingPostDeployCp?.payload_json?.tx_files)
+    ? (savedPendingPostDeployCp!.payload_json!.tx_files as unknown[]).filter(
+        (v): v is string => typeof v === "string" && v.length > 0
+      )
+    : null;
+  const savedPostNoTx = Array.isArray(savedPendingPostDeployCp?.payload_json?.no_tx_files)
+    ? (savedPendingPostDeployCp!.payload_json!.no_tx_files as unknown[]).filter(
+        (v): v is string => typeof v === "string" && v.length > 0
+      )
+    : null;
+  const postDeployTxFiles =
+    savedPostTx ?? effectiveTxFiles.filter((f) => postDeploySet.has(f));
+  const postDeployNoTxFiles =
+    savedPostNoTx ?? effectiveNoTxFiles.filter((f) => postDeploySet.has(f));
+  const hasPostDeployMigrations =
+    postDeployTxFiles.length > 0 || postDeployNoTxFiles.length > 0;
+  const hasPreDeployMigrations =
+    preDeployTxFiles.length > 0 || preDeployNoTxFiles.length > 0;
+
+  if (
+    migrationAnalysis.requiresExpandApproval ||
+    canApplyReviewedDataMigration ||
+    hasPostDeployMigrations
+  ) {
+    if (!input.ownerApprovedExpandMigrations && !canApplyReviewedDataMigration && !savedPendingPostDeployCp) {
+      await input.apiClient.appendEvent({
+        run_id: input.run.id,
+        project_id: input.project.id,
+        event_type: "ship.expand_migration.awaiting_owner",
+        level: "info",
+        message: `Safe expand SQL migrations detected: ${migrationAnalysis.files.join(", ")}`,
+        payload_json: { files: migrationAnalysis.files }
+      });
+      if (input.run.status !== "AWAITING_OWNER_MIGRATION") {
+        await input.beforeLeaseRelease?.();
+        await input.apiClient.transition({
           run_id: input.run.id,
-          project_id: input.project.id,
-          event_type: "ship.expand_migration.awaiting_owner",
-          level: "info",
-          message: `Safe expand SQL migrations detected: ${migrationAnalysis.files.join(", ")}`,
-          payload_json: { files: migrationAnalysis.files }
+          to_status: "AWAITING_OWNER_MIGRATION",
+          has_contract_migration: false,
+          checkpoint: {
+            step_key: "expand_migrations",
+            commit_sha: input.run.head_commit_sha,
+            payload_json: { files: migrationAnalysis.files }
+          }
         });
-        if (input.run.status !== "AWAITING_OWNER_MIGRATION") {
+      }
+      return {
+        outcome: "awaiting_owner_migration",
+        status: "AWAITING_OWNER_MIGRATION",
+        migrationFiles: migrationAnalysis.files
+      };
+    }
+
+    const migrateCmd = input.projectConfig.trusted_scripts?.migrate_cmd;
+    if (!migrateCmd) {
+      await input.beforeLeaseRelease?.();
+      await input.apiClient.transition({
+        run_id: input.run.id,
+        to_status: "DEPLOY_UNKNOWN",
+        reason: "MIGRATE_CMD_NOT_CONFIGURED"
+      });
+      return {
+        outcome: "deploy_unknown",
+        status: "DEPLOY_UNKNOWN",
+        deployStarted: false,
+        reason: "MIGRATE_CMD_NOT_CONFIGURED"
+      };
+    }
+
+    if (hasPreDeployMigrations) {
+      const alreadyAppliedForHead = alreadyAppliedForHeadCp;
+      if (alreadyAppliedForHead) {
+        migrationsApplied = true;
+      } else {
+        const migRes = await adapter.runMigrate({
+          scriptPath: migrateCmd,
+          expectedSha256: input.projectConfig.trusted_scripts?.migrate_cmd_sha256,
+          worktreePath: input.worktreePath,
+          headCommitSha,
+          migrationFiles: preDeployTxFiles,
+          noTxMigrationFiles: preDeployNoTxFiles,
+          runId: input.run.id,
+          projectSlug: input.project.slug,
+          timeoutMs: input.timeoutMs,
+          signal: input.signal,
+          onSpawn: input.onSpawn
+        });
+
+        if (!migRes.ok) {
+          const safeReason = redactor.redactString(migRes.reason);
+          const migDetails = [
+            migRes.stderr ? `stderr:\n${migRes.stderr.slice(-3000)}` : "",
+            migRes.stdout ? `stdout:\n${migRes.stdout.slice(-2000)}` : ""
+          ]
+            .filter(Boolean)
+            .join("\n\n");
+
+          if (!migRes.deployStarted && isTransientShipFailureReason(`${migRes.reason} ${migDetails}`)) {
+            const retryMig = await scheduleTransientShipRetry({
+              apiClient: input.apiClient,
+              project: input.project,
+              run: input.run,
+              projectConfig: input.projectConfig,
+              headCommitSha,
+              reason: `migrate_transient:${safeReason}`,
+              checkpoints: input.checkpoints,
+              redactor,
+              beforeLeaseRelease: input.beforeLeaseRelease
+            });
+            if (retryMig.scheduled) {
+              return {
+                outcome: "ship_lock_busy",
+                status: "SHIP_LOCK_BUSY",
+                reason: retryMig.safeReason,
+                autoRetrying: true
+              };
+            }
+          }
+
+          // Pure transactional (--single-transaction) expand migration rolled back cleanly without partial DDL
+          if (!migRes.deployStarted && preDeployNoTxFiles.length === 0) {
+            const healMig = await enqueueShipAutoHealRevision({
+              apiClient: input.apiClient,
+              project: input.project,
+              pkg: input.pkg,
+              run: input.run,
+              projectConfig: input.projectConfig,
+              headCommitSha,
+              stage: "tx_migration_rolled_back",
+              summary: `Transactional expand SQL migration failed and rolled back cleanly: ${safeReason}`,
+              details: [
+                `Files: ${preDeployTxFiles.join(", ")}`,
+                migDetails
+              ]
+                .filter(Boolean)
+                .join("\n\n"),
+              checkpoints: input.checkpoints,
+              redactor,
+              beforeLeaseRelease: input.beforeLeaseRelease
+            });
+            if (healMig.queued) {
+              return {
+                outcome: "auto_heal_revision_queued",
+                status: "REVISION_QUEUED",
+                round: healMig.round,
+                reason: healMig.safeSummary
+              };
+            }
+          }
+
+          await input.apiClient.appendEvent({
+            run_id: input.run.id,
+            project_id: input.project.id,
+            event_type: "ship.migrate.failed",
+            level: "error",
+            message: safeReason
+          });
           await input.beforeLeaseRelease?.();
           await input.apiClient.transition({
             run_id: input.run.id,
-            to_status: "AWAITING_OWNER_MIGRATION",
-            has_contract_migration: false,
-            checkpoint: {
-              step_key: "expand_migrations",
-              commit_sha: input.run.head_commit_sha,
-              payload_json: { files: migrationAnalysis.files }
+            to_status: "DEPLOY_UNKNOWN",
+            reason: safeReason
+          });
+          return {
+            outcome: "deploy_unknown",
+            status: "DEPLOY_UNKNOWN",
+            deployStarted: migRes.deployStarted,
+            reason: safeReason
+          };
+        }
+        migrationsApplied = true;
+        await input.apiClient.transition({
+          run_id: input.run.id,
+          to_status: "SHIPPING",
+          checkpoint: {
+            step_key: "expand_migrations_applied",
+            commit_sha: headCommitSha,
+            payload_json: {
+              files: [...preDeployTxFiles, ...preDeployNoTxFiles],
+              tx_files: preDeployTxFiles,
+              no_tx_files: preDeployNoTxFiles
             }
-          });
-        }
-        return {
-          outcome: "awaiting_owner_migration",
-          status: "AWAITING_OWNER_MIGRATION",
-          migrationFiles: migrationAnalysis.files
-        };
-      }
-
-      const migrateCmd = input.projectConfig.trusted_scripts?.migrate_cmd;
-      if (!migrateCmd) {
-        await input.beforeLeaseRelease?.();
-        await input.apiClient.transition({
-          run_id: input.run.id,
-          to_status: "DEPLOY_UNKNOWN",
-          reason: "MIGRATE_CMD_NOT_CONFIGURED"
-        });
-        return {
-          outcome: "deploy_unknown",
-          status: "DEPLOY_UNKNOWN",
-          deployStarted: false,
-          reason: "MIGRATE_CMD_NOT_CONFIGURED"
-        };
-      }
-
-      const migRes = await adapter.runMigrate({
-        scriptPath: migrateCmd,
-        expectedSha256: input.projectConfig.trusted_scripts?.migrate_cmd_sha256,
-        worktreePath: input.worktreePath,
-        headCommitSha,
-        migrationFiles: effectiveTxFiles,
-        noTxMigrationFiles: effectiveNoTxFiles,
-        runId: input.run.id,
-        projectSlug: input.project.slug,
-        timeoutMs: input.timeoutMs,
-        signal: input.signal,
-        onSpawn: input.onSpawn
-      });
-
-      if (!migRes.ok) {
-        const safeReason = redactor.redactString(migRes.reason);
-        const migDetails = [
-          migRes.stderr ? `stderr:\n${migRes.stderr.slice(-3000)}` : "",
-          migRes.stdout ? `stdout:\n${migRes.stdout.slice(-2000)}` : ""
-        ]
-          .filter(Boolean)
-          .join("\n\n");
-
-        if (!migRes.deployStarted && isTransientShipFailureReason(`${migRes.reason} ${migDetails}`)) {
-          const retryMig = await scheduleTransientShipRetry({
-            apiClient: input.apiClient,
-            project: input.project,
-            run: input.run,
-            projectConfig: input.projectConfig,
-            headCommitSha,
-            reason: `migrate_transient:${safeReason}`,
-            checkpoints: input.checkpoints,
-            redactor,
-            beforeLeaseRelease: input.beforeLeaseRelease
-          });
-          if (retryMig.scheduled) {
-            return {
-              outcome: "ship_lock_busy",
-              status: "SHIP_LOCK_BUSY",
-              reason: retryMig.safeReason,
-              autoRetrying: true
-            };
           }
-        }
-
-        // Pure transactional (--single-transaction) expand migration rolled back cleanly without partial DDL
-        if (!migRes.deployStarted && effectiveNoTxFiles.length === 0) {
-          const healMig = await enqueueShipAutoHealRevision({
-            apiClient: input.apiClient,
-            project: input.project,
-            pkg: input.pkg,
-            run: input.run,
-            projectConfig: input.projectConfig,
-            headCommitSha,
-            stage: "tx_migration_rolled_back",
-            summary: `Transactional expand SQL migration failed and rolled back cleanly: ${safeReason}`,
-            details: [
-              `Files: ${effectiveTxFiles.join(", ")}`,
-              migDetails
-            ]
-              .filter(Boolean)
-              .join("\n\n"),
-            checkpoints: input.checkpoints,
-            redactor,
-            beforeLeaseRelease: input.beforeLeaseRelease
-          });
-          if (healMig.queued) {
-            return {
-              outcome: "auto_heal_revision_queued",
-              status: "REVISION_QUEUED",
-              round: healMig.round,
-              reason: healMig.safeSummary
-            };
-          }
-        }
-
-        await input.apiClient.appendEvent({
-          run_id: input.run.id,
-          project_id: input.project.id,
-          event_type: "ship.migrate.failed",
-          level: "error",
-          message: safeReason
         });
-        await input.beforeLeaseRelease?.();
-        await input.apiClient.transition({
-          run_id: input.run.id,
-          to_status: "DEPLOY_UNKNOWN",
-          reason: safeReason
-        });
-        return {
-          outcome: "deploy_unknown",
-          status: "DEPLOY_UNKNOWN",
-          deployStarted: migRes.deployStarted,
-          reason: safeReason
-        };
       }
+    }
+
+    if (hasPostDeployMigrations) {
       migrationsApplied = true;
-      await input.apiClient.transition({
-        run_id: input.run.id,
-        to_status: "SHIPPING",
-        checkpoint: {
-          step_key: "expand_migrations_applied",
-          commit_sha: headCommitSha,
-          payload_json: {
-            files: migrationAnalysis.files,
-            tx_files: effectiveTxFiles,
-            no_tx_files: effectiveNoTxFiles
+      if (!savedPendingPostDeployCp && !alreadyAppliedPostDeployCp) {
+        await input.apiClient.transition({
+          run_id: input.run.id,
+          to_status: "SHIPPING",
+          checkpoint: {
+            step_key: "pending_post_deploy_migrations",
+            commit_sha: headCommitSha,
+            payload_json: {
+              files: [...postDeployTxFiles, ...postDeployNoTxFiles],
+              tx_files: postDeployTxFiles,
+              no_tx_files: postDeployNoTxFiles
+            }
           }
-        }
-      });
+        });
+      }
     }
   }
 
@@ -1861,6 +1925,119 @@ export async function executeShipFlow(input: ExecuteShipFlowInput): Promise<Exec
       minCompatibleRollbackSha: shipRes.minCompatibleRollbackSha,
       reason: safeReason
     };
+  }
+
+  // 3.5. Apply post-deploy migrations AFTER ship_cmd succeeds and BEFORE completeShip
+  if (hasPostDeployMigrations && !alreadyAppliedPostDeployCp) {
+    const migrateCmd = input.projectConfig.trusted_scripts?.migrate_cmd;
+    if (!migrateCmd) {
+      await input.beforeLeaseRelease?.();
+      await input.apiClient.transition({
+        run_id: input.run.id,
+        to_status: "DEPLOY_UNKNOWN",
+        rollback_target_sha: shipRes.rollbackTargetSha ?? null,
+        min_compatible_rollback_sha: shipRes.minCompatibleRollbackSha ?? null,
+        reason: "MIGRATE_CMD_NOT_CONFIGURED"
+      });
+      return {
+        outcome: "deploy_unknown",
+        status: "DEPLOY_UNKNOWN",
+        deployStarted: true,
+        rollbackTargetSha: shipRes.rollbackTargetSha,
+        minCompatibleRollbackSha: shipRes.minCompatibleRollbackSha,
+        reason: "MIGRATE_CMD_NOT_CONFIGURED"
+      };
+    }
+
+    const postMigRes = await adapter.runMigrate({
+      scriptPath: migrateCmd,
+      expectedSha256: input.projectConfig.trusted_scripts?.migrate_cmd_sha256,
+      worktreePath: input.worktreePath,
+      headCommitSha,
+      migrationFiles: postDeployTxFiles,
+      noTxMigrationFiles: postDeployNoTxFiles,
+      runId: input.run.id,
+      projectSlug: input.project.slug,
+      timeoutMs: input.timeoutMs,
+      signal: input.signal,
+      onSpawn: input.onSpawn
+    });
+
+    if (!postMigRes.ok) {
+      const safeReason = redactor.redactString(postMigRes.reason);
+      const migDetails = [
+        postMigRes.stderr ? `stderr:\n${postMigRes.stderr.slice(-3000)}` : "",
+        postMigRes.stdout ? `stdout:\n${postMigRes.stdout.slice(-2000)}` : ""
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      if (!postMigRes.deployStarted && isTransientShipFailureReason(`${postMigRes.reason} ${migDetails}`)) {
+        const effectiveLandedSha =
+          shipRes.mergedSha || (shipRes.trunkLanded ? latestBaseSha : null) || alreadyLandedMergedSha;
+        const retryPostMig = await scheduleTransientShipRetry({
+          apiClient: input.apiClient,
+          project: input.project,
+          run: input.run,
+          projectConfig: input.projectConfig,
+          headCommitSha,
+          reason: `post_deploy_migrate_transient:${safeReason}`,
+          landedMergedSha: effectiveLandedSha,
+          checkpoints: input.checkpoints,
+          redactor,
+          beforeLeaseRelease: input.beforeLeaseRelease
+        });
+        if (retryPostMig.scheduled) {
+          return {
+            outcome: "ship_lock_busy",
+            status: "SHIP_LOCK_BUSY",
+            reason: retryPostMig.safeReason,
+            autoRetrying: true
+          };
+        }
+      }
+
+      await input.apiClient.appendEvent({
+        run_id: input.run.id,
+        project_id: input.project.id,
+        event_type: "ship.post_deploy_migrate.failed",
+        level: "error",
+        message: safeReason,
+        payload_json: {
+          files: [...postDeployTxFiles, ...postDeployNoTxFiles]
+        }
+      });
+      await input.beforeLeaseRelease?.();
+      await input.apiClient.transition({
+        run_id: input.run.id,
+        to_status: "DEPLOY_UNKNOWN",
+        rollback_target_sha: shipRes.rollbackTargetSha ?? null,
+        min_compatible_rollback_sha: shipRes.minCompatibleRollbackSha ?? null,
+        reason: `POST_DEPLOY_MIGRATE_FAILED:${safeReason}`
+      });
+      return {
+        outcome: "deploy_unknown",
+        status: "DEPLOY_UNKNOWN",
+        deployStarted: true,
+        rollbackTargetSha: shipRes.rollbackTargetSha,
+        minCompatibleRollbackSha: shipRes.minCompatibleRollbackSha,
+        reason: safeReason
+      };
+    }
+
+    await input.apiClient.transition({
+      run_id: input.run.id,
+      to_status: "SHIPPING",
+      checkpoint: {
+        step_key: "post_deploy_migrations_applied",
+        commit_sha: headCommitSha,
+        payload_json: {
+          files: [...postDeployTxFiles, ...postDeployNoTxFiles],
+          tx_files: postDeployTxFiles,
+          no_tx_files: postDeployNoTxFiles
+        }
+      }
+    });
   }
 
   // 4. Stop heartbeat before atomic SHIPPED commit (which sets runner_id = NULL)

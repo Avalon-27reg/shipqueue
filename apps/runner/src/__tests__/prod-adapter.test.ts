@@ -1719,4 +1719,208 @@ describe("ShellProdAdapter, StageAdapter, SQL migration analyzer, and rollback c
     expect(resDestructive.status).toBe("BLOCKED");
     expect(api2.state.currentStatus).toBe("BLOCKED");
   });
+
+  it("applies post-deploy reviewed data migrations AFTER ship_cmd succeeds and never touches DB if ship_cmd preflight fails", async () => {
+    const fixture = await createTempGitRepoWithPlan({
+      planMarkdown: "# Post-Deploy Tokens\n\n## Phase 1: Tokens\n- Tokenize bodies\n"
+    });
+    tempDirs.push(fixture.rootDir);
+
+    const scriptsDir = path.join(fixture.rootDir, "trusted-postdeploy-scripts");
+    await fs.mkdir(scriptsDir, { recursive: true });
+    const traceFile = path.join(scriptsDir, "trace.log");
+    const gateFile = path.join(scriptsDir, "allow-ship.flag");
+
+    const migScript = await writeExecutableScript(
+      scriptsDir,
+      "mig-post.sh",
+      [
+        "#!/bin/sh",
+        `echo "MIGRATE:$SHIPQUEUE_MIGRATION_FILES" >> "${traceFile}"`,
+        'printf "DEPLOY_START=1\\nSTATUS=ok\\nAPPLIED=%s\\n" "$SHIPQUEUE_MIGRATION_FILES" > "$SHIPQUEUE_OUTPUT"',
+        "exit 0"
+      ].join("\n")
+    );
+    const shipScript = await writeExecutableScript(
+      scriptsDir,
+      "ship-post.sh",
+      [
+        "#!/bin/sh",
+        `if [ ! -f "${gateFile}" ]; then`,
+        `  echo "SHIP_PREFLIGHT_FAIL:APPLIED=$SHIPQUEUE_MIGRATIONS_APPLIED" >> "${traceFile}"`,
+        '  printf "DEPLOY_START=0\\nSTATUS=preflight_blocked\\nREASON=ci_blocked\\n" > "$SHIPQUEUE_OUTPUT"',
+        "  exit 3",
+        "fi",
+        `echo "SHIP_OK:APPLIED=$SHIPQUEUE_MIGRATIONS_APPLIED" >> "${traceFile}"`,
+        'printf "DEPLOY_START=1\\nTRUNK_LANDED=1\\nSTATUS=ok\\nROLLBACK_TARGET=%s\\n" "$SHIPQUEUE_BASE_TRUNK_SHA" > "$SHIPQUEUE_OUTPUT"',
+        "exit 0"
+      ].join("\n")
+    );
+
+    const baseSha = await getHeadSha(fixture.repoDir);
+    await runGit(fixture.repoDir, ["checkout", "-b", "feat/post-deploy-mig"]);
+    await fs.mkdir(path.join(fixture.repoDir, "migrations"), { recursive: true });
+    await fs.writeFile(
+      path.join(fixture.repoDir, "migrations/0191_post_deploy_tokens.sql"),
+      [
+        "-- применяется на проде ПОСЛЕ `deploy.sh` кода",
+        "SET LOCAL lock_timeout = '5s';",
+        "DO $$",
+        "DECLARE v_org_id text; v_updated integer;",
+        "BEGIN",
+        "  FOR v_org_id IN SELECT id FROM public.organization LOOP",
+        "    PERFORM set_config('app.current_org_id', v_org_id, true);",
+        "    UPDATE public.contract_modules SET body_md = '{{token}}' WHERE organization_id = v_org_id AND deleted_at IS NULL;",
+        "    GET DIAGNOSTICS v_updated = ROW_COUNT;",
+        "    IF v_updated > 0 THEN",
+        "      RAISE NOTICE 'updated=%', v_updated;",
+        "    END IF;",
+        "  END LOOP;",
+        "END $$;"
+      ].join("\n"),
+      "utf8"
+    );
+    await commitAll(fixture.repoDir, "feat: add post-deploy token migration");
+    const headSha = await getHeadSha(fixture.repoDir);
+
+    const cfg = fixture.makeRunnerConfig("demo-post-mig", {
+      base_ref: "main",
+      has_remote: false,
+      auto_heal_ship_failures: false,
+      trusted_scripts: {
+        migrate_cmd: migScript.scriptPath,
+        migrate_cmd_sha256: migScript.sha256,
+        ship_cmd: shipScript.scriptPath,
+        ship_cmd_sha256: shipScript.sha256
+      }
+    });
+
+    // Attempt 1: ship_cmd fails preflight -> migrate_cmd MUST NOT run!
+    const apiFail = createInMemoryRunnerApi({
+      projectSlug: "demo-post-mig",
+      planPath: fixture.planRelPath,
+      initialStatusOverride: "SHIPPING",
+      enforceStateMachine: true
+    });
+    const resFail = await executeShipFlow({
+      apiClient: apiFail.client,
+      project: {
+        id: apiFail.projectId,
+        slug: "demo-post-mig",
+        name: "Demo Post Mig",
+        stage_url_template: null,
+        active_staging_run_id: null,
+        last_event_seq: 0,
+        created_at: new Date().toISOString()
+      },
+      pkg: {
+        id: apiFail.packageId,
+        project_id: apiFail.projectId,
+        key: "POST-01",
+        title: "Post Deploy Tokens",
+        plan_path: fixture.planRelPath,
+        audit_path: null,
+        status: "SHIPPING",
+        priority_score: 100,
+        destructive_gate: false,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      },
+      run: {
+        id: apiFail.runId,
+        package_id: apiFail.packageId,
+        project_id: apiFail.projectId,
+        status: "SHIPPING",
+        attempt_no: 1,
+        revision_no: 0,
+        runner_id: "runner-1",
+        lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+        base_trunk_sha: baseSha,
+        head_commit_sha: headSha,
+        stage_verified_sha: headSha,
+        plan_sha256: null,
+        stage_url: null,
+        rollback_target_sha: null,
+        min_compatible_rollback_sha: null,
+        has_contract_migration: true,
+        premerge_verdict_json: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      },
+      projectConfig: cfg.projects["demo-post-mig"]!,
+      worktreePath: fixture.repoDir,
+      approvedDataMigration: true,
+      ownerApprovedExpandMigrations: true
+    });
+    expect(resFail.outcome).toBe("preflight_blocked");
+    const traceAfterFail = (await fs.readFile(traceFile, "utf8")).trim().split(/\r?\n/);
+    expect(traceAfterFail).toEqual(["SHIP_PREFLIGHT_FAIL:APPLIED=1"]);
+
+    // Attempt 2: ship_cmd succeeds -> ship_cmd runs FIRST, then migrate_cmd runs IMMEDIATELY AFTER deploy!
+    await fs.writeFile(gateFile, "ok\n", "utf8");
+    const apiOk = createInMemoryRunnerApi({
+      projectSlug: "demo-post-mig",
+      planPath: fixture.planRelPath,
+      initialStatusOverride: "SHIPPING",
+      enforceStateMachine: true
+    });
+    const resOk = await executeShipFlow({
+      apiClient: apiOk.client,
+      project: {
+        id: apiOk.projectId,
+        slug: "demo-post-mig",
+        name: "Demo Post Mig",
+        stage_url_template: null,
+        active_staging_run_id: null,
+        last_event_seq: 0,
+        created_at: new Date().toISOString()
+      },
+      pkg: {
+        id: apiOk.packageId,
+        project_id: apiOk.projectId,
+        key: "POST-01",
+        title: "Post Deploy Tokens",
+        plan_path: fixture.planRelPath,
+        audit_path: null,
+        status: "SHIPPING",
+        priority_score: 100,
+        destructive_gate: false,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      },
+      run: {
+        id: apiOk.runId,
+        package_id: apiOk.packageId,
+        project_id: apiOk.projectId,
+        status: "SHIPPING",
+        attempt_no: 1,
+        revision_no: 0,
+        runner_id: "runner-1",
+        lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+        base_trunk_sha: baseSha,
+        head_commit_sha: headSha,
+        stage_verified_sha: headSha,
+        plan_sha256: null,
+        stage_url: null,
+        rollback_target_sha: null,
+        min_compatible_rollback_sha: null,
+        has_contract_migration: true,
+        premerge_verdict_json: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      },
+      projectConfig: cfg.projects["demo-post-mig"]!,
+      worktreePath: fixture.repoDir,
+      approvedDataMigration: true,
+      ownerApprovedExpandMigrations: true
+    });
+    expect(resOk.outcome).toBe("shipped");
+    expect(resOk.status).toBe("SHIPPED");
+    const traceAfterOk = (await fs.readFile(traceFile, "utf8")).trim().split(/\r?\n/);
+    expect(traceAfterOk).toEqual([
+      "SHIP_PREFLIGHT_FAIL:APPLIED=1",
+      "SHIP_OK:APPLIED=1",
+      "MIGRATE:migrations/0191_post_deploy_tokens.sql"
+    ]);
+  });
 });

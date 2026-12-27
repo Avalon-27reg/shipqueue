@@ -957,13 +957,178 @@ function extractDoDollarBody(statement: string): string | null {
   return body;
 }
 
-function isSafeCatalogGuardCondition(condition: string): boolean {
+function isSafeCatalogGuardCondition(
+  condition: string,
+  allowReviewedDataBackfill = false
+): boolean {
   const trimmed = condition.trim();
+  if (!trimmed || !hasBalancedParens(trimmed)) {
+    return false;
+  }
   const scanned = stripQuotedLiteralsForScan(trimmed);
   if (/\b(?:DROP|DELETE|UPDATE|INSERT|TRUNCATE|ALTER|CREATE|GRANT|REVOKE|EXECUTE)\b/i.test(scanned)) {
     return false;
   }
-  return /^(?:NOT\s+)?EXISTS\s*\(\s*SELECT\b[\s\S]*\)$/i.test(trimmed);
+  if (/^(?:NOT\s+)?EXISTS\s*\(\s*SELECT\b[\s\S]*\)$/i.test(trimmed)) {
+    return true;
+  }
+  if (allowReviewedDataBackfill) {
+    if (/\bSELECT\b/i.test(scanned)) {
+      return false;
+    }
+    return /^[A-Za-z0-9_$"'\s(),=<>!+\-*]+$/.test(scanned);
+  }
+  return false;
+}
+
+function extractSqlCommentsOnly(sql: string): string {
+  const comments: string[] = [];
+  let i = 0;
+  const len = sql.length;
+  let inSingle = false;
+  let inEscapeSingle = false;
+  let inDouble = false;
+  let dollarTag: string | null = null;
+  let blockCommentDepth = 0;
+  let blockStart = 0;
+
+  while (i < len) {
+    const ch = sql[i] ?? "";
+    const next = sql[i + 1] ?? "";
+
+    if (blockCommentDepth > 0) {
+      if (ch === "/" && next === "*") {
+        blockCommentDepth += 1;
+        i += 2;
+      } else if (ch === "*" && next === "/") {
+        blockCommentDepth -= 1;
+        if (blockCommentDepth === 0) {
+          comments.push(sql.slice(blockStart, i));
+        }
+        i += 2;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (dollarTag !== null) {
+      if (sql.startsWith(dollarTag, i)) {
+        i += dollarTag.length;
+        dollarTag = null;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+
+    if (inEscapeSingle) {
+      if (ch === "\\") i += 2;
+      else if (ch === "'" && next === "'") i += 2;
+      else if (ch === "'") {
+        inEscapeSingle = false;
+        i += 1;
+      } else i += 1;
+      continue;
+    }
+
+    if (inSingle) {
+      if (ch === "'" && next === "'") i += 2;
+      else if (ch === "'") {
+        inSingle = false;
+        i += 1;
+      } else i += 1;
+      continue;
+    }
+
+    if (inDouble) {
+      if (ch === '"' && next === '"') i += 2;
+      else if (ch === '"') {
+        inDouble = false;
+        i += 1;
+      } else i += 1;
+      continue;
+    }
+
+    if (ch === "-" && next === "-") {
+      const lineStart = i + 2;
+      i += 2;
+      while (i < len && sql[i] !== "\n" && sql[i] !== "\r") {
+        i += 1;
+      }
+      comments.push(sql.slice(lineStart, i));
+      continue;
+    }
+
+    if (ch === "/" && next === "*") {
+      blockCommentDepth = 1;
+      blockStart = i + 2;
+      i += 2;
+      continue;
+    }
+
+    if (isEscapeStringStart(sql, i)) {
+      inEscapeSingle = true;
+      i += 2;
+      continue;
+    }
+
+    if (isIdentStart(ch)) {
+      let end = i + 1;
+      while (end < len && isIdentCont(sql[end] ?? "")) {
+        end += 1;
+      }
+      i = end;
+      continue;
+    }
+
+    if (ch === "'") {
+      inSingle = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inDouble = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "$") {
+      const tag = matchDollarTag(sql, i);
+      if (tag !== null) {
+        dollarTag = tag;
+        i += tag.length;
+        continue;
+      }
+    }
+
+    i += 1;
+  }
+
+  return comments.join("\n");
+}
+
+/**
+ * Detects whether a SQL migration explicitly declares post-deploy execution
+ * inside SQL comments (never inspecting string literals or data payloads).
+ */
+export function isPostDeploySqlMigration(sql: string): boolean {
+  const commentText = extractSqlCommentsOnly(sql);
+  if (!commentText.trim()) {
+    return false;
+  }
+  if (/\bshipqueue\s*:\s*(?:apply|timing)\s*=\s*post[-_]deploy\b/i.test(commentText)) {
+    return true;
+  }
+  if (
+    /(?:применяется[^\r\n]*после\s+`?deploy(?:\.sh)?`?|apply[^\r\n]*after\s+`?deploy(?:\.sh)?`?)/i.test(
+      commentText
+    )
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function isSafePlpgsqlDeclaration(decl: string): boolean {
@@ -1172,7 +1337,7 @@ function validatePlpgsqlStatementList(
         return { ok: false, reason: "PL/pgSQL IF statement missing THEN (fail-closed)" };
       }
       const cond = stmt.slice(2, 2 + thenIdx).trim();
-      if (!isSafeCatalogGuardCondition(cond)) {
+      if (!isSafeCatalogGuardCondition(cond, Boolean(context.allowReviewedDataBackfill))) {
         return {
           ok: false,
           reason: "PL/pgSQL IF condition is outside catalog EXISTS guard allowlist (fail-closed)"
@@ -1203,7 +1368,7 @@ function validatePlpgsqlStatementList(
             return { ok: false, reason: "PL/pgSQL ELSIF missing THEN (fail-closed)" };
           }
           const elsifCond = cur.slice(5, 5 + elsifThen).trim();
-          if (!isSafeCatalogGuardCondition(elsifCond)) {
+          if (!isSafeCatalogGuardCondition(elsifCond, Boolean(context.allowReviewedDataBackfill))) {
             return { ok: false, reason: "PL/pgSQL ELSIF condition is not allowed (fail-closed)" };
           }
           const afterElsifThen = cur.slice(5 + elsifThen + 4).trim();

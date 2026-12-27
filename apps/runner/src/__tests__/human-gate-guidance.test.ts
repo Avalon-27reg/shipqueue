@@ -1,3 +1,6 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { ShipQueueDaemon } from "../daemon.js";
 import type { RunnerApiClient } from "../engine/api-client.js";
@@ -333,42 +336,47 @@ describe("Telegram human gate guidance, /gates vs /gates all, and numeric option
       }
     };
 
-    const daemon = new ShipQueueDaemon({
-      config: {
-        api: { base_url: "http://127.0.0.1:3200", token_env: "SHIPQUEUE_RUNNER_TOKEN" },
-        runner: {
-          worktree_root: "/tmp/sq-wt",
-          agent_home: "/tmp/sq-home",
-          max_concurrent_runs: 1,
-          max_concurrent_builds: 1,
-          lease_ttl_sec: 90,
-          heartbeat_interval_sec: 15,
-          max_revision_rounds: 3
-        },
-        projects: {
-          "acme-portal": {
-            repo_path: "/tmp/acme-portal",
-            base_ref: "main",
-            has_remote: false,
-            verify_cmds: []
+    const tmpAgentHome = await fs.mkdtemp(path.join(os.tmpdir(), "sq-gate-home-"));
+    try {
+      const daemon = new ShipQueueDaemon({
+        config: {
+          api: { base_url: "http://127.0.0.1:3200", token_env: "SHIPQUEUE_RUNNER_TOKEN" },
+          runner: {
+            worktree_root: path.join(tmpAgentHome, "wt"),
+            agent_home: tmpAgentHome,
+            max_concurrent_runs: 1,
+            max_concurrent_builds: 1,
+            lease_ttl_sec: 90,
+            heartbeat_interval_sec: 15,
+            max_revision_rounds: 3
+          },
+          projects: {
+            "acme-portal": {
+              repo_path: "/tmp/acme-portal",
+              base_ref: "main",
+              has_remote: false,
+              verify_cmds: []
+            }
+          },
+          telegram: {
+            bot_token_env: "SHIPQUEUE_TG_TOKEN",
+            allowed_chat_ids: ["100"],
+            allowed_user_ids: ["200"]
           }
         },
-        telegram: {
-          bot_token_env: "SHIPQUEUE_TG_TOKEN",
-          allowed_chat_ids: ["100"],
-          allowed_user_ids: ["200"]
-        }
-      },
-      apiClient,
-      telegramClient: tg.client
-    });
+        apiClient,
+        telegramClient: tg.client
+      });
 
-    const dispatched = await daemon.dispatchPendingCards();
-    expect(dispatched).toBe(1);
-    expect(tg.sentMessages).toHaveLength(1);
-    expect(tg.sentMessages[0]!.text).toContain("Выбрать тарифный лимит по умолчанию");
-    expect(tg.sentMessages[0]!.text).toContain("О чём речь: Применяется к новым пробным аккаунтам.");
-    expect(tg.sentMessages[0]!.text).toContain("Рекомендуемое решение: 100 заявок в месяц");
-    expect(tg.sentMessages[0]!.text).not.toContain("Далёкий будущий вопрос");
+      const dispatched = await daemon.dispatchPendingCards();
+      expect(dispatched).toBe(1);
+      expect(tg.sentMessages).toHaveLength(1);
+      expect(tg.sentMessages[0]!.text).toContain("Выбрать тарифный лимит по умолчанию");
+      expect(tg.sentMessages[0]!.text).toContain("О чём речь: Применяется к новым пробным аккаунтам.");
+      expect(tg.sentMessages[0]!.text).toContain("Рекомендуемое решение: 100 заявок в месяц");
+      expect(tg.sentMessages[0]!.text).not.toContain("Далёкий будущий вопрос");
+    } finally {
+      await fs.rm(tmpAgentHome, { recursive: true, force: true });
+    }
   });
 });

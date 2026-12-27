@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   classifyReviewedDataMigration,
   classifySqlMigration,
-  classifySqlMigrations
+  classifySqlMigrations,
+  isPostDeploySqlMigration
 } from "../index.js";
 
 describe("PostgreSQL 16 + RLS additive DDL allowlist", () => {
@@ -351,9 +352,67 @@ describe("PostgreSQL 16 + RLS additive DDL allowlist", () => {
     [
       "INSERT ON CONFLICT DO UPDATE",
       `DO $$ BEGIN INSERT INTO "public"."badges" ("id") VALUES ('1') ON CONFLICT ("id") DO UPDATE SET "id" = EXCLUDED."id"; END $$;`
+    ],
+    [
+      "IF condition with arbitrary scalar SELECT subquery",
+      `DO $$ DECLARE v_cnt integer := 0; BEGIN IF (SELECT count(*) FROM "public"."badges") > 0 THEN RAISE NOTICE 'x'; END IF; END $$;`
     ]
   ])("classifyReviewedDataMigration still rejects %s fail-closed", (_label, sql) => {
     const reviewed = classifyReviewedDataMigration(sql);
     expect(reviewed.safe).toBe(false);
+  });
+
+  it("classifyReviewedDataMigration accepts scalar row-count IF guards inside DO block and isPostDeploySqlMigration detects comment-only post-deploy directives", () => {
+    const postDeploySql = `
+      -- ВАЖНО: применяется на проде ПОСЛЕ \`deploy.sh\` кода
+      SET LOCAL lock_timeout = '5s';
+      --> statement-breakpoint
+      DO $$
+      DECLARE
+        v_org_id text;
+        v_modules_updated integer;
+        v_meta_updated integer;
+      BEGIN
+        FOR v_org_id IN SELECT id FROM "public"."organization" LOOP
+          PERFORM set_config('app.current_org_id', v_org_id, true);
+          UPDATE "public"."contract_modules"
+             SET body_md = replace(body_md, 'old literal', '{{terms_token}}'),
+                 template_version = template_version + 1,
+                 updated_at = now()
+           WHERE organization_id = v_org_id
+             AND deleted_at IS NULL
+             AND strpos(body_md, 'old literal') > 0;
+          GET DIAGNOSTICS v_modules_updated = ROW_COUNT;
+
+          UPDATE "public"."organizations_meta"
+             SET settings = settings - ARRAY['MAX_PENALTY_PERCENT'],
+                 updated_at = now()
+           WHERE organization_id = v_org_id
+             AND settings IS NOT NULL
+             AND settings->'MAX_PENALTY_PERCENT' = '10'::jsonb;
+          GET DIAGNOSTICS v_meta_updated = ROW_COUNT;
+
+          IF v_modules_updated > 0 OR v_meta_updated > 0 THEN
+            RAISE NOTICE 'org=% modules=% meta=%', v_org_id, v_modules_updated, v_meta_updated;
+          END IF;
+        END LOOP;
+        PERFORM set_config('app.current_org_id', '', true);
+      END $$;
+    `;
+
+    expect(classifySqlMigration(postDeploySql).safe).toBe(false);
+    const reviewed = classifyReviewedDataMigration(postDeploySql);
+    expect(reviewed.reasons).toEqual([]);
+    expect(reviewed.safe).toBe(true);
+
+    expect(isPostDeploySqlMigration(postDeploySql)).toBe(true);
+    expect(
+      isPostDeploySqlMigration(`-- shipqueue:apply=post_deploy\nALTER TABLE public.items ADD COLUMN note text;`)
+    ).toBe(true);
+    expect(
+      isPostDeploySqlMigration(
+        `INSERT INTO public.notes (id, body) VALUES ('1', '-- применяется на проде ПОСЛЕ deploy.sh') ON CONFLICT DO NOTHING;`
+      )
+    ).toBe(false);
   });
 });
