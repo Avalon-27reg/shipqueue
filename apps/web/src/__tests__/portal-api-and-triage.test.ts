@@ -502,6 +502,53 @@ describe("Wave 2 Phase 2: Portal API, Persistent Limits, 1GB Budget, Triage & Se
       { params: Promise.resolve({ slug, id: attachmentId }) }
     );
     expect([403, 404]).toContain(bobAttRes.status);
+
+    // Host bridge ticket using `project` alias + `iat` + composite UUID `actor_uid` + Cyrillic `role_label` exchanges with 303 and single-use anti-replay
+    const nowAliasSec = Math.floor(Date.now() / 1000);
+    const aliasPayloadB64 = Buffer.from(
+      JSON.stringify({
+        project: slug,
+        actor_uid: "aaaaaaaa-0000-4000-8000-000000000001:aaaaaaaa-0000-4000-8000-000000000002",
+        role_label: "Директор",
+        iat: nowAliasSec,
+        exp: nowAliasSec + 60,
+        jti: crypto.randomUUID()
+      }),
+      "utf8"
+    ).toString("base64url");
+    const aliasSigB64 = crypto
+      .createHmac("sha256", newSecret)
+      .update(aliasPayloadB64)
+      .digest("base64url");
+    const aliasSqTicket = `${aliasPayloadB64}.${aliasSigB64}`;
+
+    const aliasBridgeRes = await portalBridgeGet(
+      makeReq(
+        "GET",
+        `/api/portal/${slug}/bridge?from=%2Fdashboard&v=v110&sq_ticket=${encodeURIComponent(aliasSqTicket)}`
+      ),
+      { params: Promise.resolve({ slug }) }
+    );
+    expect(aliasBridgeRes.status).toBe(303);
+    expect(aliasBridgeRes.headers.get("location")).toBe(`/p/${slug}?from=%2Fdashboard&v=v110`);
+    const { cookiePair: aliasCookie } = extractCookieValue(aliasBridgeRes, `sq_team_${slug}`);
+
+    const aliasItemsRes = await portalItemsGet(
+      makeReq("GET", `/api/portal/${slug}/items`, { cookie: aliasCookie }),
+      { params: Promise.resolve({ slug }) }
+    );
+    expect(aliasItemsRes.status).toBe(200);
+
+    const aliasReplayRes = await portalBridgeGet(
+      makeReq(
+        "GET",
+        `/api/portal/${slug}/bridge?from=%2Fdashboard&v=v110&sq_ticket=${encodeURIComponent(aliasSqTicket)}`
+      ),
+      { params: Promise.resolve({ slug }) }
+    );
+    expect(aliasReplayRes.status).toBe(401);
+    const aliasReplayJson = (await aliasReplayRes.json()) as { code: string };
+    expect(aliasReplayJson.code).toBe("TICKET_REPLAYED");
   });
 
   it("Scenario 2: unauthorized team_bridge returns 401 with zero leaks; public empty project returns 200; team-login and logout work", async () => {

@@ -47,10 +47,10 @@ For `team_bridge` projects, generate a `bridge_secret` in `/admin` -> **Portal**
    }
    ```
 
-   - `slug`: project slug (`^[a-z0-9-]+$`, 1–80 chars).
+   - `slug`: project slug (`^[a-z0-9-]+$`, 1–80 chars; `project` is also accepted as a backward-compatible alias).
    - `actor_uid`: stable, opaque, non-PII user identifier (1–128 chars, e.g. internal user ID `"user_42"` or `"tg:123456789"`). **Never pass emails, phone numbers, or full names.**
    - `role_label`: short optional role label (`<= 64` chars, e.g. `"Manager"` or `""`).
-   - `exp`: integer Unix timestamp in seconds (`now < exp <= now + 300`, maximum TTL is **300 seconds**).
+   - `exp`: integer Unix timestamp in seconds (`now < exp <= now + 300`, maximum TTL is **300 seconds**; an optional `iat` claim is also accepted when `iat < exp` and `exp - iat <= 300`).
    - `jti`: cryptographically random single-use nonce (`8..128` chars). Reusing a ticket returns `401 TICKET_REPLAYED`.
 
 2. Encode the JSON UTF-8 bytes using **unpadded** RFC 4648 `base64url`:

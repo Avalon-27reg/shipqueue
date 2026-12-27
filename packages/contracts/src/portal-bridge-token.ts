@@ -1,17 +1,32 @@
 import { z } from "zod";
 
 export const MAX_PORTAL_BRIDGE_TICKET_TTL_SECONDS = 300;
+export const MAX_PORTAL_BRIDGE_CLOCK_SKEW_SECONDS = 60;
+
+const portalBridgeSlugSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(80)
+  .regex(/^[a-z0-9-]+$/, "slug must be lowercase alphanumeric with hyphens");
 
 export const portalBridgeTicketPayloadSchema = z
   .object({
-    slug: z
-      .string()
-      .trim()
-      .min(1)
-      .max(80)
-      .regex(/^[a-z0-9-]+$/, "slug must be lowercase alphanumeric with hyphens"),
+    slug: portalBridgeSlugSchema,
     actor_uid: z.string().trim().min(1).max(128),
     role_label: z.string().trim().max(64).default(""),
+    exp: z.number().int().positive(),
+    jti: z.string().trim().min(8).max(128)
+  })
+  .strict();
+
+const portalBridgeTicketVerifyInputSchema = z
+  .object({
+    slug: portalBridgeSlugSchema.optional(),
+    project: portalBridgeSlugSchema.optional(),
+    actor_uid: z.string().trim().min(1).max(128),
+    role_label: z.string().trim().max(64).default(""),
+    iat: z.number().int().positive().optional(),
     exp: z.number().int().positive(),
     jti: z.string().trim().min(8).max(128)
   })
@@ -326,27 +341,71 @@ export function verifyPortalBridgeTicket(
     return { ok: false, code: "TICKET_INVALID", error: "Invalid JSON payload" };
   }
 
-  const parsed = portalBridgeTicketPayloadSchema.safeParse(rawObj);
+  const parsed = portalBridgeTicketVerifyInputSchema.safeParse(rawObj);
   if (!parsed.success) {
     return { ok: false, code: "TICKET_INVALID", error: "Ticket payload failed schema validation" };
   }
 
-  const payload = parsed.data;
-  if (options?.expectedSlug !== undefined && payload.slug !== options.expectedSlug) {
+  const rawPayload = parsed.data;
+  if (rawPayload.slug === undefined && rawPayload.project === undefined) {
+    return { ok: false, code: "TICKET_INVALID", error: "Ticket payload failed schema validation" };
+  }
+  if (
+    rawPayload.slug !== undefined &&
+    rawPayload.project !== undefined &&
+    rawPayload.slug !== rawPayload.project
+  ) {
+    return {
+      ok: false,
+      code: "TICKET_INVALID",
+      error: "Ticket slug and project fields conflict"
+    };
+  }
+
+  const resolvedSlug = rawPayload.slug ?? rawPayload.project!;
+  if (options?.expectedSlug !== undefined && resolvedSlug !== options.expectedSlug) {
     return { ok: false, code: "TICKET_SLUG_MISMATCH", error: "Ticket slug does not match project" };
   }
 
   const nowSec = options?.nowSeconds ?? Math.floor(Date.now() / 1000);
-  if (payload.exp <= nowSec) {
+  if (rawPayload.iat !== undefined) {
+    if (rawPayload.iat >= rawPayload.exp) {
+      return {
+        ok: false,
+        code: "TICKET_INVALID",
+        error: "Ticket iat must be strictly before exp"
+      };
+    }
+    if (rawPayload.iat - nowSec > MAX_PORTAL_BRIDGE_CLOCK_SKEW_SECONDS) {
+      return { ok: false, code: "TICKET_INVALID", error: "Ticket iat is in the future" };
+    }
+    if (rawPayload.exp - rawPayload.iat > MAX_PORTAL_BRIDGE_TICKET_TTL_SECONDS) {
+      return {
+        ok: false,
+        code: "TICKET_TTL_EXCEEDED",
+        error: `Ticket TTL exceeds maximum allowed ${MAX_PORTAL_BRIDGE_TICKET_TTL_SECONDS}s`
+      };
+    }
+  }
+
+  if (rawPayload.exp <= nowSec) {
     return { ok: false, code: "TICKET_EXPIRED", error: "Ticket has expired" };
   }
-  if (payload.exp - nowSec > MAX_PORTAL_BRIDGE_TICKET_TTL_SECONDS) {
+  if (rawPayload.exp - nowSec > MAX_PORTAL_BRIDGE_TICKET_TTL_SECONDS) {
     return {
       ok: false,
       code: "TICKET_TTL_EXCEEDED",
       error: `Ticket TTL exceeds maximum allowed ${MAX_PORTAL_BRIDGE_TICKET_TTL_SECONDS}s`
     };
   }
+
+  const payload: PortalBridgeTicketPayload = {
+    slug: resolvedSlug,
+    actor_uid: rawPayload.actor_uid,
+    role_label: rawPayload.role_label,
+    exp: rawPayload.exp,
+    jti: rawPayload.jti
+  };
 
   return { ok: true, payload };
 }

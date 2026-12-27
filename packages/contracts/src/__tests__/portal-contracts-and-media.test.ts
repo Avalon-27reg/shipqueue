@@ -900,4 +900,134 @@ describe("portal-bridge-token: HMAC-SHA256 signing and verification", () => {
     expect(nonCanonicalRes.ok).toBe(false);
     if (!nonCanonicalRes.ok) expect(nonCanonicalRes.code).toBe("TICKET_INVALID_SIGNATURE");
   });
+
+  it("verifies host bridge tickets using project alias, composite actor_uid, Cyrillic role_label, and optional iat while rejecting invalid iat or conflicting slug/project", () => {
+    const signRaw = (obj: Record<string, unknown>) => {
+      const encoded = Buffer.from(JSON.stringify(obj), "utf8").toString("base64url");
+      const sig = crypto.createHmac("sha256", secret).update(encoded).digest("base64url");
+      return `${encoded}.${sig}`;
+    };
+
+    // Valid JWT-style host bridge ticket with `project` + `iat` + composite UUID `actor_uid` + Cyrillic `role_label`
+    const validAliasTicket = signRaw({
+      project: "acme-crm",
+      actor_uid: "aaaaaaaa-0000-4000-8000-000000000001:aaaaaaaa-0000-4000-8000-000000000002",
+      role_label: "Директор",
+      iat: nowSec,
+      exp: nowSec + 60,
+      jti: "06b42236-ce41-466f-b925-d2ba343a6c8f"
+    });
+    const okRes = verifyPortalBridgeTicket(validAliasTicket, secret, {
+      expectedSlug: "acme-crm",
+      nowSeconds: nowSec + 5
+    });
+    expect(okRes.ok).toBe(true);
+    if (okRes.ok) {
+      expect(okRes.payload).toEqual({
+        slug: "acme-crm",
+        actor_uid: "aaaaaaaa-0000-4000-8000-000000000001:aaaaaaaa-0000-4000-8000-000000000002",
+        role_label: "Директор",
+        exp: nowSec + 60,
+        jti: "06b42236-ce41-466f-b925-d2ba343a6c8f"
+      });
+    }
+
+    // Wrong expectedSlug with `project` alias -> TICKET_SLUG_MISMATCH
+    const mismatchRes = verifyPortalBridgeTicket(validAliasTicket, secret, {
+      expectedSlug: "other-app",
+      nowSeconds: nowSec + 5
+    });
+    expect(mismatchRes.ok).toBe(false);
+    if (!mismatchRes.ok) expect(mismatchRes.code).toBe("TICKET_SLUG_MISMATCH");
+
+    // Conflicting `slug` and `project` -> TICKET_INVALID
+    const conflictTicket = signRaw({
+      slug: "acme-crm",
+      project: "other-app",
+      actor_uid: "user-42",
+      role_label: "Admin",
+      exp: nowSec + 60,
+      jti: "jti-conflict-1234"
+    });
+    const conflictRes = verifyPortalBridgeTicket(conflictTicket, secret, {
+      expectedSlug: "acme-crm",
+      nowSeconds: nowSec
+    });
+    expect(conflictRes.ok).toBe(false);
+    if (!conflictRes.ok) expect(conflictRes.code).toBe("TICKET_INVALID");
+
+    // Missing both `slug` and `project` -> TICKET_INVALID
+    const missingSlugTicket = signRaw({
+      actor_uid: "user-42",
+      role_label: "Admin",
+      exp: nowSec + 60,
+      jti: "jti-missing-slug-1"
+    });
+    const missingSlugRes = verifyPortalBridgeTicket(missingSlugTicket, secret, {
+      expectedSlug: "acme-crm",
+      nowSeconds: nowSec
+    });
+    expect(missingSlugRes.ok).toBe(false);
+    if (!missingSlugRes.ok) expect(missingSlugRes.code).toBe("TICKET_INVALID");
+
+    // `iat >= exp` -> TICKET_INVALID
+    const badIatOrderTicket = signRaw({
+      project: "acme-crm",
+      actor_uid: "user-42",
+      iat: nowSec + 60,
+      exp: nowSec + 60,
+      jti: "jti-bad-iat-order"
+    });
+    const badIatOrderRes = verifyPortalBridgeTicket(badIatOrderTicket, secret, {
+      expectedSlug: "acme-crm",
+      nowSeconds: nowSec
+    });
+    expect(badIatOrderRes.ok).toBe(false);
+    if (!badIatOrderRes.ok) expect(badIatOrderRes.code).toBe("TICKET_INVALID");
+
+    // `iat` far in the future (> 60s clock skew) -> TICKET_INVALID
+    const futureIatTicket = signRaw({
+      project: "acme-crm",
+      actor_uid: "user-42",
+      iat: nowSec + 120,
+      exp: nowSec + 180,
+      jti: "jti-future-iat-123"
+    });
+    const futureIatRes = verifyPortalBridgeTicket(futureIatTicket, secret, {
+      expectedSlug: "acme-crm",
+      nowSeconds: nowSec
+    });
+    expect(futureIatRes.ok).toBe(false);
+    if (!futureIatRes.ok) expect(futureIatRes.code).toBe("TICKET_INVALID");
+
+    // `exp - iat > 300s` even if `exp - now <= 300s` -> TICKET_TTL_EXCEEDED
+    const stretchedIatTicket = signRaw({
+      project: "acme-crm",
+      actor_uid: "user-42",
+      iat: nowSec - 250,
+      exp: nowSec + 100,
+      jti: "jti-stretched-ttl"
+    });
+    const stretchedIatRes = verifyPortalBridgeTicket(stretchedIatTicket, secret, {
+      expectedSlug: "acme-crm",
+      nowSeconds: nowSec
+    });
+    expect(stretchedIatRes.ok).toBe(false);
+    if (!stretchedIatRes.ok) expect(stretchedIatRes.code).toBe("TICKET_TTL_EXCEEDED");
+
+    // Unknown extra field still rejected (.strict()) -> TICKET_INVALID
+    const extraFieldTicket = signRaw({
+      project: "acme-crm",
+      actor_uid: "user-42",
+      exp: nowSec + 60,
+      jti: "jti-extra-field-1",
+      unexpected_claim: true
+    });
+    const extraFieldRes = verifyPortalBridgeTicket(extraFieldTicket, secret, {
+      expectedSlug: "acme-crm",
+      nowSeconds: nowSec
+    });
+    expect(extraFieldRes.ok).toBe(false);
+    if (!extraFieldRes.ok) expect(extraFieldRes.code).toBe("TICKET_INVALID");
+  });
 });
