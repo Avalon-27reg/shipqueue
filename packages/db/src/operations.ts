@@ -229,7 +229,13 @@ export async function appendRunEventTx(
   }
 
   const incremented = await tx.execute<{ last_event_seq: string | number }>(
-    sql`UPDATE projects SET last_event_seq = last_event_seq + 1 WHERE id = ${input.projectId} RETURNING last_event_seq`
+    sql`UPDATE projects p
+           SET last_event_seq = GREATEST(
+                 p.last_event_seq,
+                 COALESCE((SELECT MAX(e.seq) FROM run_events e WHERE e.project_id = p.id), 0)
+               ) + 1
+         WHERE p.id = ${input.projectId}
+     RETURNING last_event_seq`
   );
 
   const nextSeq = Number(incremented.rows[0]?.last_event_seq);

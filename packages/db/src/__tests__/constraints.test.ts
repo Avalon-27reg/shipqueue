@@ -318,6 +318,51 @@ describe("Wave 1 DB constraints and transactional operations", () => {
     }
   });
 
+  it("self-heals projects.last_event_seq when run_events contains rows ahead of last_event_seq", async () => {
+    const project = await createProjectFixture("seq-self-heal");
+    const pkg = await createPackageFixture(project.id, "PKG-SEQ-HEAL");
+    const [run] = await db
+      .insert(runs)
+      .values({ packageId: pkg.id, projectId: project.id, status: "EXECUTING" })
+      .returning();
+    if (!run) throw new Error("Missing run");
+
+    const ev1 = await appendRunEvent(db, {
+      runId: run.id,
+      projectId: project.id,
+      eventType: "phase.started",
+      level: "info",
+      message: "Normal event 1"
+    });
+    expect(Number(ev1.seq)).toBe(1);
+
+    // Simulate out-of-band SQL repair / backfill inserting seq=2 and seq=3 without advancing projects.last_event_seq
+    await pool.query(
+      "INSERT INTO run_events (run_id, project_id, seq, event_type, level, message) VALUES ($1, $2, 2, 'ship.completed', 'info', 'Manual 2'), ($1, $2, 3, 'ship.completed', 'info', 'Manual 3')",
+      [run.id, project.id]
+    );
+    const staleCounter = await pool.query<{ last_event_seq: string }>(
+      "SELECT last_event_seq FROM projects WHERE id = $1",
+      [project.id]
+    );
+    expect(Number(staleCounter.rows[0]?.last_event_seq)).toBe(1);
+
+    const healedEv = await appendRunEvent(db, {
+      runId: run.id,
+      projectId: project.id,
+      eventType: "phase.completed",
+      level: "info",
+      message: "Should self-heal to seq 4 without 23505 collision"
+    });
+    expect(Number(healedEv.seq)).toBe(4);
+
+    const updatedCounter = await pool.query<{ last_event_seq: string }>(
+      "SELECT last_event_seq FROM projects WHERE id = $1",
+      [project.id]
+    );
+    expect(Number(updatedCounter.rows[0]?.last_event_seq)).toBe(4);
+  });
+
   it("enforces owner_decisions idempotency by idempotency_key and blocks self-dependencies", async () => {
     const project = await createProjectFixture("idempotency");
     const pkg = await createPackageFixture(project.id, "PKG-IDEM");
