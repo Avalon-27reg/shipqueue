@@ -1,6 +1,10 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { buildClaudeArgs } from "../claude.js";
-import { buildCodexArgs } from "../codex.js";
+import { adaptCodexReadOnlyPrompt, buildCodexArgs, createCodexAdapter } from "../codex.js";
 import {
   extractJsonObject,
   parseAgyJsonOutput,
@@ -147,5 +151,84 @@ describe("json-extract and adapter CLI arg builders", () => {
 
     const parsed = parseCodexNdjson(ndjson);
     expect(parsed.errorMessage).toContain("usage limit");
+  });
+
+  it("adapts read-only audit/review/premerge prompts for Codex (-s read-only) while leaving implement prompts unchanged", async () => {
+    const thisDir = path.dirname(fileURLToPath(import.meta.url));
+    const auditMdPath = path.resolve(thisDir, "../../../../../packages/contracts/prompts/audit.md");
+    const rawAuditMd = await fs.readFile(auditMdPath, "utf8");
+
+    const adaptedAudit = adaptCodexReadOnlyPrompt(rawAuditMd);
+    expect(adaptedAudit).not.toContain("attempting any shell command will immediately abort your turn");
+    expect(adaptedAudit).not.toContain("Use **ONLY** your built-in read-only file/search tools");
+    expect(adaptedAudit).toContain("Codex");
+    expect(adaptedAudit).toContain("read-only file inspection commands");
+    // Must preserve the prerequisite blocked rule right after the sandbox sentence
+    expect(adaptedAudit).toContain('If a file referenced by a prerequisite package does not exist yet in the repository, set `"status": "blocked"`');
+
+    const rawReview =
+      'Independently review phase "Phase 1".\n\nIMPORTANT SANDBOX NOTE: Shell/terminal command execution is strictly disabled in this read-only review sandbox and attempting a shell command will abort your turn. Use ONLY built-in read-only file/search tools (Read/Glob/Grep).\n\nDiff:\n...';
+    const adaptedReview = adaptCodexReadOnlyPrompt(rawReview);
+    expect(adaptedReview).not.toContain("attempting a shell command will abort your turn");
+    expect(adaptedReview).not.toContain("Use ONLY built-in read-only file/search tools");
+    expect(adaptedReview).toContain("Codex -s read-only");
+
+    const rawPremerge =
+      'Perform strict 4-point premerge check.\nIMPORTANT SANDBOX NOTE: Your PREMERGE reviewer process runs inside an isolated read-only sandbox where shell command execution is disabled by security policy. Do NOT try to run shell commands and NEVER mark `regression.status` as "unchecked" merely because shell execution is forbidden in your read-only sandbox.';
+    const adaptedPremerge = adaptCodexReadOnlyPrompt(rawPremerge);
+    expect(adaptedPremerge).not.toContain("Do NOT try to run shell commands");
+    expect(adaptedPremerge).toContain("Codex -s read-only");
+    expect(adaptedPremerge).toContain('NEVER mark `regression.status` as "unchecked"');
+
+    // Subprocess check: audit/readOnly rewrites prompt, implement leaves prompt untouched
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "sq-codex-ro-prompt-"));
+    try {
+      const seenLog = path.join(tmpDir, "seen.json");
+      const fakeCodex = path.join(tmpDir, "fake-codex.mjs");
+      await fs.writeFile(
+        fakeCodex,
+        [
+          "#!/usr/bin/env node",
+          'import fs from "node:fs";',
+          "const argv = process.argv.slice(2);",
+          "const prev = fs.existsSync(" + JSON.stringify(seenLog) + ") ? JSON.parse(fs.readFileSync(" + JSON.stringify(seenLog) + ', "utf8")) : [];',
+          "prev.push(argv);",
+          "fs.writeFileSync(" + JSON.stringify(seenLog) + ", JSON.stringify(prev), 'utf8');",
+          'console.log(JSON.stringify({ type: "item.completed", item: { id: "1", type: "agent_message", text: "{\\"status\\":\\"ready\\"}" } }));'
+        ].join("\n"),
+        { mode: 0o755 }
+      );
+
+      const adapter = createCodexAdapter(fakeCodex);
+      await adapter.run({
+        role: "audit",
+        model: "gpt-6.1-sol",
+        cwd: tmpDir,
+        prompt: rawAuditMd,
+        readOnly: true
+      });
+      await adapter.run({
+        role: "implement",
+        model: "gpt-6.1-sol",
+        cwd: tmpDir,
+        prompt: rawReview,
+        readOnly: false
+      });
+
+      const recorded = JSON.parse(await fs.readFile(seenLog, "utf8")) as string[][];
+      expect(recorded).toHaveLength(2);
+      const auditArgv = recorded[0]!;
+      expect(auditArgv).toContain("read-only");
+      expect(auditArgv[auditArgv.length - 1]).not.toContain(
+        "attempting any shell command will immediately abort your turn"
+      );
+      expect(auditArgv[auditArgv.length - 1]).toContain("read-only file inspection commands");
+
+      const implArgv = recorded[1]!;
+      expect(implArgv).toContain("workspace-write");
+      expect(implArgv[implArgv.length - 1]).toBe(rawReview);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

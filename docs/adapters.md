@@ -24,6 +24,8 @@ All agent adapters execute asynchronously inside `runInSandbox()` with an epheme
 | `claude` | `audit`, `implement`, `review` | `claude -p --output-format json --permission-mode plan --model <m> -- <prompt>` | `claude -p --output-format json --model <m> -- <prompt>` | `parseClaudeJsonOutput` |
 
 > **Important (`agy` CLI invariant):** `agy` strictly never combines `--mode plan` with `--disable-slash-commands`. Read-only calls pass `--mode plan`; write calls pass `--dangerously-skip-permissions --disable-slash-commands`.
+>
+> **Important (`codex` read-only sandbox prompt adaptation):** Unlike `agy`, `claude`, and `opencode` (which expose dedicated `Read`/`Glob`/`Grep` tools and forbid shell calls in read-only mode), `codex exec -s read-only` provides file inspection strictly through its kernel-enforced read-only command tool. When `sandboxMode === "read-only"`, `createCodexAdapter()` rewrites generic `Read/Glob/Grep`-only sandbox notes via `adaptCodexReadOnlyPrompt()` so Codex can run read-only file/search commands (`rg`, `cat`, `sed -n`, `find`, `ls`, `git show`, `git diff`) while writes, builds, tests, and network access remain forbidden.
 
 ### 1.2 `provider_pools` Configuration (`1 pool = 1 quota`)
 
