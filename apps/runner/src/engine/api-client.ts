@@ -320,6 +320,17 @@ export interface RunnerApiClient {
     recovered_pool_ids?: string[];
     base_ref_sha_by_project?: Record<string, string>;
     force?: boolean;
+    routing_snapshot?: {
+      min_independent_review_families: number;
+      non_disabled_cloud_review_families: string[];
+      non_disabled_cloud_premerge_families: string[];
+      healthy_pools: Array<{
+        id: string;
+        family: string;
+        roles: Array<"implement" | "audit" | "review" | "premerge">;
+        local_fallback: boolean;
+      }>;
+    };
   }): Promise<{ woken_run_ids: string[]; re_audit_run_ids: string[] }>;
   uploadRunArtifact?(input: {
     run_id: string;
@@ -661,6 +672,17 @@ export class HttpRunnerApiClient implements RunnerApiClient {
     recovered_pool_ids?: string[];
     base_ref_sha_by_project?: Record<string, string>;
     force?: boolean;
+    routing_snapshot?: {
+      min_independent_review_families: number;
+      non_disabled_cloud_review_families: string[];
+      non_disabled_cloud_premerge_families: string[];
+      healthy_pools: Array<{
+        id: string;
+        family: string;
+        roles: Array<"implement" | "audit" | "review" | "premerge">;
+        local_fallback: boolean;
+      }>;
+    };
   }): Promise<{ woken_run_ids: string[]; re_audit_run_ids: string[] }> {
     return this.postJson("/api/runner/providers/wake-waiting-quota", input);
   }

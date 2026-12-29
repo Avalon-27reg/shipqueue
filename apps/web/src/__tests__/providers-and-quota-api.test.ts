@@ -654,4 +654,144 @@ describe("Phase 1A: WAITING_QUOTA transitions, pause_origin, and /api/runner/pro
     expect(row?.quotaOriginStatus).toBeNull();
     expect(row?.resumeAt).toBeNull();
   });
+
+  it("8. routing_snapshot prevents false wake storms when only incompatible/Zarubin-reserved pools are healthy, and auto-wakes on weekly quota recovery", async () => {
+    const claimed = await seedClaimedRun("wq-weekly-smart-wake");
+
+    // Advance run into EXECUTING (complex, executor_families=["openai","anthropic"], Phase 1 committed)
+    await transitionPost(
+      makeRequest(
+        "POST",
+        "/api/runner/transition",
+        {
+          run_id: claimed.run.id,
+          to_status: "EXECUTING",
+          base_trunk_sha: "1111111111111111111111111111111111111111",
+          head_commit_sha: "2222222222222222222222222222222222222222",
+          scope_files_json: ["src/ai-timeout.ts"],
+          executor_families_json: ["openai", "anthropic"],
+          tier: "complex",
+          local_eligible: false,
+          checkpoint: {
+            step_key: "phase:1",
+            commit_sha: "2222222222222222222222222222222222222222",
+            payload_json: { title: "Phase 1" }
+          }
+        },
+        runnerToken
+      )
+    );
+
+    // Put run into WAITING_QUOTA waiting on implement/complex with resume_at far in the future (or after runner restart)
+    await transitionPost(
+      makeRequest(
+        "POST",
+        "/api/runner/transition",
+        {
+          run_id: claimed.run.id,
+          to_status: "WAITING_QUOTA",
+          head_commit_sha: "2222222222222222222222222222222222222222",
+          resume_at: new Date(Date.now() + 3 * 86_400_000).toISOString(),
+          executor_families_json: ["openai", "anthropic"],
+          tier: "complex",
+          local_eligible: false,
+          reason: "All 2 eligible pool(s) for implement/complex are in cooldown or exhausted"
+        },
+        runnerToken
+      )
+    );
+
+    // Case A: local-qwen recovers, and agy-gemini (google) is healthy, while agy-claude & codex-reserve are still on weekly cooldown.
+    // Because non_disabled_cloud_review_families = ["google", "anthropic"], google MUST stay reserved as independent reviewer,
+    // and local-qwen is local_fallback (ineligible for complex). Even with trunk drift, run MUST NOT false-wake or lose head_commit_sha!
+    const falseWakeRes = await wakeWaitingQuotaPost(
+      makeRequest(
+        "POST",
+        "/api/runner/providers/wake-waiting-quota",
+        {
+          project_slugs: [claimed.project.slug],
+          recovered_pool_ids: ["local-qwen"],
+          base_ref_sha_by_project: {
+            [claimed.project.slug]: "1111111111111111111111111111111111111111"
+          },
+          routing_snapshot: {
+            min_independent_review_families: 1,
+            non_disabled_cloud_review_families: ["google", "anthropic"],
+            non_disabled_cloud_premerge_families: ["google", "anthropic"],
+            healthy_pools: [
+              {
+                id: "local-qwen",
+                family: "qwen",
+                roles: ["implement"],
+                local_fallback: true
+              },
+              {
+                id: "agy-gemini",
+                family: "google",
+                roles: ["implement", "audit", "review", "premerge"],
+                local_fallback: false
+              }
+            ]
+          }
+        },
+        runnerToken
+      )
+    );
+    expect(falseWakeRes.status).toBe(200);
+    const falseWakeJson = (await falseWakeRes.json()) as { woken_run_ids: string[] };
+    expect(falseWakeJson.woken_run_ids).not.toContain(claimed.run.id);
+
+    const [stillSleeping] = await db.select().from(runs).where(eq(runs.id, claimed.run.id));
+    expect(stillSleeping?.status).toBe("WAITING_QUOTA");
+    expect(stillSleeping?.headCommitSha).toBe("2222222222222222222222222222222222222222");
+
+    // Case B: Weekly limit on agy-claude (anthropic) resets (even across a runner restart where recovered_pool_ids is empty!)
+    // -> anthropic is in healthy_pools -> run wakes immediately back to EXECUTING!
+    const realWakeRes = await wakeWaitingQuotaPost(
+      makeRequest(
+        "POST",
+        "/api/runner/providers/wake-waiting-quota",
+        {
+          project_slugs: [claimed.project.slug],
+          recovered_pool_ids: [],
+          base_ref_sha_by_project: {
+            [claimed.project.slug]: "1111111111111111111111111111111111111111"
+          },
+          routing_snapshot: {
+            min_independent_review_families: 1,
+            non_disabled_cloud_review_families: ["google", "anthropic"],
+            non_disabled_cloud_premerge_families: ["google", "anthropic"],
+            healthy_pools: [
+              {
+                id: "local-qwen",
+                family: "qwen",
+                roles: ["implement"],
+                local_fallback: true
+              },
+              {
+                id: "agy-gemini",
+                family: "google",
+                roles: ["implement", "audit", "review", "premerge"],
+                local_fallback: false
+              },
+              {
+                id: "agy-claude",
+                family: "anthropic",
+                roles: ["implement", "audit", "review", "premerge"],
+                local_fallback: false
+              }
+            ]
+          }
+        },
+        runnerToken
+      )
+    );
+    expect(realWakeRes.status).toBe(200);
+    const realWakeJson = (await realWakeRes.json()) as { woken_run_ids: string[] };
+    expect(realWakeJson.woken_run_ids).toContain(claimed.run.id);
+
+    const [wokenRow] = await db.select().from(runs).where(eq(runs.id, claimed.run.id));
+    expect(wokenRow?.status).toBe("EXECUTING");
+    expect(wokenRow?.headCommitSha).toBe("2222222222222222222222222222222222222222");
+  });
 });

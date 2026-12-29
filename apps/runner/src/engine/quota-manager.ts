@@ -313,6 +313,33 @@ export class QuotaManager {
     return next;
   }
 
+  async markHealthyOnSuccess(
+    pool: ProviderPoolConfig,
+    now: Date = new Date()
+  ): Promise<void> {
+    const current = this.healthMap.get(pool.id);
+    if (!current || current.status === "disabled") {
+      return;
+    }
+    if (
+      current.status === "healthy" &&
+      current.consecutive_failures === 0 &&
+      current.last_error === null &&
+      current.cooldown_until === null
+    ) {
+      return;
+    }
+    const next: ProviderHealthState = {
+      ...current,
+      status: "healthy",
+      cooldown_until: null,
+      consecutive_failures: 0,
+      last_error: null,
+      last_probe_at: current.last_probe_at ?? now.toISOString()
+    };
+    await this.persistHealth(next, false);
+  }
+
   async markTransientUnavailable(
     pool: ProviderPoolConfig,
     rawError: string,
@@ -393,14 +420,13 @@ export class QuotaManager {
           return { poolId: pool.id, recovered: wasUnavailable, status: "healthy" };
         }
 
-        const nextStatus = current.status === "exhausted" ? "exhausted" : "cooldown";
+        const resolvedCooldownUntil = pacing.cooldownUntil ?? current.cooldown_until;
+        const nextStatus =
+          current.status === "exhausted" && !resolvedCooldownUntil ? "exhausted" : "cooldown";
         const next: ProviderHealthState = {
           ...current,
           status: nextStatus,
-          cooldown_until:
-            nextStatus === "cooldown"
-              ? (pacing.cooldownUntil ?? current.cooldown_until)
-              : null,
+          cooldown_until: nextStatus === "cooldown" ? resolvedCooldownUntil : null,
           remaining_5h_pct: parsed.remaining5hPct,
           remaining_weekly_pct: parsed.remainingWeeklyPct,
           last_probe_at: now.toISOString(),
@@ -509,6 +535,8 @@ export class QuotaManager {
     }
 
     // probe_kind === "none": exhausted never recovers by timer; cooldown recovers once now >= cooldown_until
+    // Preserve consecutive_failures until a real adapter call succeeds (markHealthyOnSuccess) so
+    // unparsed weekly limits escalate exponential backoff instead of looping every 60s.
     if (current.status === "exhausted") {
       if (current.probe_requested_at !== null) {
         await this.persistHealth(
@@ -525,8 +553,6 @@ export class QuotaManager {
           ...current,
           status: "healthy",
           cooldown_until: null,
-          consecutive_failures: 0,
-          last_error: null,
           last_probe_at: now.toISOString(),
           probe_requested_at: null
         };
@@ -565,11 +591,19 @@ export class QuotaManager {
             ? Number.isNaN(lastProbeMs) ||
               now.getTime() - lastProbeMs >= AGY_USAGE_HEALTHY_PROBE_INTERVAL_MS
             : false;
+      const cooldownTs = health?.cooldown_until ? Date.parse(health.cooldown_until) : Number.NaN;
+      const cooldownElapsed =
+        !health?.cooldown_until || Number.isNaN(cooldownTs) || now.getTime() >= cooldownTs;
       const shouldProbe =
-        !health ||
-        health.status === "cooldown" ||
-        health.probe_requested_at !== null ||
-        (health.status === "healthy" && periodicRefreshDue);
+        pool.probe_kind === "agy_usage"
+          ? !health ||
+            health.probe_requested_at !== null ||
+            (health.status === "cooldown" && cooldownElapsed) ||
+            (health.status !== "disabled" && periodicRefreshDue)
+          : !health ||
+            health.status === "cooldown" ||
+            health.probe_requested_at !== null ||
+            (health.status === "healthy" && periodicRefreshDue);
 
       if (shouldProbe) {
         const outcome = await this.probePool(pool, now);

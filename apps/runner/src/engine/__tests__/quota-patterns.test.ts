@@ -70,4 +70,97 @@ describe("quota-patterns classifier", () => {
     expect(classifyQuotaError("AssertionError: expected 200 to be 404", 1).kind).toBe("none");
     expect(classifyQuotaError("", 0).kind).toBe("none");
   });
+
+  it("parses Codex/Claude human-readable intraday, multi-day weekly, weekday, epoch-pipe, and compound relative reset times", () => {
+    const refNow = new Date("2026-12-29T12:09:00Z");
+
+    // 1. Compound relative durations ("2 days, 4 hours", "1d 6h 30m")
+    const compound = classifyQuotaError(
+      "Weekly usage limit reached; try again in 2 days, 4 hours and 30 minutes.",
+      1,
+      refNow
+    );
+    expect(compound.kind).toBe("rate_limit");
+    expect(compound.retryAfterSec).toBe(2 * 86_400 + 4 * 3600 + 30 * 60);
+
+    // 2. Codex intraday time with explicit timezone ("try again at 3:38 PM (UTC)")
+    const codexIntraday = classifyQuotaError(
+      "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 3:38 PM (UTC).",
+      1,
+      refNow
+    );
+    expect(codexIntraday.kind).toBe("rate_limit");
+    expect(codexIntraday.resetAtIso).toBe("2026-12-29T15:38:00.000Z");
+
+    // 3. Intraday time already passed today -> rolls over to tomorrow (+24h)
+    const codexNextDay = classifyQuotaError(
+      "You've hit your usage limit or try again at 9:15 AM (UTC).",
+      1,
+      refNow
+    );
+    expect(codexNextDay.kind).toBe("rate_limit");
+    expect(codexNextDay.resetAtIso).toBe("2026-12-30T09:15:00.000Z");
+
+    // 4. Multi-day weekly reset with explicit year ("try again at Jan 4, 2027, 3:38 PM (UTC)" and "Weekday, Month Day")
+    const weeklyWithYear = classifyQuotaError(
+      "Weekly plan limit reached. Please try again at Jan 4, 2027, 3:38 PM (UTC).",
+      1,
+      refNow
+    );
+    expect(weeklyWithYear.kind).toBe("rate_limit");
+    expect(weeklyWithYear.resetAtIso).toBe("2027-01-04T15:38:00.000Z");
+
+    const weeklyWeekdayMonth = classifyQuotaError(
+      "Weekly plan limit reached. Try again on Monday, Jan 4, 2027 at 3:38 PM (UTC).",
+      1,
+      refNow
+    );
+    expect(weeklyWeekdayMonth.kind).toBe("rate_limit");
+    expect(weeklyWeekdayMonth.resetAtIso).toBe("2027-01-04T15:38:00.000Z");
+
+    const weeklyDayFirst = classifyQuotaError(
+      "Weekly plan limit reached; resets on 4 Jan 2027 at 15:38 UTC.",
+      1,
+      refNow
+    );
+    expect(weeklyDayFirst.kind).toBe("rate_limit");
+    expect(weeklyDayFirst.resetAtIso).toBe("2027-01-04T15:38:00.000Z");
+
+    // 5. Multi-day weekly reset across Dec -> Jan year boundary WITHOUT explicit year
+    const weeklyCrossYear = classifyQuotaError(
+      "Weekly limit reached ∙ resets Jan 2 at 4pm (UTC)",
+      1,
+      refNow
+    );
+    expect(weeklyCrossYear.kind).toBe("rate_limit");
+    expect(weeklyCrossYear.resetAtIso).toBe("2027-01-02T16:00:00.000Z");
+
+    // 6. Weekday + time ("try again on Thursday at 3:38 PM (UTC)" from Tue Dec 29 -> Thu Dec 31)
+    const weeklyWeekday = classifyQuotaError(
+      "Weekly usage limit hit; try again on Thursday at 3:38 PM (UTC).",
+      1,
+      refNow
+    );
+    expect(weeklyWeekday.kind).toBe("rate_limit");
+    expect(weeklyWeekday.resetAtIso).toBe("2026-12-31T15:38:00.000Z");
+
+    // 7. Claude CLI pipe-epoch format ("Claude AI usage limit reached|1798819200")
+    const epochSec = Math.floor(Date.parse("2027-01-01T16:00:00Z") / 1000);
+    const claudeEpoch = classifyQuotaError(
+      `Claude AI usage limit reached|${epochSec}`,
+      1,
+      refNow
+    );
+    expect(claudeEpoch.kind).toBe("rate_limit");
+    expect(claudeEpoch.resetAtIso).toBe("2027-01-01T16:00:00.000Z");
+
+    // 8. Subscription quota message mentioning "out of credits" WITH an explicit reset window is rate_limit (auto-recoverable), NOT permanent exhausted
+    const recoverableCredits = classifyQuotaError(
+      "You are out of credits for this weekly window; resets at 2027-01-02T12:00:00Z",
+      1,
+      refNow
+    );
+    expect(recoverableCredits.kind).toBe("rate_limit");
+    expect(recoverableCredits.resetAtIso).toBe("2027-01-02T12:00:00Z");
+  });
 });

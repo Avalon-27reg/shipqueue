@@ -2089,4 +2089,139 @@ describe("Phase 1A: provider_pools, adapters (agy + opencode), ModelRouter, Quot
     expect(quotaManager.getHealth("local-qwen")?.status).toBe("cooldown");
     expect(quotaManager.getHealth("codex-reserve")?.status).toBe("cooldown");
   });
+
+  it("20. weekly limit auto-resume: escalates probe_kind=none backoff until real execution succeeds, auto-recovers agy_usage from exhausted on weekly reset, and avoids false wake storms", async () => {
+    const pools: ProviderPoolConfig[] = [
+      {
+        id: "codex-reserve",
+        adapter: "codex",
+        family: "openai",
+        models_by_tier: { standard: "gpt-6.1-sol", complex: "gpt-6.1-sol", review: "gpt-6.1-sol" },
+        roles: ["implement"],
+        priority: 10,
+        max_concurrency: 1,
+        local_fallback: false,
+        probe_kind: "none",
+        min_quota_pct: 15
+      },
+      {
+        id: "agy-claude",
+        adapter: "agy",
+        family: "anthropic",
+        usage_group: "Claude and GPT models",
+        models_by_tier: {
+          standard: "claude-sonnet-5-5-low",
+          complex: "claude-sonnet-5-5-medium",
+          review: "claude-sonnet-5-5-low"
+        },
+        roles: ["implement", "audit", "review", "premerge"],
+        priority: 15,
+        max_concurrency: 1,
+        local_fallback: false,
+        probe_kind: "agy_usage",
+        min_quota_pct: 10,
+        daily_pace_pct: 5
+      },
+      {
+        id: "agy-gemini",
+        adapter: "agy",
+        family: "google",
+        usage_group: "Gemini Models",
+        models_by_tier: {
+          standard: "gemini-4-carbon-medium",
+          complex: "gemini-4-neon-medium",
+          review: "gemini-4-carbon-medium"
+        },
+        roles: ["implement", "audit", "review", "premerge"],
+        priority: 80,
+        reserve: true,
+        max_concurrency: 1,
+        local_fallback: false,
+        probe_kind: "agy_usage",
+        min_quota_pct: 10
+      }
+    ];
+
+    let claudeWeeklyFrac = 0.02;
+    let agyProbeCalls = 0;
+    const qm = new QuotaManager({
+      pools,
+      runAgyUsage: async () => {
+        agyProbeCalls += 1;
+        return JSON.stringify({
+          status: "SUCCESS",
+          command: {
+            name: "usage",
+            data: {
+              groups: [
+                {
+                  name: "Claude and GPT models",
+                  buckets: [
+                    { window: "weekly", remaining_fraction: claudeWeeklyFrac, reset_time: "2026-12-31T16:13:45Z" },
+                    { window: "5h", remaining_fraction: 1.0, reset_time: "2026-12-29T18:00:00Z" }
+                  ]
+                },
+                {
+                  name: "Gemini Models",
+                  buckets: [
+                    { window: "weekly", remaining_fraction: 0.92, reset_time: "2026-12-31T14:01:42Z" },
+                    { window: "5h", remaining_fraction: 0.93, reset_time: "2026-12-29T15:00:00Z" }
+                  ]
+                }
+              ]
+            }
+          }
+        });
+      }
+    });
+
+    // (a) probe_kind="none" MUST preserve consecutive_failures across timer expiry until markHealthyOnSuccess
+    const t0 = new Date("2026-12-29T12:00:00Z");
+    const rl1 = await qm.markRateLimited(pools[0]!, { kind: "rate_limit" }, "Weekly usage limit reached", t0);
+    expect(rl1.consecutive_failures).toBe(1);
+    expect(rl1.cooldown_until).toBe("2026-12-29T12:01:00.000Z");
+
+    // Timer expires -> transitions to healthy for a trial call, keeping consecutive_failures = 1
+    const probeTrial = await qm.probePool(pools[0]!, new Date("2026-12-29T12:01:05Z"));
+    expect(probeTrial.recovered).toBe(true);
+    expect(qm.getHealth("codex-reserve")?.status).toBe("healthy");
+    expect(qm.getHealth("codex-reserve")?.consecutive_failures).toBe(1);
+
+    // Next trial still hits weekly limit -> backoff doubles to 120s instead of looping forever at 60s!
+    const t1 = new Date("2026-12-29T12:01:10Z");
+    const rl2 = await qm.markRateLimited(pools[0]!, { kind: "rate_limit" }, "Weekly usage limit reached", t1);
+    expect(rl2.consecutive_failures).toBe(2);
+    expect(rl2.cooldown_until).toBe("2026-12-29T12:03:10.000Z");
+
+    // Once weekly limit actually resets and an adapter call succeeds, markHealthyOnSuccess resets consecutive_failures to 0
+    await qm.markHealthyOnSuccess(pools[0]!, new Date("2026-12-29T12:04:00Z"));
+    expect(qm.getHealth("codex-reserve")?.status).toBe("healthy");
+    expect(qm.getHealth("codex-reserve")?.consecutive_failures).toBe(0);
+    expect(qm.getHealth("codex-reserve")?.last_error).toBeNull();
+
+    // (b) agy_usage pool marked exhausted converts to timed cooldown when usage API reports reset_time,
+    // avoids 1-minute probe spam while far before cooldown_until, and auto-recovers when weekly limit resets!
+    await qm.markExhausted(pools[1]!, "out of credits on weekly bucket", t0);
+    expect(qm.getHealth("agy-claude")?.status).toBe("exhausted");
+
+    // Periodic probeAll (>5m later) probes exhausted agy_usage pool and sets exact weekly cooldown_until
+    agyProbeCalls = 0;
+    await qm.probeAll(new Date("2026-12-29T12:06:00Z"));
+    expect(agyProbeCalls).toBe(2); // claude + gemini
+    expect(qm.getHealth("agy-claude")?.status).toBe("cooldown");
+    expect(qm.getHealth("agy-claude")?.cooldown_until).toBe("2026-12-31T16:13:45Z");
+
+    // 1 minute later (before 5m periodic refresh and far before Dec 31 cooldown_until) -> 0 redundant agy spawns
+    agyProbeCalls = 0;
+    await qm.probeAll(new Date("2026-12-29T12:07:00Z"));
+    expect(agyProbeCalls).toBe(0);
+
+    // At weekly reset time (2026-12-31T16:13:46Z), weekly quota refreshes to 100% -> immediate probe & auto-recovery!
+    claudeWeeklyFrac = 1.0;
+    const resetRes = await qm.probeAll(new Date("2026-12-31T16:13:46Z"));
+    expect(agyProbeCalls).toBeGreaterThanOrEqual(1);
+    expect(resetRes.recoveredPoolIds).toContain("agy-claude");
+    expect(qm.getHealth("agy-claude")?.status).toBe("healthy");
+    expect(qm.getHealth("agy-claude")?.remaining_weekly_pct).toBe(100);
+  });
 });

@@ -20,6 +20,7 @@ import { resolveRuntimeGitSha } from "@shipqueue/contracts/runtime-git-sha";
 import type { AgentAdapter } from "./adapters/index.js";
 import {
   normalizeProviderPools,
+  resolvePoolFamily,
   type ProjectConfig,
   type RunnerConfig
 } from "./config.js";
@@ -471,7 +472,8 @@ export class ShipQueueDaemon {
     const probe = await this.quotaManager.probeAll(now);
     let wokenRunIds: string[] = [];
 
-    const hasHealthyPool = Array.from(this.quotaManager.getHealthMap().values()).some(
+    const healthMap = this.quotaManager.getHealthMap();
+    const hasHealthyPool = Array.from(healthMap.values()).some(
       (h) => h.status === "healthy"
     );
 
@@ -481,11 +483,58 @@ export class ShipQueueDaemon {
         const sha = await getRefSha(projCfg.repo_path, projCfg.base_ref).catch(() => null);
         if (sha) baseRefShaByProject[slug] = sha;
       }
+
+      const normalizedPools = normalizeProviderPools(this.config);
+      const getStatus = (poolId: string) => healthMap.get(poolId)?.status ?? "healthy";
+      const nonDisabledCloudReviewFamilies = Array.from(
+        new Set(
+          normalizedPools
+            .filter(
+              (p) =>
+                !p.local_fallback &&
+                p.roles.includes("review") &&
+                getStatus(p.id) !== "disabled"
+            )
+            .map((p) => resolvePoolFamily(p))
+        )
+      );
+      const nonDisabledCloudPremergeFamilies = Array.from(
+        new Set(
+          normalizedPools
+            .filter(
+              (p) =>
+                !p.local_fallback &&
+                p.roles.includes("premerge") &&
+                getStatus(p.id) !== "disabled"
+            )
+            .map((p) => resolvePoolFamily(p))
+        )
+      );
+      const healthyPools = normalizedPools
+        .filter((p) => getStatus(p.id) === "healthy")
+        .map((p) => ({
+          id: p.id,
+          family: resolvePoolFamily(p),
+          roles: [...p.roles],
+          local_fallback: Boolean(p.local_fallback)
+        }));
+
       const wakeRes = await this.apiClient
         .wakeWaitingQuota({
           project_slugs: Object.keys(this.config.projects),
           recovered_pool_ids: probe.recoveredPoolIds,
-          base_ref_sha_by_project: baseRefShaByProject
+          base_ref_sha_by_project: baseRefShaByProject,
+          ...(normalizedPools.length > 0
+            ? {
+                routing_snapshot: {
+                  min_independent_review_families:
+                    this.config.routing?.min_independent_review_families ?? 1,
+                  non_disabled_cloud_review_families: nonDisabledCloudReviewFamilies,
+                  non_disabled_cloud_premerge_families: nonDisabledCloudPremergeFamilies,
+                  healthy_pools: healthyPools
+                }
+              }
+            : {})
         })
         .catch(() => ({ woken_run_ids: [], re_audit_run_ids: [] }));
       wokenRunIds = wakeRes.woken_run_ids;

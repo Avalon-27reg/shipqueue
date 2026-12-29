@@ -488,6 +488,8 @@ export class HarnessRunner {
                 continue;
               }
             }
+          } else {
+            await this.quotaManager.markHealthyOnSuccess(candidate.pool);
           }
 
           return {
@@ -759,7 +761,10 @@ export class HarnessRunner {
       reason: string,
       earliestResumeAt: string | null,
       allCloudExhausted: boolean,
-      options?: { skipWipCommit?: boolean }
+      options?: {
+        skipWipCommit?: boolean;
+        waitingRole?: "implement" | "audit" | "review" | "premerge";
+      }
     ): Promise<HarnessRunOutcome> => {
       if (
         !options?.skipWipCommit &&
@@ -774,7 +779,8 @@ export class HarnessRunner {
       await this.emitEvent(claimed, "quota.wait", reason, "warn", {
         resume_at: earliestResumeAt,
         all_cloud_exhausted: allCloudExhausted,
-        executor_families: Array.from(executorFamilies)
+        executor_families: Array.from(executorFamilies),
+        ...(options?.waitingRole ? { waiting_role: options.waitingRole } : {})
       });
       if (allCloudExhausted) {
         await this.emitEvent(
@@ -850,7 +856,10 @@ export class HarnessRunner {
               sel.reason,
               sel.earliestResumeAt,
               sel.allCloudExhausted,
-              { skipWipCommit: options?.skipWipCommitOnQuota }
+              {
+                skipWipCommit: options?.skipWipCommitOnQuota,
+                waitingRole: "implement"
+              }
             )
           };
         }
@@ -993,6 +1002,10 @@ export class HarnessRunner {
           }
         }
 
+        if (out.exitCode === 0) {
+          await this.quotaManager.markHealthyOnSuccess(candidate.pool);
+        }
+
         if (dirty || committedByAgent || out.exitCode === 0) {
           executorFamilies.add(candidate.family);
         }
@@ -1050,7 +1063,9 @@ export class HarnessRunner {
           }
           return {
             kind: "outcome",
-            outcome: await waitQuota(sel.reason, sel.earliestResumeAt, sel.allCloudExhausted)
+            outcome: await waitQuota(sel.reason, sel.earliestResumeAt, sel.allCloudExhausted, {
+              waitingRole: params.role
+            })
           };
         }
 
@@ -1182,6 +1197,9 @@ export class HarnessRunner {
                 failedPoolIds.add(item.candidate.pool.id);
                 continue;
               }
+            }
+            if (item.out.exitCode === 0) {
+              await this.quotaManager.markHealthyOnSuccess(item.candidate.pool);
             }
             // Preserve valid/non-quota result for this independent family across quota retries
             collectedByFamily.set(item.candidate.family, {
@@ -1360,7 +1378,8 @@ export class HarnessRunner {
                 return await waitQuota(
                   auditSel.reason,
                   auditSel.earliestResumeAt,
-                  auditSel.allCloudExhausted
+                  auditSel.allCloudExhausted,
+                  { waitingRole: "audit" }
                 );
               }
               auditorCandidate = auditSel.candidate;
@@ -1441,6 +1460,9 @@ export class HarnessRunner {
                   triedAuditPools.add(auditorCandidate.pool.id);
                   continue;
                 }
+              }
+              if (out.exitCode === 0) {
+                await this.quotaManager.markHealthyOnSuccess(auditorCandidate.pool);
               }
               auditOut = out;
               break;

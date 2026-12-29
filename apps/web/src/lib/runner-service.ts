@@ -31,6 +31,7 @@ import {
   projects,
   providerHealth,
   revisionDrafts,
+  runEvents,
   runPhases,
   runners,
   runs,
@@ -314,12 +315,31 @@ export const upsertProviderHealthBodySchema = z
   })
   .strict();
 
+export const wakeWaitingQuotaRoutingSnapshotSchema = z
+  .object({
+    min_independent_review_families: z.number().int().min(0).max(10).default(1),
+    non_disabled_cloud_review_families: z.array(z.string().trim().min(1)),
+    non_disabled_cloud_premerge_families: z.array(z.string().trim().min(1)),
+    healthy_pools: z.array(
+      z
+        .object({
+          id: z.string().trim().min(1),
+          family: z.string().trim().min(1),
+          roles: z.array(z.enum(["implement", "audit", "review", "premerge"])),
+          local_fallback: z.boolean()
+        })
+        .strict()
+    )
+  })
+  .strict();
+
 export const wakeWaitingQuotaBodySchema = z
   .object({
     project_slugs: z.array(z.string().trim().min(1)).optional(),
     recovered_pool_ids: z.array(z.string().trim().min(1)).optional(),
     base_ref_sha_by_project: z.record(z.string().trim().min(1), z.string().trim().min(1)).optional(),
-    force: z.boolean().optional()
+    force: z.boolean().optional(),
+    routing_snapshot: wakeWaitingQuotaRoutingSnapshotSchema.optional()
   })
   .strict();
 
@@ -3502,6 +3522,86 @@ export async function upsertProviderHealth(
   return toPublicProviderHealthDto(row as unknown as Record<string, unknown>);
 }
 
+type WaitingQuotaRole = "implement" | "audit" | "review" | "premerge";
+
+function inferWaitingQuotaRole(
+  quotaOriginStatus: PackageRunStatus | null,
+  eventPayload: Record<string, unknown> | null,
+  eventMessage: string | null
+): WaitingQuotaRole {
+  const explicitRole = eventPayload?.waiting_role;
+  if (
+    explicitRole === "implement" ||
+    explicitRole === "audit" ||
+    explicitRole === "review" ||
+    explicitRole === "premerge"
+  ) {
+    return explicitRole;
+  }
+
+  if (eventMessage) {
+    const forRoleMatch = /\bfor\s+(implement|audit)\//i.exec(eventMessage);
+    if (forRoleMatch?.[1]) {
+      return forRoleMatch[1].toLowerCase() as WaitingQuotaRole;
+    }
+    const cloudRevMatch = /\bcloud\s+(review|premerge)\s+pools\b/i.exec(eventMessage);
+    if (cloudRevMatch?.[1]) {
+      return cloudRevMatch[1].toLowerCase() as WaitingQuotaRole;
+    }
+  }
+
+  if (quotaOriginStatus === "AUDITING") return "audit";
+  if (quotaOriginStatus === "PREMERGE") return "premerge";
+  return "implement";
+}
+
+function canSnapshotSatisfyRole(params: {
+  role: WaitingQuotaRole;
+  tier: "standard" | "complex";
+  localEligible: boolean;
+  executorFamilies: ReadonlySet<string>;
+  snapshot: z.infer<typeof wakeWaitingQuotaRoutingSnapshotSchema>;
+}): boolean {
+  const { role, tier, localEligible, executorFamilies, snapshot } = params;
+  const minIndependent = snapshot.min_independent_review_families;
+  const cloudReviewFamilies = new Set(
+    snapshot.non_disabled_cloud_review_families.map((f) => f.trim().toLowerCase()).filter(Boolean)
+  );
+  const cloudPremergeFamilies = new Set(
+    snapshot.non_disabled_cloud_premerge_families.map((f) => f.trim().toLowerCase()).filter(Boolean)
+  );
+
+  if (role === "review" || role === "premerge") {
+    return snapshot.healthy_pools.some((pool) => {
+      if (pool.local_fallback) return false;
+      if (!pool.roles.includes(role)) return false;
+      const fam = pool.family.trim().toLowerCase();
+      return !executorFamilies.has(fam);
+    });
+  }
+
+  return snapshot.healthy_pools.some((pool) => {
+    if (!pool.roles.includes(role)) return false;
+    if (pool.local_fallback) {
+      if (role !== "implement") return false;
+      if (tier === "complex" || !localEligible) return false;
+      return true;
+    }
+    if (role === "implement") {
+      const fam = pool.family.trim().toLowerCase();
+      if (!executorFamilies.has(fam)) {
+        const nextExec = new Set([...executorFamilies, fam]);
+        const remRev = Array.from(cloudReviewFamilies).filter((f) => !nextExec.has(f));
+        const remPm = Array.from(cloudPremergeFamilies).filter((f) => !nextExec.has(f));
+        if (remRev.length < minIndependent || remPm.length < minIndependent) {
+          return false;
+        }
+      }
+    }
+    return true;
+  });
+}
+
 export async function wakeWaitingQuotaRuns(
   db: ShipQueueDb,
   input: z.infer<typeof wakeWaitingQuotaBodySchema> = {}
@@ -3541,17 +3641,92 @@ export async function wakeWaitingQuotaRuns(
       const currentBaseSha = input.base_ref_sha_by_project?.[project.slug];
 
       for (const run of waitingRuns) {
-        // runs with resume_at IS NULL (e.g. exhausted / 402) only wake on explicit force or recovered_pool_ids
-        const resumeReady =
-          wakeAllEligible ||
-          (run.resumeAt !== null && run.resumeAt.getTime() <= now.getTime());
-        if (!resumeReady) continue;
-
         const trunkMoved = Boolean(
           currentBaseSha &&
             run.baseTrunkSha &&
             run.baseTrunkSha !== currentBaseSha
         );
+
+        if (!input.force && input.routing_snapshot) {
+          // Level-triggered evaluation against live healthy pools: wakes immediately whenever a
+          // compatible pool is healthy (even across runner restarts where recovered_pool_ids is empty
+          // or resume_at was null/future), and stays asleep when no compatible pool is healthy.
+          const [latestQuotaLifecycleEvent] = await tx
+            .select({
+              eventType: runEvents.eventType,
+              message: runEvents.message,
+              payloadJson: runEvents.payloadJson
+            })
+            .from(runEvents)
+            .where(
+              and(
+                eq(runEvents.runId, run.id),
+                sql`${runEvents.eventType} IN ('quota.wait', 'quota.wake.resumed', 'quota.wake.re_audit', 'quota.wake.auto_sync_scheduled')`
+              )
+            )
+            .orderBy(desc(runEvents.seq))
+            .limit(1);
+
+          const activeQuotaWaitEvent =
+            latestQuotaLifecycleEvent?.eventType === "quota.wait"
+              ? latestQuotaLifecycleEvent
+              : null;
+
+          const waitingRole = inferWaitingQuotaRole(
+            run.quotaOriginStatus,
+            activeQuotaWaitEvent?.payloadJson ?? null,
+            activeQuotaWaitEvent?.message ?? null
+          );
+          const runTier = run.tier === "complex" ? "complex" : "standard";
+          const runLocalEligible = Boolean(run.localEligible);
+          const execFamilies = new Set(
+            (Array.isArray(run.executorFamiliesJson) ? run.executorFamiliesJson : [])
+              .map((f) => String(f).trim().toLowerCase())
+              .filter(Boolean)
+          );
+
+          let canRunNow = false;
+          if (trunkMoved && run.revisionNo === 0) {
+            // Re-audit resets executorFamilies to [] and runs AUDITING (or 0-token clean-scope skip into EXECUTING)
+            const auditOk = canSnapshotSatisfyRole({
+              role: "audit",
+              tier: runTier,
+              localEligible: false,
+              executorFamilies: new Set(),
+              snapshot: input.routing_snapshot
+            });
+            const nextStepOk =
+              waitingRole === "implement"
+                ? canSnapshotSatisfyRole({
+                    role: "implement",
+                    tier: runTier,
+                    localEligible: runLocalEligible,
+                    executorFamilies: new Set(),
+                    snapshot: input.routing_snapshot
+                  })
+                : true;
+            canRunNow = auditOk && nextStepOk;
+          } else {
+            canRunNow = canSnapshotSatisfyRole({
+              role: waitingRole,
+              tier: runTier,
+              localEligible: runLocalEligible,
+              executorFamilies: execFamilies,
+              snapshot: input.routing_snapshot
+            });
+          }
+
+          if (!canRunNow) {
+            continue;
+          }
+        } else {
+          // Legacy timer/recovered_pool_ids behavior when routing_snapshot is omitted (or force=true)
+          // runs with resume_at IS NULL (e.g. exhausted / 402) only wake on explicit force or recovered_pool_ids
+          const resumeReady =
+            wakeAllEligible ||
+            (run.resumeAt !== null && run.resumeAt.getTime() <= now.getTime());
+          if (!resumeReady) continue;
+        }
 
         if (trunkMoved) {
           if (run.revisionNo > 0) {
@@ -3602,6 +3777,10 @@ export async function wakeWaitingQuotaRuns(
             continue;
           }
 
+          const previousScopeFiles = collectNormalizedScopePaths(run.scopeFilesJson);
+          const previousBaseSha = run.baseTrunkSha;
+          const previousPlanSha256 = run.planSha256;
+
           await tx
             .update(runs)
             .set({
@@ -3638,6 +3817,32 @@ export async function wakeWaitingQuotaRuns(
                 sql`(${stepCheckpoints.stepKey} = 'audit' OR ${stepCheckpoints.stepKey} LIKE 'phase:%')`
               )
             );
+
+          if (previousScopeFiles.length > 0 && previousBaseSha) {
+            const hintPayload = {
+              previous_base_sha: previousBaseSha,
+              previous_plan_sha256: previousPlanSha256,
+              previous_scope_files: previousScopeFiles,
+              previous_tier: run.tier ?? "standard",
+              previous_local_eligible: Boolean(run.localEligible),
+              at: now.toISOString()
+            };
+            await tx
+              .insert(stepCheckpoints)
+              .values({
+                runId: run.id,
+                stepKey: RE_AUDIT_SCOPE_HINT_STEP_KEY,
+                commitSha: previousBaseSha,
+                payloadJson: hintPayload
+              })
+              .onConflictDoUpdate({
+                target: [stepCheckpoints.runId, stepCheckpoints.stepKey],
+                set: {
+                  commitSha: previousBaseSha,
+                  payloadJson: hintPayload
+                }
+              });
+          }
 
           await appendRunEventTx(tx, {
             runId: run.id,
