@@ -491,7 +491,6 @@ export class ShipQueueDaemon {
           normalizedPools
             .filter(
               (p) =>
-                !p.local_fallback &&
                 p.roles.includes("review") &&
                 getStatus(p.id) !== "disabled"
             )
@@ -503,7 +502,6 @@ export class ShipQueueDaemon {
           normalizedPools
             .filter(
               (p) =>
-                !p.local_fallback &&
                 p.roles.includes("premerge") &&
                 getStatus(p.id) !== "disabled"
             )

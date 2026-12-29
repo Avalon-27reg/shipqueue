@@ -794,4 +794,200 @@ describe("Phase 1A: WAITING_QUOTA transitions, pause_origin, and /api/runner/pro
     expect(wokenRow?.status).toBe("EXECUTING");
     expect(wokenRow?.headCommitSha).toBe("2222222222222222222222222222222222222222");
   });
+
+  it("9. opt-in local_fallback review/premerge family wakes complex [openai, anthropic] and review-waiting runs when google+qwen are healthy while still refusing self-family review", async () => {
+    const claimed = await seedClaimedRun("wq-local-verifier-wake");
+
+    await importPackagesPost(
+      makeRequest(
+        "POST",
+        "/api/cli/packages/import",
+        {
+          project_slug: claimed.project.slug,
+          packages: [
+            {
+              key: "PKG-Q2",
+              title: "Review Waiting Package",
+              plan_path: "plans/q2.md",
+              priority_score: 90
+            },
+            {
+              key: "PKG-Q3",
+              title: "Qwen Self Review Guard Package",
+              plan_path: "plans/q3.md",
+              priority_score: 80
+            }
+          ]
+        },
+        CLI_TOKEN
+      )
+    );
+
+    // PKG-Q1: complex run with executor_families=["openai","anthropic"] waiting on implement/complex
+    await transitionPost(
+      makeRequest(
+        "POST",
+        "/api/runner/transition",
+        {
+          run_id: claimed.run.id,
+          to_status: "EXECUTING",
+          base_trunk_sha: "1111111111111111111111111111111111111111",
+          head_commit_sha: "2222222222222222222222222222222222222222",
+          scope_files_json: ["src/q1.ts"],
+          executor_families_json: ["openai", "anthropic"],
+          tier: "complex",
+          local_eligible: false
+        },
+        runnerToken
+      )
+    );
+    await transitionPost(
+      makeRequest(
+        "POST",
+        "/api/runner/transition",
+        {
+          run_id: claimed.run.id,
+          to_status: "WAITING_QUOTA",
+          head_commit_sha: "2222222222222222222222222222222222222222",
+          resume_at: new Date(Date.now() + 4 * 3600_000).toISOString(),
+          executor_families_json: ["openai", "anthropic"],
+          tier: "complex",
+          local_eligible: false,
+          reason: "All 2 eligible pool(s) for implement/complex are in cooldown or exhausted"
+        },
+        runnerToken
+      )
+    );
+
+    // PKG-Q2: waiting on review after [google, openai, anthropic] touched code
+    const claim2Res = await claimPost(
+      makeRequest(
+        "POST",
+        "/api/runner/claim",
+        { project_slugs: [claimed.project.slug], lease_ttl_sec: 120 },
+        runnerToken
+      )
+    );
+    const claim2 = (await claim2Res.json()) as { claimed: boolean; run: { id: string } };
+    expect(claim2.claimed).toBe(true);
+    await transitionPost(
+      makeRequest(
+        "POST",
+        "/api/runner/transition",
+        {
+          run_id: claim2.run.id,
+          to_status: "EXECUTING",
+          base_trunk_sha: "1111111111111111111111111111111111111111",
+          head_commit_sha: "3333333333333333333333333333333333333333",
+          scope_files_json: ["src/q2.ts"],
+          executor_families_json: ["google", "openai", "anthropic"],
+          tier: "complex",
+          local_eligible: false
+        },
+        runnerToken
+      )
+    );
+    await transitionPost(
+      makeRequest(
+        "POST",
+        "/api/runner/transition",
+        {
+          run_id: claim2.run.id,
+          to_status: "WAITING_QUOTA",
+          head_commit_sha: "3333333333333333333333333333333333333333",
+          executor_families_json: ["google", "openai", "anthropic"],
+          tier: "complex",
+          local_eligible: false,
+          reason: "All structurally independent cloud review pools are currently in cooldown or exhausted"
+        },
+        runnerToken
+      )
+    );
+
+    // PKG-Q3: touched by ["qwen", "google"], waiting on review -> MUST stay asleep when only qwen+google are healthy!
+    const claim3Res = await claimPost(
+      makeRequest(
+        "POST",
+        "/api/runner/claim",
+        { project_slugs: [claimed.project.slug], lease_ttl_sec: 120 },
+        runnerToken
+      )
+    );
+    const claim3 = (await claim3Res.json()) as { claimed: boolean; run: { id: string } };
+    expect(claim3.claimed).toBe(true);
+    const t3ExecRes = await transitionPost(
+      makeRequest(
+        "POST",
+        "/api/runner/transition",
+        {
+          run_id: claim3.run.id,
+          to_status: "EXECUTING",
+          base_trunk_sha: "1111111111111111111111111111111111111111",
+          head_commit_sha: "4444444444444444444444444444444444444444",
+          scope_files_json: ["src/q3.ts"],
+          executor_families_json: ["qwen", "google"],
+          tier: "standard",
+          local_eligible: true
+        },
+        runnerToken
+      )
+    );
+    expect(t3ExecRes.status).toBe(200);
+    const t3WqRes = await transitionPost(
+      makeRequest(
+        "POST",
+        "/api/runner/transition",
+        {
+          run_id: claim3.run.id,
+          to_status: "WAITING_QUOTA",
+          head_commit_sha: "4444444444444444444444444444444444444444",
+          executor_families_json: ["qwen", "google"],
+          tier: "standard",
+          local_eligible: true,
+          reason: "All structurally independent cloud review pools are currently in cooldown or exhausted"
+        },
+        runnerToken
+      )
+    );
+    expect(t3WqRes.status).toBe(200);
+
+    const wakeRes = await wakeWaitingQuotaPost(
+      makeRequest(
+        "POST",
+        "/api/runner/providers/wake-waiting-quota",
+        {
+          project_slugs: [claimed.project.slug],
+          recovered_pool_ids: [],
+          base_ref_sha_by_project: {
+            [claimed.project.slug]: "1111111111111111111111111111111111111111"
+          },
+          routing_snapshot: {
+            min_independent_review_families: 1,
+            non_disabled_cloud_review_families: ["google", "openai", "anthropic", "qwen"],
+            non_disabled_cloud_premerge_families: ["google", "openai", "anthropic", "qwen"],
+            healthy_pools: [
+              {
+                id: "local-qwen",
+                family: "qwen",
+                roles: ["implement", "audit", "review", "premerge"],
+                local_fallback: true
+              },
+              {
+                id: "agy-gemini",
+                family: "google",
+                roles: ["implement", "audit", "review", "premerge"],
+                local_fallback: false
+              }
+            ]
+          }
+        },
+        runnerToken
+      )
+    );
+    expect(wakeRes.status).toBe(200);
+    const wakeJson = (await wakeRes.json()) as { woken_run_ids: string[] };
+    expect(wakeJson.woken_run_ids).toContain(claimed.run.id);
+    expect(wakeJson.woken_run_ids).toContain(claim2.run.id);
+    expect(wakeJson.woken_run_ids).not.toContain(claim3.run.id);
+  });
 });

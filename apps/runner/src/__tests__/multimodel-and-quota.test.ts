@@ -2224,4 +2224,184 @@ describe("Phase 1A: provider_pools, adapters (agy + opencode), ModelRouter, Quot
     expect(qm.getHealth("agy-claude")?.status).toBe("healthy");
     expect(qm.getHealth("agy-claude")?.remaining_weekly_pct).toBe(100);
   });
+
+  it("21. opt-in read-only local_fallback verifier unblocks 3-cloud-family quota cooldowns while preserving cloud-first priority and strict Zarubin family separation", () => {
+    const pools: ProviderPoolConfig[] = [
+      {
+        id: "local-qwen",
+        adapter: "opencode",
+        family: "qwen",
+        read_only_config_path: "/etc/shipqueue/opencode-local-ro.json",
+        models_by_tier: {
+          standard: "llama.cpp/coder",
+          review: "llama.cpp/coder"
+        },
+        roles: ["implement", "audit", "review", "premerge"],
+        priority: 5,
+        max_concurrency: 1,
+        local_fallback: true,
+        probe_kind: "http_models",
+        probe_url: "http://127.0.0.1:8096/v1/models",
+        min_quota_pct: 15
+      },
+      {
+        id: "agy-gemini",
+        adapter: "agy",
+        family: "google",
+        usage_group: "Gemini Models",
+        models_by_tier: {
+          standard: "gemini-4-carbon-medium",
+          complex: "gemini-4-neon-medium",
+          review: "gemini-4-carbon-medium"
+        },
+        roles: ["implement", "audit", "review", "premerge"],
+        priority: 10,
+        max_concurrency: 1,
+        local_fallback: false,
+        probe_kind: "agy_usage",
+        min_quota_pct: 10
+      },
+      {
+        id: "codex-reserve",
+        adapter: "codex",
+        family: "openai",
+        models_by_tier: {
+          standard: "gpt-6.1-sol",
+          complex: "gpt-6.1-sol",
+          review: "gpt-6.1-sol"
+        },
+        roles: ["implement", "audit", "review", "premerge"],
+        priority: 15,
+        max_concurrency: 1,
+        local_fallback: false,
+        probe_kind: "none",
+        min_quota_pct: 15
+      },
+      {
+        id: "agy-claude",
+        adapter: "agy",
+        family: "anthropic",
+        usage_group: "Claude and GPT models",
+        models_by_tier: {
+          standard: "claude-sonnet-5-5-low",
+          complex: "claude-sonnet-5-5-medium",
+          review: "claude-sonnet-5-5-low"
+        },
+        roles: ["implement", "audit", "review", "premerge"],
+        priority: 80,
+        reserve: true,
+        max_concurrency: 1,
+        local_fallback: false,
+        probe_kind: "agy_usage",
+        min_quota_pct: 10
+      }
+    ];
+
+    const router = new ModelRouter({
+      pools,
+      routing: {
+        preferred_review_families: 2,
+        min_independent_review_families: 1
+      }
+    });
+
+    const makeCooldown = (poolId: string, family: string): ProviderHealthState => ({
+      pool_id: poolId,
+      adapter: "agy",
+      family,
+      status: "cooldown",
+      cooldown_until: "2026-12-29T19:39:00.000Z",
+      remaining_5h_pct: 0,
+      remaining_weekly_pct: 0,
+      consecutive_failures: 1,
+      last_error: "usage limit",
+      last_probe_at: null,
+      probe_requested_at: null
+    });
+
+    // (a) Cloud-first priority for audit and review despite local-qwen having priority: 5
+    const auditHealthyCloud = router.selectForRole({
+      role: "audit",
+      tier: "complex",
+      localEligible: false,
+      healthMap: new Map()
+    });
+    expect(auditHealthyCloud.kind).toBe("selected");
+    if (auditHealthyCloud.kind === "selected") {
+      expect(auditHealthyCloud.candidate.pool.id).toBe("agy-gemini");
+    }
+
+    const revWhenOpenAiHealthy = router.selectReviewers({
+      role: "review",
+      executorFamilies: ["google", "anthropic"],
+      healthMap: new Map([["agy-claude", makeCooldown("agy-claude", "anthropic")]])
+    });
+    expect(revWhenOpenAiHealthy.kind).toBe("selected");
+    if (revWhenOpenAiHealthy.kind === "selected") {
+      // Only healthy cloud reviewer (codex-reserve) is chosen; local-qwen is NOT spawned alongside it
+      expect(revWhenOpenAiHealthy.candidates.map((c) => c.pool.id)).toEqual(["codex-reserve"]);
+    }
+
+    // (b) When both openai and anthropic are in cooldown on a complex run that already touched [anthropic, openai],
+    // agy-gemini (google) IS allowed to implement because local-qwen (qwen) remains as an independent review/premerge family!
+    const twoCloudCooldowns = new Map<string, ProviderHealthState>([
+      ["codex-reserve", makeCooldown("codex-reserve", "openai")],
+      ["agy-claude", makeCooldown("agy-claude", "anthropic")]
+    ]);
+
+    const implComplex = router.selectForRole({
+      role: "implement",
+      tier: "complex",
+      localEligible: false,
+      currentExecutorFamilies: new Set(["anthropic", "openai"]),
+      healthMap: twoCloudCooldowns
+    });
+    expect(implComplex.kind).toBe("selected");
+    if (implComplex.kind === "selected") {
+      expect(implComplex.candidate.pool.id).toBe("agy-gemini");
+      expect(implComplex.candidate.model).toBe("gemini-4-neon-medium");
+    }
+
+    // And independent local-qwen (qwen) reviews & premerges [anthropic, openai, google] while cloud peers are in cooldown
+    const fallbackRev = router.selectReviewers({
+      role: "premerge",
+      executorFamilies: ["anthropic", "openai", "google"],
+      healthMap: twoCloudCooldowns
+    });
+    expect(fallbackRev.kind).toBe("selected");
+    if (fallbackRev.kind === "selected") {
+      expect(fallbackRev.candidates.map((c) => c.pool.id)).toEqual(["local-qwen"]);
+    }
+
+    // (c) Audit falls back to local-qwen when all 3 cloud pools are in cooldown
+    const allThreeCloudsCooldown = new Map<string, ProviderHealthState>([
+      ...twoCloudCooldowns,
+      ["agy-gemini", makeCooldown("agy-gemini", "google")]
+    ]);
+    const fallbackAudit = router.selectForRole({
+      role: "audit",
+      tier: "complex",
+      localEligible: false,
+      healthMap: allThreeCloudsCooldown
+    });
+    expect(fallbackAudit.kind).toBe("selected");
+    if (fallbackAudit.kind === "selected") {
+      expect(fallbackAudit.candidate.pool.id).toBe("local-qwen");
+    }
+
+    // (d) Zarubin invariant remains strict: local-qwen NEVER reviews its own family, and 0 independent families -> BLOCKED
+    const qwenExecWithCloudsDown = router.selectReviewers({
+      role: "review",
+      executorFamilies: ["qwen"],
+      healthMap: allThreeCloudsCooldown
+    });
+    expect(qwenExecWithCloudsDown.kind).toBe("wait_quota");
+
+    const allFourTouched = router.selectReviewers({
+      role: "review",
+      executorFamilies: ["anthropic", "openai", "google", "qwen"],
+      healthMap: new Map()
+    });
+    expect(allFourTouched.kind).toBe("blocked");
+  });
 });

@@ -2684,6 +2684,37 @@ export async function transitionRun(
         reason: input.reason ?? null
       });
 
+      if (input.to_status === "WAITING_QUOTA") {
+        const [latestQuotaEv] = await tx
+          .select({ eventType: runEvents.eventType })
+          .from(runEvents)
+          .where(
+            and(
+              eq(runEvents.runId, run.id),
+              sql`${runEvents.eventType} IN ('quota.wait', 'quota.wake.resumed', 'quota.wake.re_audit', 'quota.wake.auto_sync_scheduled')`
+            )
+          )
+          .orderBy(desc(runEvents.seq))
+          .limit(1);
+
+        if (latestQuotaEv?.eventType !== "quota.wait") {
+          const safeReason = redactor.redactString(
+            input.reason?.trim() || "Entered WAITING_QUOTA"
+          );
+          await appendRunEventTx(tx, {
+            runId: run.id,
+            projectId: run.projectId,
+            eventType: "quota.wait",
+            level: "warn",
+            message: safeReason,
+            payloadJson: {
+              resume_at: input.resume_at ?? null,
+              from_status: run.status
+            }
+          });
+        }
+      }
+
       if (input.to_status === "CANCELLED") {
         await unlinkPortalItemsOnPackageCancelTx(tx, {
           projectId: run.projectId,
@@ -3544,7 +3575,9 @@ function inferWaitingQuotaRole(
     if (forRoleMatch?.[1]) {
       return forRoleMatch[1].toLowerCase() as WaitingQuotaRole;
     }
-    const cloudRevMatch = /\bcloud\s+(review|premerge)\s+pools\b/i.exec(eventMessage);
+    const cloudRevMatch = /\b(?:cloud|independent)\s+(review|premerge)\s+pools\b/i.exec(
+      eventMessage
+    );
     if (cloudRevMatch?.[1]) {
       return cloudRevMatch[1].toLowerCase() as WaitingQuotaRole;
     }
@@ -3573,7 +3606,6 @@ function canSnapshotSatisfyRole(params: {
 
   if (role === "review" || role === "premerge") {
     return snapshot.healthy_pools.some((pool) => {
-      if (pool.local_fallback) return false;
       if (!pool.roles.includes(role)) return false;
       const fam = pool.family.trim().toLowerCase();
       return !executorFamilies.has(fam);
@@ -3582,10 +3614,8 @@ function canSnapshotSatisfyRole(params: {
 
   return snapshot.healthy_pools.some((pool) => {
     if (!pool.roles.includes(role)) return false;
-    if (pool.local_fallback) {
-      if (role !== "implement") return false;
+    if (pool.local_fallback && role === "implement") {
       if (tier === "complex" || !localEligible) return false;
-      return true;
     }
     if (role === "implement") {
       const fam = pool.family.trim().toLowerCase();

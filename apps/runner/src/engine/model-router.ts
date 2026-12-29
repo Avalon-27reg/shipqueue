@@ -215,21 +215,19 @@ export class ModelRouter {
         .map((f) => f.trim().toLowerCase())
         .filter(Boolean)
     );
-    const nonDisabledCloudReviewFamilies = new Set(
+    const nonDisabledReviewFamilies = new Set(
       this.pools
         .filter(
           (p) =>
-            !p.local_fallback &&
             p.roles.includes("review") &&
             getPoolStatus(p, params.healthMap) !== "disabled"
         )
         .map((p) => resolvePoolFamily(p))
     );
-    const nonDisabledCloudPremergeFamilies = new Set(
+    const nonDisabledPremergeFamilies = new Set(
       this.pools
         .filter(
           (p) =>
-            !p.local_fallback &&
             p.roles.includes("premerge") &&
             getPoolStatus(p, params.healthMap) !== "disabled"
         )
@@ -237,12 +235,12 @@ export class ModelRouter {
     );
 
     const wouldPreserveZarubinReviewer = (pool: ProviderPoolConfig): boolean => {
-      if (params.role !== "implement" || pool.local_fallback) return true;
+      if (params.role !== "implement") return true;
       const fam = resolvePoolFamily(pool);
       if (existingExecFamilies.has(fam)) return true;
       const nextExec = new Set([...existingExecFamilies, fam]);
-      const remRev = Array.from(nonDisabledCloudReviewFamilies).filter((f) => !nextExec.has(f));
-      const remPm = Array.from(nonDisabledCloudPremergeFamilies).filter((f) => !nextExec.has(f));
+      const remRev = Array.from(nonDisabledReviewFamilies).filter((f) => !nextExec.has(f));
+      const remPm = Array.from(nonDisabledPremergeFamilies).filter((f) => !nextExec.has(f));
       return (
         remRev.length >= this.minIndependentReviewFamilies &&
         remPm.length >= this.minIndependentReviewFamilies
@@ -252,7 +250,7 @@ export class ModelRouter {
     const eligible = this.pools.filter((pool) => {
       if (!pool.roles.includes(params.role)) return false;
       if (params.excludePoolIds?.has(pool.id)) return false;
-      if (pool.local_fallback) {
+      if (pool.local_fallback && params.role === "implement") {
         if (params.tier === "complex") return false;
         if (!params.localEligible) return false;
       }
@@ -280,7 +278,14 @@ export class ModelRouter {
       };
     }
 
-    for (const pool of candidatePools) {
+    const orderedCandidates =
+      params.role === "audit"
+        ? [...candidatePools].sort(
+            (a, b) => Number(Boolean(a.local_fallback)) - Number(Boolean(b.local_fallback))
+          )
+        : candidatePools;
+
+    for (const pool of orderedCandidates) {
       if (getPoolStatus(pool, params.healthMap) === "healthy") {
         const model =
           params.role === "audit"
@@ -333,7 +338,6 @@ export class ModelRouter {
     );
 
     const structurallyAvailable = this.pools.filter((pool) => {
-      if (pool.local_fallback) return false;
       if (!pool.roles.includes(params.role)) return false;
       if (params.excludePoolIds?.has(pool.id)) return false;
       if (getPoolStatus(pool, params.healthMap) === "disabled") return false;
@@ -355,8 +359,10 @@ export class ModelRouter {
 
     const selected: ResolvedPoolCandidate[] = [];
     const chosenFamilies = new Set<string>();
+    const cloudAvailable = structurallyAvailable.filter((p) => !p.local_fallback);
+    const localAvailable = structurallyAvailable.filter((p) => Boolean(p.local_fallback));
 
-    for (const pool of structurallyAvailable) {
+    for (const pool of cloudAvailable) {
       if (selected.length >= preferred) break;
       if (getPoolStatus(pool, params.healthMap) !== "healthy") continue;
       const fam = resolvePoolFamily(pool);
@@ -367,6 +373,21 @@ export class ModelRouter {
         model: pool.models_by_tier.review ?? pool.models_by_tier.standard,
         family: fam
       });
+    }
+
+    if (selected.length < minIndependent) {
+      for (const pool of localAvailable) {
+        if (selected.length >= minIndependent) break;
+        if (getPoolStatus(pool, params.healthMap) !== "healthy") continue;
+        const fam = resolvePoolFamily(pool);
+        if (chosenFamilies.has(fam)) continue;
+        chosenFamilies.add(fam);
+        selected.push({
+          pool,
+          model: pool.models_by_tier.review ?? pool.models_by_tier.standard,
+          family: fam
+        });
+      }
     }
 
     if (selected.length >= minIndependent) {
