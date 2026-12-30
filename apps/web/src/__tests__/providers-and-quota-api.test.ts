@@ -346,7 +346,7 @@ describe("Phase 1A: WAITING_QUOTA transitions, pause_origin, and /api/runner/pro
     expect(row1?.status).toBe("EXECUTING");
     expect(row1?.quotaOriginStatus).toBeNull();
 
-    // 3b. Wake WITH trunk drift -> clears base_trunk_sha/head_commit_sha/plan_sha256 + audit & phase:* checkpoints and transitions to AUDITING
+    // 3b. Wake WITH trunk drift when run has no branch commit ahead of base_trunk_sha -> clears base_trunk_sha/head_commit_sha/plan_sha256 + audit & phase:* checkpoints and transitions to AUDITING
     const claimed2 = await seedClaimedRun("wq-wake-drift");
     await transitionPost(
       makeRequest(
@@ -375,10 +375,10 @@ describe("Phase 1A: WAITING_QUOTA transitions, pause_origin, and /api/runner/pro
         {
           run_id: claimed2.run.id,
           to_status: "EXECUTING",
-          head_commit_sha: "cccccccccccccccccccccccccccccccccccccccc",
+          head_commit_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
           checkpoint: {
             step_key: "phase:1",
-            commit_sha: "cccccccccccccccccccccccccccccccccccccccc",
+            commit_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             payload_json: { title: "Phase 1" }
           }
         },
@@ -434,6 +434,69 @@ describe("Phase 1A: WAITING_QUOTA transitions, pause_origin, and /api/runner/pro
     // Defect 2: trunk drift wake must also reset scope_files_json and executor_families_json
     expect(row2?.scopeFilesJson).toBeNull();
     expect(row2?.executorFamiliesJson).toEqual([]);
+
+    // 3c. Wake WITH trunk drift when run ALREADY committed phase work ahead of base_trunk_sha -> preserves headCommitSha & phase:* and wakes into EXECUTING for automatic trunk sync
+    const claimed3 = await seedClaimedRun("wq-wake-drift-preserve");
+    await transitionPost(
+      makeRequest(
+        "POST",
+        "/api/runner/transition",
+        {
+          run_id: claimed3.run.id,
+          to_status: "EXECUTING",
+          base_trunk_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          head_commit_sha: "cccccccccccccccccccccccccccccccccccccccc",
+          plan_sha256: "planhash456",
+          scope_files_json: ["src/y.ts"],
+          executor_families_json: ["google"],
+          checkpoint: {
+            step_key: "phase:1",
+            commit_sha: "cccccccccccccccccccccccccccccccccccccccc",
+            payload_json: { title: "Phase 1" }
+          }
+        },
+        runnerToken
+      )
+    );
+    await transitionPost(
+      makeRequest(
+        "POST",
+        "/api/runner/transition",
+        {
+          run_id: claimed3.run.id,
+          to_status: "WAITING_QUOTA",
+          resume_at: new Date(Date.now() + 600_000).toISOString()
+        },
+        runnerToken
+      )
+    );
+
+    const wake3 = await wakeWaitingQuotaPost(
+      makeRequest(
+        "POST",
+        "/api/runner/providers/wake-waiting-quota",
+        {
+          project_slugs: [claimed3.project.slug],
+          recovered_pool_ids: [poolId],
+          base_ref_sha_by_project: {
+            [claimed3.project.slug]: "dddddddddddddddddddddddddddddddddddddddd"
+          }
+        },
+        runnerToken
+      )
+    );
+    expect(wake3.status).toBe(200);
+    const wake3Json = (await wake3.json()) as {
+      woken_run_ids: string[];
+      re_audit_run_ids: string[];
+    };
+    expect(wake3Json.woken_run_ids).toContain(claimed3.run.id);
+    expect(wake3Json.re_audit_run_ids).not.toContain(claimed3.run.id);
+
+    const [row3] = await db.select().from(runs).where(eq(runs.id, claimed3.run.id));
+    expect(row3?.status).toBe("EXECUTING");
+    expect(row3?.headCommitSha).toBe("cccccccccccccccccccccccccccccccccccccccc");
+    expect(row3?.executorFamiliesJson).toEqual(["google"]);
   });
 
   it("4. Defect 1: WAITING_QUOTA with resume_at=NULL (exhausted) is NOT auto-woken without force or recovered_pool_ids", async () => {

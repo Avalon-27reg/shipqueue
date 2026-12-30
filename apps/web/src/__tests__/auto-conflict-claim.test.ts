@@ -385,4 +385,279 @@ describe("Phase 1: Automatic conflict-heal claim, state transitions, and WAITING
       );
     expect(remainingHealCp).toHaveLength(0);
   });
+
+  it("4. first-pass runs (revision_no = 0) with committed branch work (head_commit_sha !== base_trunk_sha) preserve headCommitSha and phase:* checkpoints on trunk move in WAITING_QUOTA and WAITING_SCOPE", async () => {
+    const oldBase = "1212121212121212121212121212121212121212";
+    const headSha = "3434343434343434343434343434343434343434";
+    const newBase = "5656565656565656565656565656565656565656";
+
+    // 4a. WAITING_QUOTA with revision_no = 0 AND head_commit_sha !== base_trunk_sha -> wakes into EXECUTING preserving work
+    const wq = await seedProjectWithClaimedRun("wq-rev0-preserve");
+    await db.insert(stepCheckpoints).values({
+      runId: wq.run.id,
+      stepKey: "phase:1",
+      commitSha: headSha,
+      payloadJson: { title: "Phase 1" }
+    });
+    await db
+      .update(runs)
+      .set({
+        status: "WAITING_QUOTA",
+        quotaOriginStatus: "EXECUTING",
+        revisionNo: 0,
+        runnerId: null,
+        leaseExpiresAt: null,
+        baseTrunkSha: oldBase,
+        headCommitSha: headSha,
+        executorFamiliesJson: ["openai"],
+        scopeFilesJson: ["src/rev0-mod.ts"],
+        resumeAt: new Date(Date.now() - 1000)
+      })
+      .where(eq(runs.id, wq.run.id));
+    await db
+      .update(packages)
+      .set({ status: "WAITING_QUOTA" })
+      .where(eq(packages.id, wq.package.id));
+
+    const wakeRes = await wakeWaitingQuotaPost(
+      makeRequest(
+        "POST",
+        "/api/runner/providers/wake-waiting-quota",
+        {
+          project_slugs: [wq.project.slug],
+          force: true,
+          base_ref_sha_by_project: { [wq.project.slug]: newBase }
+        },
+        runnerToken
+      )
+    );
+    expect(wakeRes.status).toBe(200);
+    const wakeJson = (await wakeRes.json()) as {
+      woken_run_ids: string[];
+      re_audit_run_ids: string[];
+    };
+    expect(wakeJson.woken_run_ids).toContain(wq.run.id);
+    expect(wakeJson.re_audit_run_ids).not.toContain(wq.run.id);
+
+    const [wqRow] = await db.select().from(runs).where(eq(runs.id, wq.run.id));
+    expect(wqRow?.status).toBe("EXECUTING");
+    expect(wqRow?.headCommitSha).toBe(headSha);
+    expect(wqRow?.executorFamiliesJson).toEqual(["openai"]);
+    const wqCps = await db
+      .select()
+      .from(stepCheckpoints)
+      .where(and(eq(stepCheckpoints.runId, wq.run.id), eq(stepCheckpoints.stepKey, "phase:1")));
+    expect(wqCps).toHaveLength(1);
+
+    // 4b. WAITING_SCOPE with revision_no = 0 AND head_commit_sha !== base_trunk_sha -> claims into EXECUTING (mode="plan") preserving work
+    const ws = await seedProjectWithClaimedRun("ws-rev0-preserve");
+    await db.insert(stepCheckpoints).values({
+      runId: ws.run.id,
+      stepKey: "phase:1",
+      commitSha: headSha,
+      payloadJson: { title: "Phase 1" }
+    });
+    await db
+      .update(runs)
+      .set({
+        status: "WAITING_SCOPE",
+        revisionNo: 0,
+        runnerId: null,
+        leaseExpiresAt: null,
+        baseTrunkSha: oldBase,
+        headCommitSha: headSha,
+        executorFamiliesJson: ["openai"],
+        scopeFilesJson: ["src/ws-rev0.ts"]
+      })
+      .where(eq(runs.id, ws.run.id));
+    await db
+      .update(packages)
+      .set({ status: "WAITING_SCOPE" })
+      .where(eq(packages.id, ws.package.id));
+
+    const wsClaimRes = await claimPost(
+      makeRequest(
+        "POST",
+        "/api/runner/claim",
+        {
+          project_slugs: [ws.project.slug],
+          max_concurrent_runs: 8,
+          base_ref_sha_by_project: { [ws.project.slug]: newBase }
+        },
+        runnerToken
+      )
+    );
+    expect(wsClaimRes.status).toBe(200);
+    const wsClaimJson = (await wsClaimRes.json()) as {
+      claimed: boolean;
+      mode?: string;
+      run?: { id: string; status: string; head_commit_sha: string | null };
+    };
+    expect(wsClaimJson.claimed).toBe(true);
+    expect(wsClaimJson.mode).toBe("plan");
+    expect(wsClaimJson.run?.status).toBe("EXECUTING");
+    expect(wsClaimJson.run?.head_commit_sha).toBe(headSha);
+
+    const wsCps = await db
+      .select()
+      .from(stepCheckpoints)
+      .where(and(eq(stepCheckpoints.runId, ws.run.id), eq(stepCheckpoints.stepKey, "phase:1")));
+    expect(wsCps).toHaveLength(1);
+  });
+
+  it("5. resumed unassigned working run conflicting with an active/WAITING_QUOTA scope holder transitions cleanly to WAITING_SCOPE (no phantom EXECUTING) and wakes once unblocked", async () => {
+    expect(canTransition("PREMERGE", "WAITING_SCOPE")).toBe(true);
+
+    const slug = `resumed-defer-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
+    const regRes = await registerProjectPost(
+      makeRequest("POST", "/api/cli/projects/register", { slug, name: slug }, CLI_TOKEN)
+    );
+    expect(regRes.status).toBe(200);
+    const regJson = (await regRes.json()) as { project: { id: string; slug: string } };
+    createdProjectIds.push(regJson.project.id);
+
+    const impRes = await importPackagesPost(
+      makeRequest(
+        "POST",
+        "/api/cli/packages/import",
+        {
+          project_slug: slug,
+          packages: [
+            { key: "PKG-HOLDER", title: "Quota holder", plan_path: "plans/holder.md" },
+            { key: "PKG-RESUMED", title: "Resumed worker", plan_path: "plans/resumed.md" }
+          ]
+        },
+        CLI_TOKEN
+      )
+    );
+    expect(impRes.status).toBe(200);
+
+    const baseSha = "7878787878787878787878787878787878787878";
+    const resumedHeadSha = "9090909090909090909090909090909090909090";
+
+    // Claim PKG-HOLDER and park it in WAITING_QUOTA holding ["src/shared-scope.ts"]
+    const c1 = (await (
+      await claimPost(
+        makeRequest(
+          "POST",
+          "/api/runner/claim",
+          { project_slugs: [slug], max_concurrent_runs: 8 },
+          runnerToken
+        )
+      )
+    ).json()) as { claimed: boolean; run: { id: string }; package: { id: string } };
+    expect(c1.claimed).toBe(true);
+
+    // Claim PKG-RESUMED while PKG-HOLDER is still AUDITING (no scope yet), then seed both states
+    const c2 = (await (
+      await claimPost(
+        makeRequest(
+          "POST",
+          "/api/runner/claim",
+          { project_slugs: [slug], max_concurrent_runs: 8 },
+          runnerToken
+        )
+      )
+    ).json()) as { claimed: boolean; run: { id: string }; package: { id: string } };
+    expect(c2.claimed).toBe(true);
+
+    await db
+      .update(runs)
+      .set({
+        status: "WAITING_QUOTA",
+        quotaOriginStatus: "EXECUTING",
+        runnerId: null,
+        leaseExpiresAt: null,
+        baseTrunkSha: baseSha,
+        scopeFilesJson: ["src/shared-scope.ts"],
+        resumeAt: new Date(Date.now() + 3600_000)
+      })
+      .where(eq(runs.id, c1.run.id));
+    await db
+      .update(packages)
+      .set({ status: "WAITING_QUOTA" })
+      .where(eq(packages.id, c1.package.id));
+
+    await db
+      .update(runs)
+      .set({
+        status: "EXECUTING",
+        runnerId: null,
+        leaseExpiresAt: null,
+        baseTrunkSha: baseSha,
+        headCommitSha: resumedHeadSha,
+        scopeFilesJson: ["src/shared-scope.ts"]
+      })
+      .where(eq(runs.id, c2.run.id));
+    await db
+      .update(packages)
+      .set({ status: "EXECUTING" })
+      .where(eq(packages.id, c2.package.id));
+
+    // Claim tick while holder is in WAITING_QUOTA -> claimed=false AND c2 transitions from phantom EXECUTING to WAITING_SCOPE
+    const blockedClaim = (await (
+      await claimPost(
+        makeRequest(
+          "POST",
+          "/api/runner/claim",
+          {
+            project_slugs: [slug],
+            max_concurrent_runs: 8,
+            base_ref_sha_by_project: { [slug]: baseSha }
+          },
+          runnerToken
+        )
+      )
+    ).json()) as { claimed: boolean };
+    expect(blockedClaim.claimed).toBe(false);
+
+    const [c2Deferred] = await db.select().from(runs).where(eq(runs.id, c2.run.id));
+    const [p2Deferred] = await db.select().from(packages).where(eq(packages.id, c2.package.id));
+    expect(c2Deferred?.status).toBe("WAITING_SCOPE");
+    expect(c2Deferred?.headCommitSha).toBe(resumedHeadSha);
+    expect(p2Deferred?.status).toBe("WAITING_SCOPE");
+
+    const deferEvents = await db
+      .select()
+      .from(runEvents)
+      .where(eq(runEvents.runId, c2.run.id));
+    expect(deferEvents.some((e) => e.eventType === "scope.resumed.conflict_deferred")).toBe(true);
+
+    // Cancel holder -> next claim wakes c2 from WAITING_SCOPE back into EXECUTING preserving headCommitSha
+    const cancelRes = await decideRunPost(
+      makeRequest(
+        "POST",
+        "/api/cli/runs/decide",
+        {
+          run_id: c1.run.id,
+          action: "cancel",
+          idempotency_key: `cancel-holder-${Date.now()}`
+        },
+        CLI_TOKEN
+      )
+    );
+    expect(cancelRes.status).toBe(200);
+
+    const wokeClaim = (await (
+      await claimPost(
+        makeRequest(
+          "POST",
+          "/api/runner/claim",
+          {
+            project_slugs: [slug],
+            max_concurrent_runs: 8,
+            base_ref_sha_by_project: { [slug]: baseSha }
+          },
+          runnerToken
+        )
+      )
+    ).json()) as {
+      claimed: boolean;
+      run?: { id: string; status: string; head_commit_sha: string | null };
+    };
+    expect(wokeClaim.claimed).toBe(true);
+    expect(wokeClaim.run?.id).toBe(c2.run.id);
+    expect(wokeClaim.run?.status).toBe("EXECUTING");
+    expect(wokeClaim.run?.head_commit_sha).toBe(resumedHeadSha);
+  });
 });

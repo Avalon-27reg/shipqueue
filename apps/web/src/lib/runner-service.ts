@@ -685,6 +685,18 @@ function buildNormalizedScopeSet(list: unknown): Set<string> {
   return new Set(collectNormalizedScopePaths(list));
 }
 
+function hasCommittedBranchWork(run: {
+  revisionNo: number;
+  headCommitSha: string | null;
+  baseTrunkSha: string | null;
+}): boolean {
+  if (run.revisionNo > 0) return true;
+  const head = run.headCommitSha?.trim() ?? "";
+  if (!head) return false;
+  const base = run.baseTrunkSha?.trim() ?? "";
+  return head !== base;
+}
+
 function findScopeConflicts(
   candidateFiles: readonly string[],
   peerRuns: ReadonlyArray<{ id: string; scopeFilesJson: unknown }>,
@@ -1334,6 +1346,35 @@ export async function claimNextRun(
           sharedMergeSet
         );
         if (resumedConflicts.conflictingFiles.length > 0) {
+          if (canTransition(resumedRun.status as PackageRunStatus, "WAITING_SCOPE")) {
+            await tx
+              .update(runs)
+              .set({
+                status: "WAITING_SCOPE",
+                activePgid: null,
+                premergeVerdictJson: null,
+                updatedAt: now
+              })
+              .where(eq(runs.id, resumedRun.id));
+
+            await tx
+              .update(packages)
+              .set({ status: "WAITING_SCOPE", updatedAt: now })
+              .where(eq(packages.id, resumedRun.packageId));
+
+            await appendRunEventTx(tx, {
+              runId: resumedRun.id,
+              projectId: project.id,
+              eventType: "scope.resumed.conflict_deferred",
+              level: "info",
+              message: `Deferred resumed ${resumedRun.status} run into WAITING_SCOPE due to overlapping scope (${resumedConflicts.conflictingFiles.slice(0, 5).join(", ")})`,
+              payloadJson: {
+                from_status: resumedRun.status,
+                conflicting_run_ids: resumedConflicts.conflictingRunIds,
+                conflicting_files: resumedConflicts.conflictingFiles
+              }
+            });
+          }
           continue;
         }
         const [pkg] = await tx
@@ -1404,7 +1445,7 @@ export async function claimNextRun(
         );
 
         if (trunkMoved) {
-          if (waitingRun.revisionNo > 0) {
+          if (hasCommittedBranchWork(waitingRun)) {
             const [syncExecRun] = await tx
               .update(runs)
               .set({
@@ -3759,7 +3800,7 @@ export async function wakeWaitingQuotaRuns(
         }
 
         if (trunkMoved) {
-          if (run.revisionNo > 0) {
+          if (hasCommittedBranchWork(run)) {
             // Preserve committed branch work and owner feedback; wake into EXECUTING (or VERIFYING) for automatic trunk sync
             const syncTargetStatus: PackageRunStatus =
               run.quotaOriginStatus === "VERIFYING" || run.quotaOriginStatus === "PREMERGE"

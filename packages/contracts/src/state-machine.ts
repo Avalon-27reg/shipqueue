@@ -79,6 +79,7 @@ export const ALLOWED_TRANSITIONS: Record<PackageRunStatus, readonly PackageRunSt
     "READY_FOR_STAGING",
     "STAGING",
     "WAITING_QUOTA",
+    "WAITING_SCOPE",
     "PAUSED",
     "PAUSED_BUDGET",
     "PAUSED_RECOVERY",
