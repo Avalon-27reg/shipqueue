@@ -165,6 +165,18 @@ pnpm check:oss-hygiene --full-history
 
 > Database integration tests fail closed unless `SHIPQUEUE_TEST_DATABASE_URL` points to an isolated PostgreSQL instance (never port `5434` or production `DATABASE_URL`). You can also run `pnpm test:isolated`.
 
+## ShipSense Ecosystem
+
+ShipQueue is the autonomous multi-model delivery harness and release queue in the open-source ShipSense product line:
+
+| Product | Focus | Status |
+|---|---|---|
+| **[ShipSense](https://github.com/Avalon-27reg/shipsense)** | Zero-dependency guarded engineering toolkit (19 cross-agent skills, 66 field rules, and mechanical pre-merge guards) | Live (MIT) |
+| **[ShipBench](https://github.com/Avalon-27reg/ship-bench)** | Two-tier TypeScript benchmark comparing local and cloud coding models with hidden tests, Playwright verification, and visual before/after scorecards | Live (MIT) |
+| **[Founder-Mastery](https://github.com/Avalon-27reg/founder-mastery)** | Non-code founder advisory board (copywriting, GEO/AI search visibility, management, HR, service operations, financial analysis) and client handover dossier pack | Live (MIT) |
+| **[ShipGraphic](https://github.com/Avalon-27reg/shipgraphic)** | Deterministic vector SVG, HTML, and PNG infographic generator driven from a compact text DSL | Live (MIT) |
+| **[Local-Agent-Kit](https://github.com/Avalon-27reg/local-agent-kit)** | Infrastructure bridges for local vLLM/Qwen coding agents (multimodal image relay, header proxy, and mobile voice/thread Telegram remote) | Live (MIT) |
+
 ## Documentation
 
 - [docs/portal-menu.md](./docs/portal-menu.md) — Canonical guide and 4 templates (Next.js App Router, static SPA, Python/Flask, Telegram bot) for wiring an "Ideas & Bugs" menu entry to `/p/[slug]`.
