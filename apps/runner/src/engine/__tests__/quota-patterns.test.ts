@@ -68,6 +68,9 @@ describe("quota-patterns classifier", () => {
       )
     ).toBe(true);
     expect(isProviderUnavailableError("APIError: unknown model 'llama.cpp/coder'")).toBe(true);
+    expect(
+      isProviderUnavailableError('{"code":404,"param":"model","type":"NotFoundError"}')
+    ).toBe(true);
 
     expect(isProviderUnavailableError("TypeError: Cannot read properties of undefined")).toBe(false);
     expect(isProviderUnavailableError("AssertionError: expected 200 to be 404")).toBe(false);
