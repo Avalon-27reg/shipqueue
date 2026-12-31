@@ -134,6 +134,22 @@ export interface DaemonTickResult {
 }
 
 const DEFAULT_MAX_SENT_CARD_KEYS = 1000;
+const PORTAL_VERSION_CACHE_TTL_MS = 5 * 60_000;
+const HEX_GIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const SAFE_PORTAL_VERSION_CHARS_RE = /^[A-Za-z0-9._+-]+$/;
+
+function normalizeFeedbackGitVersion(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (trimmed.length < 7) return null;
+  if (HEX_GIT_SHA_RE.test(trimmed)) {
+    return trimmed.slice(0, 7);
+  }
+  if (!SAFE_PORTAL_VERSION_CHARS_RE.test(trimmed)) {
+    return null;
+  }
+  return trimmed.slice(0, 12);
+}
 
 function makeCardDedupKey(
   runId: string,
@@ -241,6 +257,9 @@ export class ShipQueueDaemon {
   private readonly maxSentCardKeys: number;
   private readonly bootId: string;
   private readonly gitSha: string | null;
+  private readonly fetchImpl: typeof fetch;
+  private readonly portalBaseUrl: string | null;
+  private cachedPortalFeedbackVersion: { value: string; expiresAtMs: number } | null = null;
   private abortController: AbortController | null = null;
 
   constructor(options: ShipQueueDaemonOptions) {
@@ -268,6 +287,7 @@ export class ShipQueueDaemon {
       options.gitSha !== undefined
         ? options.gitSha
         : resolveRuntimeGitSha({ startDirs: [process.cwd(), moduleDir] });
+    this.fetchImpl = options.fetchImpl ?? fetch;
     this.logger = options.logger ?? defaultLogger;
     this.screenshotCapturer = options.screenshotCapturer;
     this.screenshotOutputDir = options.screenshotOutputDir;
@@ -322,10 +342,12 @@ export class ShipQueueDaemon {
       this.telegramClient = null;
     }
 
+    const portalBaseUrl = tgConfig?.admin_public_url
+      ? tgConfig.admin_public_url.trim().replace(/\/+$/, "").replace(/\/admin$/i, "")
+      : null;
+    this.portalBaseUrl = portalBaseUrl && portalBaseUrl.length > 0 ? portalBaseUrl : null;
+
     if (this.telegramClient && tgConfig) {
-      const portalBaseUrl = tgConfig.admin_public_url
-        ? tgConfig.admin_public_url.trim().replace(/\/+$/, "").replace(/\/admin$/i, "")
-        : null;
       this.telegramBridge = new TelegramAcceptanceBridge({
         telegramClient: this.telegramClient,
         authConfig: {
@@ -334,7 +356,7 @@ export class ShipQueueDaemon {
         },
         api: this.createTelegramBridgeApi(),
         subscriberApi: this.createSubscriberCommandsApi(),
-        portalBaseUrl,
+        portalBaseUrl: this.portalBaseUrl,
         maxRevisionRounds: options.config.runner.max_revision_rounds,
         adminPublicUrl: tgConfig.admin_public_url ?? null,
         redactor: this.redactor
@@ -2083,6 +2105,43 @@ export class ShipQueueDaemon {
     };
   }
 
+  private async resolveFeedbackPortalVersion(): Promise<string> {
+    const now = Date.now();
+    if (
+      this.cachedPortalFeedbackVersion &&
+      this.cachedPortalFeedbackVersion.expiresAtMs > now
+    ) {
+      return this.cachedPortalFeedbackVersion.value;
+    }
+
+    const apiBase = this.config.api.base_url.trim().replace(/\/+$/, "");
+    if (apiBase) {
+      try {
+        const res = await this.fetchImpl(`${apiBase}/api/health`, {
+          method: "GET",
+          headers: { accept: "application/json" },
+          signal: AbortSignal.timeout(3_000)
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { git_sha?: unknown };
+          const parsed = normalizeFeedbackGitVersion(data?.git_sha);
+          if (parsed) {
+            this.cachedPortalFeedbackVersion = {
+              value: parsed,
+              expiresAtMs: now + PORTAL_VERSION_CACHE_TTL_MS
+            };
+            return parsed;
+          }
+        }
+      } catch {
+        // Non-fatal: fall back to runtime gitSha or safe "v1"
+      }
+    }
+
+    const runtimeFallback = normalizeFeedbackGitVersion(this.gitSha);
+    return runtimeFallback ?? "v1";
+  }
+
   private createSubscriberCommandsApi(): SubscriberCommandsApi {
     return {
       linkSubscription: async ({ token, chatId }) => {
@@ -2105,6 +2164,13 @@ export class ShipQueueDaemon {
         }
         const res = await this.apiClient.unlinkPortalSubscription({ chat_id: chatId });
         return { unlinked: Boolean(res.unlinked) };
+      },
+      getFeedbackPortalUrl: async () => {
+        if (!this.portalBaseUrl) {
+          return null;
+        }
+        const version = await this.resolveFeedbackPortalVersion();
+        return `${this.portalBaseUrl}/p/shipqueue?from=tg-shipqueue-bot&v=${encodeURIComponent(version)}`;
       }
     };
   }
@@ -2299,6 +2365,7 @@ export class ShipQueueDaemon {
           { command: "pause", description: "Поставить очередь на глобальную паузу" },
           { command: "resume", description: "Снять очередь с глобальной паузы" },
           { command: "cancel", description: "Сбросить режим ввода или черновик правок" },
+          { command: "feedback", description: "Открыть портал идей и багов" },
           { command: "help", description: "Список команд управления" }
         ];
         const subscriberCommands = [
