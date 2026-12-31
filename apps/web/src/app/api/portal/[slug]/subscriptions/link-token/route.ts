@@ -31,7 +31,8 @@ export async function POST(
   }
 
   const auth = await resolvePortalViewer(db, request, project, {
-    mintPublicCookieIfMissing: true
+    mintPublicCookieIfMissing: true,
+    allowAdminBypassTeamGate: true
   });
   if (!auth.ok || !auth.viewer) {
     return portalJsonResponse(auth.ok ? 401 : auth.status, {

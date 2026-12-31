@@ -1,6 +1,7 @@
 import {
   buildPortalClearCookieHeader,
   getPortalTeamCookieName,
+  getPortalTeamUidCookieName,
   portalJsonResponse,
   shouldUsePortalSecureCookie,
   verifyPortalMutationHeaders
@@ -21,9 +22,15 @@ export async function POST(
   }
 
   const { slug } = await context.params;
-  const clearCookie = buildPortalClearCookieHeader(
-    getPortalTeamCookieName(slug),
-    shouldUsePortalSecureCookie(request)
+  const secure = shouldUsePortalSecureCookie(request);
+  const clearTeamSession = buildPortalClearCookieHeader(getPortalTeamCookieName(slug), secure);
+  const clearTeamUid = buildPortalClearCookieHeader(getPortalTeamUidCookieName(slug), secure);
+  return portalJsonResponse(
+    200,
+    { ok: true },
+    [
+      ["Set-Cookie", clearTeamSession],
+      ["Set-Cookie", clearTeamUid]
+    ]
   );
-  return portalJsonResponse(200, { ok: true }, { "Set-Cookie": clearCookie });
 }

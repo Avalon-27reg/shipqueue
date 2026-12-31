@@ -1490,7 +1490,8 @@ describe("Wave 2 Phase 2: Portal API, Persistent Limits, 1GB Budget, Triage & Se
       }),
       { params: Promise.resolve({ id: promotedPkgId }) }
     );
-    expect(badQueue.status).toBe(400);
+    expect(badQueue.status).toBe(409);
+    expect(((await badQueue.json()) as { code: string }).code).toBe("PLAN_HAS_NO_OPEN_PHASES");
 
     const goodQueue = await adminPackageManualStatusPost(
       makeReq("POST", `/api/admin/packages/${promotedPkgId}/manual-status`, {
@@ -1543,7 +1544,11 @@ describe("Wave 2 Phase 2: Portal API, Persistent Limits, 1GB Budget, Triage & Se
       makeRaceReq("203.0.113.72", 2)
     ]);
     const statuses = [r1.status, r2.status].sort((a, b) => a - b);
-    expect(statuses).toEqual([201, 413]);
+    expect(statuses).toEqual([201, 429]);
+    const rejectedQuotaRes = r1.status === 429 ? r1 : r2;
+    expect(((await rejectedQuotaRes.json()) as { code: string }).code).toBe(
+      "PORTAL_ATTACHMENT_QUOTA_EXCEEDED"
+    );
     delete process.env.SHIPQUEUE_PORTAL_QUOTA_GLOBAL_BYTES;
 
     // 4. Persistent rate limit (5/hr per IP -> 6th returns 429 RATE_LIMITED)
@@ -1808,5 +1813,465 @@ describe("Wave 2 Phase 2: Portal API, Persistent Limits, 1GB Budget, Triage & Se
     expect(bugQBody.package.key).toBe("portal-bug-2");
     expect(bugQBody.package.status).toBe("QUEUED");
     expect(bugQBody.package.priority_score).toBe(100);
+  });
+
+  it("11. Phase 7 Convergence: bug privacy on auto-publish project, admin bypass on team_bridge, manual->runner & manual:// 409 guards, 30d team-login + 180d sq_team_uid_<slug> + logout purge, mark_duplicate 409 on terminal items, quota owner_telegram warning, and 100/hr office NAT ceiling", async () => {
+    // (1) Bug privacy when portal_auto_publish_cards = true + idea visibility = 'public' in promote_to_package
+    const autoPubSlug = `p7-autopub-${Date.now()}`;
+    const autoPubProj = await createProjectViaAdmin({
+      slug: autoPubSlug,
+      name: "AutoPub Privacy Proj",
+      queue_mode: "runner",
+      portal_access_mode: "public",
+      portal_auto_publish_cards: true
+    });
+
+    const [privBug1] = await db
+      .insert(portalItems)
+      .values({
+        projectId: autoPubProj.id,
+        publicNumber: 1,
+        kind: "bug",
+        severity: "blocker",
+        title: "Секретный баг авторизации #1",
+        body: "Падает вход",
+        visibility: "owner_only",
+        moderationStatus: "pending_triage",
+        authorVoterHash: "v_bug_1"
+      })
+      .returning();
+
+    const qBugRes = await adminPortalItemDecidePost(
+      makeReq("POST", `/api/admin/portal/items/${privBug1!.id}/decide`, {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: { action: "queue_now" }
+      }),
+      { params: Promise.resolve({ id: privBug1!.id }) }
+    );
+    expect(qBugRes.status).toBe(200);
+    const qBugPkgId = ((await qBugRes.json()) as { package: { id: string } }).package.id;
+    const [qBugPkg] = await db.select().from(packages).where(eq(packages.id, qBugPkgId));
+    expect(qBugPkg!.publishedPublicTitle).toBeNull();
+    expect(qBugPkg!.publishedPublicSummary).toBeNull();
+    expect(qBugPkg!.publishedAt).toBeNull();
+
+    const [privBug2] = await db
+      .insert(portalItems)
+      .values({
+        projectId: autoPubProj.id,
+        publicNumber: 2,
+        kind: "bug",
+        title: "Секретный баг #2",
+        body: "Описание бага #2",
+        visibility: "owner_only",
+        moderationStatus: "pending_triage",
+        authorVoterHash: "v_bug_2"
+      })
+      .returning();
+
+    // promote_to_package on bug with publish_public_card=false MUST NOT auto-publish even when portalAutoPublishCards=true,
+    // and even with publish_public_card=true without explicit public_title MUST NOT copy raw bug title!
+    const promBugRes = await adminPortalItemDecidePost(
+      makeReq("POST", `/api/admin/portal/items/${privBug2!.id}/decide`, {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: {
+          action: "promote_to_package",
+          package_key: "priv-bug-2",
+          package_title: "Секретный баг #2",
+          inline_plan_md: "# Bug 2\n\n## Phase 1. Fix bug - [ ]\n- Fix",
+          initial_status: "QUEUED",
+          publish_public_card: true,
+          confirm_pii_checked: true
+        }
+      }),
+      { params: Promise.resolve({ id: privBug2!.id }) }
+    );
+    expect(promBugRes.status).toBe(200);
+    const promBugJson = (await promBugRes.json()) as {
+      item: { visibility: string };
+      package: { id: string };
+    };
+    expect(promBugJson.item.visibility).toBe("owner_only");
+    const [promBugPkg] = await db
+      .select()
+      .from(packages)
+      .where(eq(packages.id, promBugJson.package.id));
+    expect(promBugPkg!.publishedPublicTitle).toBeNull();
+    expect(promBugPkg!.publishedAt).toBeNull();
+
+    // promote_to_package on pending idea sets visibility='public' and does NOT auto-publish when publish_public_card=false
+    const [pendingIdea] = await db
+      .insert(portalItems)
+      .values({
+        projectId: autoPubProj.id,
+        publicNumber: 3,
+        kind: "idea",
+        title: "Видимая идея после promote",
+        body: "Хотим голосовать",
+        visibility: "owner_only",
+        moderationStatus: "pending_triage",
+        authorVoterHash: "v_idea_3"
+      })
+      .returning();
+
+    const promIdeaRes = await adminPortalItemDecidePost(
+      makeReq("POST", `/api/admin/portal/items/${pendingIdea!.id}/decide`, {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: {
+          action: "promote_to_package",
+          package_key: "idea-3-pkg",
+          package_title: "Видимая идея после promote",
+          inline_plan_md: "# Idea 3\n\n## Phase 1. Build idea - [ ]\n- Build",
+          initial_status: "QUEUED",
+          publish_public_card: false,
+          confirm_pii_checked: true
+        }
+      }),
+      { params: Promise.resolve({ id: pendingIdea!.id }) }
+    );
+    expect(promIdeaRes.status).toBe(200);
+    const promIdeaJson = (await promIdeaRes.json()) as {
+      item: { visibility: string; moderation_status: string };
+      package: { id: string };
+    };
+    expect(promIdeaJson.item.visibility).toBe("public");
+    expect(promIdeaJson.item.moderation_status).toBe("linked_to_queue");
+    const [promIdeaPkg] = await db
+      .select()
+      .from(packages)
+      .where(eq(packages.id, promIdeaJson.package.id));
+    expect(promIdeaPkg!.publishedPublicTitle).toBeNull();
+
+    // Idea is visible in /items?tab=ideas and votable!
+    const ideasList = await portalItemsGet(
+      makeReq("GET", `/api/portal/${autoPubSlug}/items?tab=ideas`),
+      { params: Promise.resolve({ slug: autoPubSlug }) }
+    );
+    const ideasJson = (await ideasList.json()) as { items: Array<{ id: string; title: string }> };
+    expect(ideasJson.items.some((x) => x.id === pendingIdea!.id)).toBe(true);
+    expect(
+      ideasJson.items.some((x) => x.title.includes("Секретный баг"))
+    ).toBe(false);
+
+    // (2) allowAdminBypassTeamGate on team_bridge API routes while guest still gets 401
+    const teamSlug = `p7-team-${Date.now()}`;
+    const teamProj = await createProjectViaAdmin({
+      slug: teamSlug,
+      name: "Team Portal P7",
+      queue_mode: "manual",
+      portal_access_mode: "team_bridge"
+    });
+    const setCodeRes = await adminProjectPortalPatch(
+      makeReq("PATCH", `/api/admin/projects/${teamProj.id}/portal`, {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: { team_code: "office-code-2026" }
+      }),
+      { params: Promise.resolve({ id: teamProj.id }) }
+    );
+    expect(setCodeRes.status).toBe(200);
+
+    const guestRoadmap = await portalRoadmapGet(
+      makeReq("GET", `/api/portal/${teamSlug}/roadmap`),
+      { params: Promise.resolve({ slug: teamSlug }) }
+    );
+    expect(guestRoadmap.status).toBe(401);
+
+    const adminRoadmap = await portalRoadmapGet(
+      makeReq("GET", `/api/portal/${teamSlug}/roadmap`, { cookie: adminCookie }),
+      { params: Promise.resolve({ slug: teamSlug }) }
+    );
+    expect(adminRoadmap.status).toBe(200);
+
+    const adminItems = await portalItemsGet(
+      makeReq("GET", `/api/portal/${teamSlug}/items?tab=ideas`, { cookie: adminCookie }),
+      { params: Promise.resolve({ slug: teamSlug }) }
+    );
+    expect(adminItems.status).toBe(200);
+
+    const adminLinkTok = await portalSubLinkTokenPost(
+      makeReq("POST", `/api/portal/${teamSlug}/subscriptions/link-token`, {
+        cookie: adminCookie,
+        origin: "http://127.0.0.1:3200",
+        portalHeader: true
+      }),
+      { params: Promise.resolve({ slug: teamSlug }) }
+    );
+    expect(adminLinkTok.status).toBe(200);
+
+    // (3) manual -> runner blocked by incompatible QUEUED manual:// package + DRAFT -> QUEUED manual:// guard
+    const [incompatManualPkg] = await db
+      .insert(packages)
+      .values({
+        projectId: teamProj.id,
+        key: "manual-only-1",
+        title: "Manual queued task",
+        planPath: "manual://manual-only-1",
+        inlinePlanMd: null,
+        status: "QUEUED"
+      })
+      .returning();
+
+    const blockedModeSwitch = await adminProjectPortalPatch(
+      makeReq("PATCH", `/api/admin/projects/${teamProj.id}/portal`, {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: { queue_mode: "runner" }
+      }),
+      { params: Promise.resolve({ id: teamProj.id }) }
+    );
+    expect(blockedModeSwitch.status).toBe(409);
+    expect(((await blockedModeSwitch.json()) as { code: string }).code).toBe(
+      "INCOMPATIBLE_QUEUED_PACKAGES"
+    );
+
+    // Cancel incompatible package -> manual -> runner succeeds
+    await db
+      .update(packages)
+      .set({ status: "DRAFT" })
+      .where(eq(packages.id, incompatManualPkg!.id));
+
+    const okModeSwitch = await adminProjectPortalPatch(
+      makeReq("PATCH", `/api/admin/projects/${teamProj.id}/portal`, {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: { queue_mode: "runner" }
+      }),
+      { params: Promise.resolve({ id: teamProj.id }) }
+    );
+    expect(okModeSwitch.status).toBe(200);
+
+    // Now on runner project, moving manual:// DRAFT -> QUEUED without valid open phase fails 409
+    const badManualToQueued = await adminPackageManualStatusPost(
+      makeReq("POST", `/api/admin/packages/${incompatManualPkg!.id}/manual-status`, {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: { to_status: "QUEUED" }
+      }),
+      { params: Promise.resolve({ id: incompatManualPkg!.id }) }
+    );
+    expect(badManualToQueued.status).toBe(409);
+
+    // With valid inline_plan_md containing open phase -> succeeds and converts planPath to inline://
+    const goodManualToQueued = await adminPackageManualStatusPost(
+      makeReq("POST", `/api/admin/packages/${incompatManualPkg!.id}/manual-status`, {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: {
+          to_status: "QUEUED",
+          inline_plan_md: "# Plan\n\n## Phase 1. Execute task - [ ]\n- Step 1"
+        }
+      }),
+      { params: Promise.resolve({ id: incompatManualPkg!.id }) }
+    );
+    expect(goodManualToQueued.status).toBe(200);
+    const [convertedPkg] = await db
+      .select()
+      .from(packages)
+      .where(eq(packages.id, incompatManualPkg!.id));
+    expect(convertedPkg!.planPath).toBe("inline://manual-only-1.md");
+
+    // (4) 30d team-login cookie + 180d sq_team_uid_<slug> preserves author voter_hash across re-login, while logout clears both
+    const login1 = await portalTeamLoginPost(
+      makeReq("POST", `/api/portal/${teamSlug}/team-login`, {
+        origin: "http://127.0.0.1:3200",
+        portalHeader: true,
+        ip: "198.51.100.40",
+        body: { team_code: "office-code-2026" }
+      }),
+      { params: Promise.resolve({ slug: teamSlug }) }
+    );
+    expect(login1.status).toBe(200);
+    const setCookies1 =
+      typeof login1.headers.getSetCookie === "function"
+        ? login1.headers.getSetCookie()
+        : [login1.headers.get("set-cookie") ?? ""];
+    const joinedSetCookies1 = setCookies1.join("\n");
+    expect(joinedSetCookies1).toContain(`sq_team_${teamSlug}=`);
+    expect(joinedSetCookies1).toContain(`Max-Age=${30 * 24 * 60 * 60}`);
+    expect(joinedSetCookies1).toContain(`sq_team_uid_${teamSlug}=`);
+    expect(joinedSetCookies1).toContain(`Max-Age=${180 * 24 * 60 * 60}`);
+
+    const { cookiePair: teamSession1 } = extractCookieValue(login1, `sq_team_${teamSlug}`);
+    const { cookiePair: teamUid1 } = extractCookieValue(login1, `sq_team_uid_${teamSlug}`);
+
+    // Author submits a bug under login1
+    const createdByEmpA = await portalItemsPost(
+      makeReq("POST", `/api/portal/${teamSlug}/items`, {
+        cookie: `${teamSession1}; ${teamUid1}`,
+        origin: "http://127.0.0.1:3200",
+        portalHeader: true,
+        ip: "198.51.100.40",
+        body: { kind: "bug", title: "Баг сотрудника А", body: "Виден после перелогина" }
+      }),
+      { params: Promise.resolve({ slug: teamSlug }) }
+    );
+    expect(createdByEmpA.status).toBe(201);
+
+    // Simulate 30d session expiry (only sq_team_uid_<slug> remains in browser) -> re-login preserves "Мои обращения"
+    const login2SameBrowser = await portalTeamLoginPost(
+      makeReq("POST", `/api/portal/${teamSlug}/team-login`, {
+        cookie: teamUid1,
+        origin: "http://127.0.0.1:3200",
+        portalHeader: true,
+        ip: "198.51.100.40",
+        body: { team_code: "office-code-2026" }
+      }),
+      { params: Promise.resolve({ slug: teamSlug }) }
+    );
+    expect(login2SameBrowser.status).toBe(200);
+    const { cookiePair: teamSession2 } = extractCookieValue(
+      login2SameBrowser,
+      `sq_team_${teamSlug}`
+    );
+
+    const mineSameBrowser = await portalItemsGet(
+      makeReq("GET", `/api/portal/${teamSlug}/items?tab=mine`, { cookie: teamSession2 }),
+      { params: Promise.resolve({ slug: teamSlug }) }
+    );
+    const mineJson = (await mineSameBrowser.json()) as { items: Array<{ title: string }> };
+    expect(mineJson.items.map((i) => i.title)).toContain("Баг сотрудника А");
+
+    // Explicit logout on shared PC clears BOTH sq_team_<slug> and sq_team_uid_<slug>
+    const sharedLogout = await portalLogoutPost(
+      makeReq("POST", `/api/portal/${teamSlug}/logout`, {
+        cookie: `${teamSession2}; ${teamUid1}`,
+        origin: "http://127.0.0.1:3200",
+        portalHeader: true
+      }),
+      { params: Promise.resolve({ slug: teamSlug }) }
+    );
+    expect(sharedLogout.status).toBe(200);
+    const logoutCookies = (
+      typeof sharedLogout.headers.getSetCookie === "function"
+        ? sharedLogout.headers.getSetCookie()
+        : [sharedLogout.headers.get("set-cookie") ?? ""]
+    ).join("\n");
+    expect(logoutCookies).toContain(`sq_team_${teamSlug}=;`);
+    expect(logoutCookies).toContain(`sq_team_uid_${teamSlug}=;`);
+
+    // (5) mark_duplicate returns 409 when source is already duplicate, shipped, or declined
+    const [canonItem] = await db
+      .insert(portalItems)
+      .values({
+        projectId: autoPubProj.id,
+        publicNumber: 40,
+        kind: "idea",
+        title: "Canonical target",
+        body: "Target",
+        visibility: "public",
+        moderationStatus: "approved_public",
+        authorVoterHash: "v_canon"
+      })
+      .returning();
+    const [otherCanonItem] = await db
+      .insert(portalItems)
+      .values({
+        projectId: autoPubProj.id,
+        publicNumber: 49,
+        kind: "idea",
+        title: "Other canonical target",
+        body: "Target 2",
+        visibility: "public",
+        moderationStatus: "approved_public",
+        authorVoterHash: "v_canon_2"
+      })
+      .returning();
+
+    for (const termStatus of ["duplicate", "shipped", "declined"] as const) {
+      const [termSrc] = await db
+        .insert(portalItems)
+        .values({
+          projectId: autoPubProj.id,
+          publicNumber: 41 + ["duplicate", "shipped", "declined"].indexOf(termStatus),
+          kind: "idea",
+          title: `Terminal ${termStatus}`,
+          body: "Already closed",
+          visibility: "public",
+          moderationStatus: termStatus,
+          duplicateOfItemId: termStatus === "duplicate" ? otherCanonItem!.id : null,
+          decisionNote: termStatus === "declined" ? "Отклонено по причине неактуальности" : null,
+          authorVoterHash: `v_term_${termStatus}`
+        })
+        .returning();
+
+      const dupAttempt = await adminPortalItemDecidePost(
+        makeReq("POST", `/api/admin/portal/items/${termSrc!.id}/decide`, {
+          cookie: adminCookie,
+          csrf: adminCsrf,
+          body: { action: "mark_duplicate", duplicate_of_item_id: canonItem!.id }
+        }),
+        { params: Promise.resolve({ id: termSrc!.id }) }
+      );
+      expect(dupAttempt.status).toBe(409);
+      expect(((await dupAttempt.json()) as { code: string }).code).toBe(
+        "SOURCE_ITEM_ALREADY_TERMINAL"
+      );
+    }
+
+    // (6) team_bridge attachment quota drop includes explicit warning in owner_telegram notification
+    process.env.SHIPQUEUE_PORTAL_QUOTA_GLOBAL_BYTES = "1";
+    const dropForm = new FormData();
+    dropForm.set("kind", "bug");
+    dropForm.set("title", "Баг с превышением квоты скриншотов");
+    dropForm.set("body", "Текст сохранён");
+    dropForm.append(
+      "files",
+      new Blob([new Uint8Array(TINY_VALID_PNG)], { type: "image/png" }),
+      "shot.png"
+    );
+    const dropRes = await portalItemsPost(
+      makeReq("POST", `/api/portal/${teamSlug}/items`, {
+        cookie: teamSession2,
+        origin: "http://127.0.0.1:3200",
+        portalHeader: true,
+        ip: "198.51.100.41",
+        formData: dropForm
+      }),
+      { params: Promise.resolve({ slug: teamSlug }) }
+    );
+    delete process.env.SHIPQUEUE_PORTAL_QUOTA_GLOBAL_BYTES;
+    expect(dropRes.status).toBe(201);
+    const droppedItemId = ((await dropRes.json()) as { item: { id: string } }).item.id;
+    const [ownerNotif] = await db
+      .select()
+      .from(portalNotifications)
+      .where(eq(portalNotifications.itemId, droppedItemId));
+    expect(ownerNotif!.messageText).toContain("скриншоты сброшены");
+
+    // (8) Office NAT ip_hash ceiling on team_bridge: 8 distinct team employees behind ONE office IP all succeed (> 5/hr anonymous limit!)
+    const sharedOfficeIp = "198.51.100.99";
+    for (let empIdx = 1; empIdx <= 8; empIdx += 1) {
+      const empLogin = await portalTeamLoginPost(
+        makeReq("POST", `/api/portal/${teamSlug}/team-login`, {
+          origin: "http://127.0.0.1:3200",
+          portalHeader: true,
+          ip: `198.51.100.${100 + empIdx}`,
+          body: { team_code: "office-code-2026" }
+        }),
+        { params: Promise.resolve({ slug: teamSlug }) }
+      );
+      expect(empLogin.status).toBe(200);
+      const { cookiePair: empCookie } = extractCookieValue(empLogin, `sq_team_${teamSlug}`);
+
+      const empPost = await portalItemsPost(
+        makeReq("POST", `/api/portal/${teamSlug}/items`, {
+          cookie: empCookie,
+          origin: "http://127.0.0.1:3200",
+          portalHeader: true,
+          ip: sharedOfficeIp,
+          body: {
+            kind: "bug",
+            title: `Офисный баг сотрудника #${empIdx}`,
+            body: "Один офисный NAT IP"
+          }
+        }),
+        { params: Promise.resolve({ slug: teamSlug }) }
+      );
+      expect(empPost.status).toBe(201);
+    }
   });
 });

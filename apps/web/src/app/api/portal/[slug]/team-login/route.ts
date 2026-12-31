@@ -44,5 +44,9 @@ export async function POST(
     );
   }
 
-  return portalJsonResponse(200, { ok: true }, { "Set-Cookie": result.setCookieHeader });
+  return portalJsonResponse(
+    200,
+    { ok: true },
+    result.setCookieHeaders.map((cookie): [string, string] => ["Set-Cookie", cookie])
+  );
 }

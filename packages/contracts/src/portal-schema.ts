@@ -69,17 +69,41 @@ export function isTechnicalPackageKey(key: string): boolean {
   return key.startsWith(TECHNICAL_PACKAGE_KEY_PREFIX);
 }
 
+export type DerivePortalBucketOptions =
+  | {
+      isPendingSelfUpdate?: boolean;
+      shippedAt?: string | Date | null;
+    }
+  | string
+  | Date
+  | null;
+
 /**
  * Exhaustive mapping from all 26 PackageRunStatus values to public roadmap buckets.
- * A SHIPPED package with an active pending_self_update stays in 'now' until verified.
+ * A SHIPPED package with an active pending_self_update or shippedAt === null stays in 'now' until verified.
  */
 export function derivePortalBucket(
   status: PackageRunStatus,
-  options?: { isPendingSelfUpdate?: boolean }
+  options?: DerivePortalBucketOptions
 ): PortalBucket {
   switch (status) {
-    case "SHIPPED":
-      return options?.isPendingSelfUpdate ? "now" : "done";
+    case "SHIPPED": {
+      if (options === null) {
+        return "now";
+      }
+      if (typeof options === "string" || options instanceof Date) {
+        return "done";
+      }
+      if (options && typeof options === "object") {
+        if (options.isPendingSelfUpdate) {
+          return "now";
+        }
+        if ("shippedAt" in options && options.shippedAt === null) {
+          return "now";
+        }
+      }
+      return "done";
+    }
     case "QUEUED":
       return "next";
     case "AUDITING":
@@ -303,7 +327,8 @@ export const triageDecisionInputSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("queue_now"),
     priority_score: z.number().int().optional(),
-    decision_note: z.string().trim().max(1000).nullable().optional()
+    decision_note: z.string().trim().max(1000).nullable().optional(),
+    confirm_pii_checked: z.boolean().optional()
   }).strict(),
   z.object({
     action: z.literal("promote_to_package"),

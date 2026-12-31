@@ -11,7 +11,9 @@ import { registerWebRedactedSecrets, sha256Hex } from "./auth";
 export const SYSTEM_STATE_PORTAL_COOKIE_SECRET_KEY = "portal_cookie_secret";
 export const SYSTEM_STATE_PORTAL_IDENTITY_SECRET_KEY = "portal_identity_secret";
 
-export const PORTAL_TEAM_COOKIE_TTL_SEC = 2 * 60 * 60; // 2 hours
+export const PORTAL_TEAM_COOKIE_TTL_SEC = 2 * 60 * 60; // 2 hours (for /bridge sq_ticket)
+export const PORTAL_TEAM_CODE_COOKIE_TTL_SEC = 30 * 24 * 60 * 60; // 30 days (for team-login)
+export const PORTAL_TEAM_UID_COOKIE_TTL_SEC = 180 * 24 * 60 * 60; // 180 days (stable browser actor_uid)
 export const PORTAL_PUBLIC_COOKIE_TTL_SEC = 180 * 24 * 60 * 60; // 180 days
 export const PORTAL_CSRF_HEADER = "x-requested-with";
 export const PORTAL_CSRF_HEADER_VALUE = "ShipQueuePortal";
@@ -126,6 +128,10 @@ export function computePortalIpHash(identitySecret: string, request: Request): s
 
 export function getPortalTeamCookieName(slug: string): string {
   return `sq_team_${slug}`;
+}
+
+export function getPortalTeamUidCookieName(slug: string): string {
+  return `sq_team_uid_${slug}`;
 }
 
 export function getPortalPublicCookieName(slug: string): string {
@@ -297,13 +303,32 @@ export function verifyPortalMutationHeaders(
 export function portalJsonResponse(
   status: number,
   body: unknown,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string> | Headers | Array<[string, string]>
 ): Response {
-  const headers: Record<string, string> = {
-    "Cache-Control": "private, no-store",
-    "X-Robots-Tag": "noindex, nofollow",
-    ...(extraHeaders ?? {})
-  };
+  const headers = new Headers();
+  headers.set("Cache-Control", "private, no-store");
+  headers.set("X-Robots-Tag", "noindex, nofollow");
+  if (extraHeaders instanceof Headers) {
+    extraHeaders.forEach((value, key) => {
+      if (key.toLowerCase() === "set-cookie") {
+        headers.append(key, value);
+      } else {
+        headers.set(key, value);
+      }
+    });
+  } else if (Array.isArray(extraHeaders)) {
+    for (const [key, value] of extraHeaders) {
+      if (key.toLowerCase() === "set-cookie") {
+        headers.append(key, value);
+      } else {
+        headers.set(key, value);
+      }
+    }
+  } else if (extraHeaders) {
+    for (const [key, value] of Object.entries(extraHeaders)) {
+      headers.set(key, value);
+    }
+  }
   return Response.json(body, { status, headers });
 }
 

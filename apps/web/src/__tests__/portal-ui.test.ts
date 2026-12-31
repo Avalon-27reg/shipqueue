@@ -744,5 +744,50 @@ describe("Phase 3 UI: /p/[slug] portal and /admin triage tab", () => {
     expect(triageHtml).toContain('data-action="queue-now"');
     expect(triageHtml).toContain("Сразу в работу (в очередь)");
     expect(triageHtml).toContain(`/p/${BASE_PROJECT.slug}?tab=ideas`);
+    expect(triageHtml).toContain("docs/portal-menu.md");
+    expect(triageHtml).toContain('aria-label="Выбрать оригинал для дубликата"');
+
+    // Phase 7 UI checks:
+    // - SHIPPED with shipped_at: null renders as "Колонка: Сейчас в работе"; with shipped_at != null renders as "Колонка: Сделано"
+    // - terminal items (shipped / duplicate / declined) do NOT render mark_duplicate controls
+    const unverifiedShippedPkg = makeDraftPackage({
+      id: "55555555-5555-4555-8555-555555555551",
+      key: "self-update-pending",
+      status: "SHIPPED",
+      shipped_at: null
+    });
+    const confirmedShippedPkg = makeDraftPackage({
+      id: "55555555-5555-4555-8555-555555555552",
+      key: "confirmed-shipped",
+      status: "SHIPPED",
+      shipped_at: "2026-12-31T12:00:00.000Z"
+    });
+    const terminalShippedItem: AdminPortalTriageItemDto = {
+      ...approvedIdea,
+      id: "99999999-9999-4999-8999-999999999998",
+      public_number: 2,
+      moderation_status: "shipped"
+    };
+
+    const phase7Html = renderToStaticMarkup(
+      React.createElement(AdminPortalTab, {
+        projects: [
+          {
+            ...overview.projects[0]!,
+            packages: [unverifiedShippedPkg, confirmedShippedPkg]
+          }
+        ],
+        selectedProjectId: BASE_PROJECT.id,
+        csrfToken: "csrf-test-token",
+        onSelectProjectId: () => undefined,
+        onRefreshOverview: async () => undefined,
+        onAuthExpired: () => undefined,
+        onBackToBoard: () => undefined,
+        initialItems: [terminalShippedItem]
+      })
+    );
+    expect(phase7Html).toContain("Колонка: Сейчас в работе");
+    expect(phase7Html).toContain("Колонка: Сделано");
+    expect(phase7Html).not.toContain('aria-label="Выбрать оригинал для дубликата"');
   });
 });

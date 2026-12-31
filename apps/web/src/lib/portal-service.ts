@@ -63,7 +63,7 @@ import {
   type ShipQueueTx
 } from "@shipqueue/db";
 import { z } from "zod";
-import { hashAdminPassword, verifyAdminPassword } from "./admin-auth";
+import { hashAdminPassword, parseCookieHeader, verifyAdminPassword } from "./admin-auth";
 import { getWebSecretRedactor, registerWebRedactedSecrets } from "./auth";
 import {
   buildPortalSetCookieHeader,
@@ -71,10 +71,14 @@ import {
   getPortalCookieSecret,
   getPortalIdentitySecret,
   getPortalTeamCookieName,
+  getPortalTeamUidCookieName,
   hashSubscriptionLinkToken,
+  PORTAL_TEAM_CODE_COOKIE_TTL_SEC,
   PORTAL_TEAM_COOKIE_TTL_SEC,
+  PORTAL_TEAM_UID_COOKIE_TTL_SEC,
   shouldUsePortalSecureCookie,
   signPortalCookiePayload,
+  verifyPortalCookieToken,
   type ResolvedPortalViewer
 } from "./portal-auth";
 import { getPendingSelfUpdateState } from "./self-improve-service";
@@ -87,9 +91,13 @@ const PORTAL_STORAGE_ADVISORY_LOCK_KEY = 721_904_321;
 
 const RATE_ITEMS_PER_HOUR = 5;
 const RATE_ITEMS_PER_DAY = 15;
+const RATE_TEAM_IP_ITEMS_PER_HOUR = 100;
+const RATE_TEAM_IP_ITEMS_PER_DAY = 300;
 const RATE_PUBLIC_PROJECT_ITEMS_PER_HOUR = 60;
 const RATE_BYTES_PER_HOUR = 15 * 1024 * 1024;
 const RATE_BYTES_PER_DAY = 30 * 1024 * 1024;
+const RATE_TEAM_IP_BYTES_PER_HOUR = 300 * 1024 * 1024;
+const RATE_TEAM_IP_BYTES_PER_DAY = 600 * 1024 * 1024;
 const RATE_TEAM_LOGIN_PER_15M = 10;
 
 const SUBSCRIPTION_LINK_TOKEN_TTL_MS = 30 * 60 * 1000;
@@ -339,7 +347,7 @@ export async function loginPortalWithTeamCode(
   teamCode: string,
   now: Date = new Date()
 ): Promise<
-  | { ok: true; setCookieHeader: string }
+  | { ok: true; setCookieHeader: string; setCookieHeaders: [string, string] }
   | { ok: false; status: number; code: string; error: string; retryAfterSec?: number }
 > {
   const project = await getProjectBySlug(db, slug);
@@ -379,26 +387,57 @@ export async function loginPortalWithTeamCode(
 
   const cookieSecret = await getPortalCookieSecret(db);
   const nowSec = Math.floor(now.getTime() / 1000);
-  const actorUid = `team_${crypto.randomBytes(16).toString("hex")}`;
+  const cookies = parseCookieHeader(request.headers.get("cookie"));
+  const existingUidToken = cookies.get(getPortalTeamUidCookieName(project.slug));
+  const verifiedExistingUid = verifyPortalCookieToken(
+    existingUidToken,
+    cookieSecret,
+    project.slug,
+    nowSec
+  );
+  const actorUid =
+    verifiedExistingUid && verifiedExistingUid.mode === "team_code"
+      ? verifiedExistingUid.actor_uid
+      : `team_${crypto.randomBytes(16).toString("hex")}`;
+
   const cookieToken = signPortalCookiePayload(
     {
       slug: project.slug,
       actor_uid: actorUid,
       role_label: "Team",
       mode: "team_code",
-      exp: nowSec + PORTAL_TEAM_COOKIE_TTL_SEC
+      exp: nowSec + PORTAL_TEAM_CODE_COOKIE_TTL_SEC
     },
     cookieSecret
+  );
+  const uidCookieToken = signPortalCookiePayload(
+    {
+      slug: project.slug,
+      actor_uid: actorUid,
+      role_label: "Team",
+      mode: "team_code",
+      exp: nowSec + PORTAL_TEAM_UID_COOKIE_TTL_SEC
+    },
+    cookieSecret
+  );
+  const secure = shouldUsePortalSecureCookie(request);
+  const sessionCookieHeader = buildPortalSetCookieHeader(
+    getPortalTeamCookieName(project.slug),
+    cookieToken,
+    PORTAL_TEAM_CODE_COOKIE_TTL_SEC,
+    secure
+  );
+  const uidCookieHeader = buildPortalSetCookieHeader(
+    getPortalTeamUidCookieName(project.slug),
+    uidCookieToken,
+    PORTAL_TEAM_UID_COOKIE_TTL_SEC,
+    secure
   );
 
   return {
     ok: true,
-    setCookieHeader: buildPortalSetCookieHeader(
-      getPortalTeamCookieName(project.slug),
-      cookieToken,
-      PORTAL_TEAM_COOKIE_TTL_SEC,
-      shouldUsePortalSecureCookie(request)
-    )
+    setCookieHeader: sessionCookieHeader,
+    setCookieHeaders: [sessionCookieHeader, uidCookieHeader]
   };
 }
 
@@ -776,6 +815,10 @@ export async function createPortalItem(
   const hourBucket = Math.floor(now.getTime() / (3600 * 1000));
   const dayBucket = Math.floor(now.getTime() / (24 * 3600 * 1000));
 
+  const useTeamOfficeIpCeiling =
+    project.portalAccessMode === "team_bridge" &&
+    (viewer.mode === "team_bridge" || viewer.mode === "team_code" || viewer.isAdmin);
+
   const rateChecks: Array<{
     bucketKey: string;
     hitsDelta: number;
@@ -788,16 +831,16 @@ export async function createPortalItem(
       bucketKey: `rate:items:1h:ip:${ipHash}:${hourBucket}`,
       hitsDelta: 1,
       bytesDelta: incomingTotalBytes,
-      maxHits: RATE_ITEMS_PER_HOUR,
-      maxBytes: RATE_BYTES_PER_HOUR,
+      maxHits: useTeamOfficeIpCeiling ? RATE_TEAM_IP_ITEMS_PER_HOUR : RATE_ITEMS_PER_HOUR,
+      maxBytes: useTeamOfficeIpCeiling ? RATE_TEAM_IP_BYTES_PER_HOUR : RATE_BYTES_PER_HOUR,
       windowSec: 3600
     },
     {
       bucketKey: `rate:items:24h:ip:${ipHash}:${dayBucket}`,
       hitsDelta: 1,
       bytesDelta: incomingTotalBytes,
-      maxHits: RATE_ITEMS_PER_DAY,
-      maxBytes: RATE_BYTES_PER_DAY,
+      maxHits: useTeamOfficeIpCeiling ? RATE_TEAM_IP_ITEMS_PER_DAY : RATE_ITEMS_PER_DAY,
+      maxBytes: useTeamOfficeIpCeiling ? RATE_TEAM_IP_BYTES_PER_DAY : RATE_BYTES_PER_DAY,
       windowSec: 24 * 3600
     },
     {
@@ -895,8 +938,8 @@ export async function createPortalItem(
         } else {
           return {
             ok: false as const,
-            status: 413,
-            code: "ATTACHMENT_QUOTA_EXCEEDED",
+            status: 429,
+            code: "PORTAL_ATTACHMENT_QUOTA_EXCEEDED",
             error: "Attachment storage quota exceeded; try submitting without screenshots"
           };
         }
@@ -975,6 +1018,9 @@ export async function createPortalItem(
       const sevLabel = createdItem.severity ? ` [${createdItem.severity}]` : "";
       const kindLabel = createdItem.kind === "bug" ? "Новый баг" : "Новая идея команды";
       const screenPart = createdItem.sourceScreen ? ` (${createdItem.sourceScreen})` : "";
+      const quotaWarning = attachmentsDroppedQuota
+        ? "\n[Внимание: скриншоты сброшены из-за исчерпания квоты вложений]"
+        : "";
       await tx
         .insert(portalNotifications)
         .values({
@@ -983,7 +1029,7 @@ export async function createPortalItem(
           targetKind: "owner_telegram",
           targetRef: "owner",
           eventKind: createdItem.kind === "bug" ? "new_bug" : "new_team_idea",
-          messageText: `${kindLabel}${sevLabel} #${createdItem.publicNumber} в ${project.name}${screenPart}: ${createdItem.title}`,
+          messageText: `${kindLabel}${sevLabel} #${createdItem.publicNumber} в ${project.name}${screenPart}: ${createdItem.title}${quotaWarning}`,
           dedupKey: `portal:new_item:${createdItem.id}`,
           status: "pending",
           createdAt: now
@@ -1415,6 +1461,44 @@ export async function patchAdminProjectPortalConfig(
       return { ok: false as const, status: 404, code: "PROJECT_NOT_FOUND", error: "Project not found" };
     }
 
+    if (existing.queueMode === "manual" && input.queue_mode === "runner") {
+      const queuedPkgs = await tx
+        .select({
+          id: packages.id,
+          key: packages.key,
+          planPath: packages.planPath,
+          inlinePlanMd: packages.inlinePlanMd
+        })
+        .from(packages)
+        .where(and(eq(packages.projectId, projectId), eq(packages.status, "QUEUED")))
+        .for("update");
+
+      const incompatible = queuedPkgs.filter(
+        (pkg) =>
+          (pkg.planPath.startsWith("manual://") || pkg.planPath.startsWith("inline://")) &&
+          parseOpenPhases(pkg.inlinePlanMd ?? "").length < 1
+      );
+      if (incompatible.length > 0) {
+        return {
+          ok: false as const,
+          status: 409,
+          code: "INCOMPATIBLE_QUEUED_PACKAGES",
+          error: `Cannot switch manual -> runner while incompatible QUEUED packages lack open phases: ${incompatible
+            .map((p) => p.key)
+            .join(", ")}`
+        };
+      }
+
+      for (const pkg of queuedPkgs) {
+        if (pkg.planPath.startsWith("manual://")) {
+          await tx
+            .update(packages)
+            .set({ planPath: `inline://${pkg.key}.md`, updatedAt: now })
+            .where(eq(packages.id, pkg.id));
+        }
+      }
+    }
+
     const updateSet: Partial<typeof projects.$inferInsert> = {};
     if (input.queue_mode !== undefined) updateSet.queueMode = input.queue_mode;
     if (input.portal_access_mode !== undefined) updateSet.portalAccessMode = input.portal_access_mode;
@@ -1653,26 +1737,33 @@ export async function transitionManualPackageStatus(
           : redactor.redactString(input.inline_plan_md)
         : pkg.inlinePlanMd;
 
-    // On runner projects, DRAFT -> QUEUED with an inline plan must have >= 1 open phase
+    // On runner projects, DRAFT -> QUEUED for any non-file package (manual:// or inline://) must have >= 1 open phase
+    let nextPlanPath = pkg.planPath;
     if (
       project.queueMode === "runner" &&
       pkg.status === "DRAFT" &&
       input.to_status === "QUEUED" &&
-      (pkg.planPath.startsWith("inline://") || (nextInlinePlan ?? "").trim().length > 0)
+      (pkg.planPath.startsWith("manual://") ||
+        pkg.planPath.startsWith("inline://") ||
+        (nextInlinePlan ?? "").trim().length > 0)
     ) {
       const openPhases = parseOpenPhases(nextInlinePlan ?? "");
       if (openPhases.length < 1) {
         return {
           ok: false as const,
-          status: 400,
-          code: "NO_OPEN_PHASES",
+          status: 409,
+          code: "PLAN_HAS_NO_OPEN_PHASES",
           error: "Runner queue requires at least 1 open phase (`- [ ]`) before moving DRAFT -> QUEUED"
         };
+      }
+      if (pkg.planPath.startsWith("manual://")) {
+        nextPlanPath = `inline://${pkg.key}.md`;
       }
     }
 
     const updateSet: Partial<typeof packages.$inferInsert> = {
       status: input.to_status,
+      planPath: nextPlanPath,
       inlinePlanMd: nextInlinePlan,
       updatedAt: now
     };
@@ -2190,12 +2281,32 @@ export async function decidePortalItemTriage(
       if (!sourceItem || !canonicalTarget) {
         return { ok: false as const, status: 404, code: "ITEM_NOT_FOUND", error: "Item not found" };
       }
+      if (
+        sourceItem.moderationStatus === "duplicate" ||
+        sourceItem.moderationStatus === "shipped" ||
+        sourceItem.moderationStatus === "declined"
+      ) {
+        return {
+          ok: false as const,
+          status: 409,
+          code: "SOURCE_ITEM_ALREADY_TERMINAL",
+          error: `Source item is already in terminal status ${sourceItem.moderationStatus}`
+        };
+      }
       if (canonicalTarget.moderationStatus === "declined") {
         return {
           ok: false as const,
           status: 409,
           code: "CANNOT_MERGE_INTO_DECLINED",
           error: "Cannot merge into a declined item"
+        };
+      }
+      if (canonicalTarget.moderationStatus === "duplicate") {
+        return {
+          ok: false as const,
+          status: 409,
+          code: "CANNOT_MERGE_INTO_DUPLICATE",
+          error: "Cannot merge into an item that is already a duplicate"
         };
       }
 
@@ -2385,6 +2496,18 @@ export async function decidePortalItemTriage(
       const safeTitle = redactor.redactString(maskedTitle).trim().slice(0, 160) || `Обращение #${item.publicNumber}`;
       const safeBody = redactor.redactString(maskedBody).trim();
 
+      if (
+        (detectPersonalData(safeTitle).hasPii || detectPersonalData(safeBody).hasPii) &&
+        input.confirm_pii_checked !== true
+      ) {
+        return {
+          ok: false as const,
+          status: 400,
+          code: "PII_CONFIRMATION_REQUIRED",
+          error: "Residual personal data detected; verify and mask text manually before queueing"
+        };
+      }
+
       const baseKey = `${item.kind === "bug" ? "portal-bug" : "portal-idea"}-${item.publicNumber}`;
       let packageKey = baseKey;
       for (let suffix = 1; suffix <= 50; suffix += 1) {
@@ -2427,7 +2550,7 @@ export async function decidePortalItemTriage(
 
       const isIdea = item.kind === "idea";
       const publicSummary = isIdea ? safeBody.slice(0, 300) || null : null;
-      const shouldPublishCard = isIdea || Boolean(project.portalAutoPublishCards);
+      const shouldPublishCard = isIdea;
 
       const [createdPkg] = await tx
         .insert(packages)
@@ -2438,8 +2561,8 @@ export async function decidePortalItemTriage(
           outcomeSummary: (safeBody || safeTitle).slice(0, 500),
           planPath: `inline://${packageKey}.md`,
           inlinePlanMd,
-          draftPublicTitle: safeTitle,
-          draftPublicSummary: publicSummary,
+          draftPublicTitle: isIdea ? safeTitle : null,
+          draftPublicSummary: isIdea ? publicSummary : null,
           publishedPublicTitle: shouldPublishCard ? safeTitle : null,
           publishedPublicSummary: shouldPublishCard ? publicSummary : null,
           publishedAt: shouldPublishCard ? now : null,
@@ -2534,15 +2657,24 @@ export async function decidePortalItemTriage(
       };
     }
 
+    const [item] = await tx
+      .select()
+      .from(portalItems)
+      .where(eq(portalItems.id, itemId))
+      .for("update");
+    if (!item) {
+      return { ok: false as const, status: 404, code: "ITEM_NOT_FOUND", error: "Portal item not found" };
+    }
+
+    const isIdea = item.kind === "idea";
     const safeTitle = redactor.redactString(input.package_title);
     const safePublicTitle = input.public_title ? redactor.redactString(input.public_title) : null;
     const safePublicSummary = input.public_summary
       ? redactor.redactString(input.public_summary)
       : null;
-    const shouldPublish = Boolean(
-      (input.publish_public_card || project.portalAutoPublishCards) &&
-        (safePublicTitle ?? safeTitle)
-    );
+    // Never copy raw bug title into publishedPublicTitle or auto-publish via project.portalAutoPublishCards
+    const effectivePublicTitle = isIdea ? (safePublicTitle ?? safeTitle) : safePublicTitle;
+    const shouldPublish = Boolean(input.publish_public_card && effectivePublicTitle);
 
     const [createdPkg] = await tx
       .insert(packages)
@@ -2552,9 +2684,9 @@ export async function decidePortalItemTriage(
         title: safeTitle,
         planPath: `inline://${input.package_key}.md`,
         inlinePlanMd: safeInlinePlan,
-        draftPublicTitle: safePublicTitle ?? safeTitle,
+        draftPublicTitle: effectivePublicTitle,
         draftPublicSummary: safePublicSummary,
-        publishedPublicTitle: shouldPublish ? (safePublicTitle ?? safeTitle) : null,
+        publishedPublicTitle: shouldPublish ? effectivePublicTitle : null,
         publishedPublicSummary: shouldPublish ? safePublicSummary : null,
         publishedAt: shouldPublish ? now : null,
         status: input.initial_status,
@@ -2567,19 +2699,11 @@ export async function decidePortalItemTriage(
       throw new Error("Failed to insert promoted package");
     }
 
-    const [item] = await tx
-      .select()
-      .from(portalItems)
-      .where(eq(portalItems.id, itemId))
-      .for("update");
-    if (!item) {
-      return { ok: false as const, status: 404, code: "ITEM_NOT_FOUND", error: "Portal item not found" };
-    }
-
     const [updatedItem] = await tx
       .update(portalItems)
       .set({
         linkedPackageId: createdPkg.id,
+        visibility: isIdea ? "public" : "owner_only",
         moderationStatus: "linked_to_queue",
         updatedAt: now
       })

@@ -55,6 +55,25 @@ async function runMigrations(): Promise<void> {
         throw err;
       }
     }
+
+    // Idempotent post-migration backfill for historical SHIPPED packages (kept outside .sql for ddl-allowlist).
+    // Excludes any package currently undergoing verification via system_state('pending_self_update').
+    const backfillRes = await client.query(`
+      UPDATE packages p
+      SET shipped_at = p.updated_at
+      WHERE p.status = 'SHIPPED'
+        AND p.shipped_at IS NULL
+        AND NOT EXISTS (
+          SELECT 1
+          FROM system_state s
+          INNER JOIN runs r ON r.id::text = s.value_json->>'run_id'
+          WHERE s.key = 'pending_self_update'
+            AND r.package_id = p.id
+        )
+    `);
+    if (backfillRes.rowCount && backfillRes.rowCount > 0) {
+      console.log(`[db:migrate] backfilled shipped_at on ${backfillRes.rowCount} historical SHIPPED packages`);
+    }
   } finally {
     client.release();
     await pool.end();

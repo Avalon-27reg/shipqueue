@@ -244,6 +244,26 @@ describe("portal-schema: buckets, queue positions, transitions, source screen, D
 
     expect(derivePortalBucket("SHIPPED", { isPendingSelfUpdate: false })).toBe("done");
     expect(derivePortalBucket("SHIPPED", { isPendingSelfUpdate: true })).toBe("now");
+    expect(derivePortalBucket("SHIPPED", null)).toBe("now");
+    expect(derivePortalBucket("SHIPPED", "2026-12-31T10:00:00.000Z")).toBe("done");
+    expect(derivePortalBucket("SHIPPED", new Date("2026-12-31T10:00:00.000Z"))).toBe("done");
+    expect(derivePortalBucket("SHIPPED", { shippedAt: null })).toBe("now");
+    expect(derivePortalBucket("SHIPPED", { shippedAt: "2026-12-31T10:00:00.000Z" })).toBe("done");
+    expect(
+      derivePortalBucket("SHIPPED", { isPendingSelfUpdate: false, shippedAt: null })
+    ).toBe("now");
+    expect(
+      derivePortalBucket("SHIPPED", {
+        isPendingSelfUpdate: true,
+        shippedAt: "2026-12-31T10:00:00.000Z"
+      })
+    ).toBe("now");
+    expect(
+      derivePortalBucket("SHIPPED", {
+        isPendingSelfUpdate: false,
+        shippedAt: "2026-12-31T10:00:00.000Z"
+      })
+    ).toBe("done");
   });
 
   it("computes deterministic 1-based queue positions by priority_score DESC, created_at ASC, key ASC", () => {

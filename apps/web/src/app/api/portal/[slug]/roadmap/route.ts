@@ -18,7 +18,9 @@ export async function GET(
     return portalJsonResponse(404, { code: "PORTAL_NOT_FOUND", error: "Portal not found" });
   }
 
-  const auth = await resolvePortalViewer(db, request, project);
+  const auth = await resolvePortalViewer(db, request, project, {
+    allowAdminBypassTeamGate: true
+  });
   if (!auth.ok) {
     return portalJsonResponse(auth.status, { code: auth.code, error: auth.error });
   }

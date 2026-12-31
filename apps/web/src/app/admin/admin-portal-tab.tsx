@@ -148,7 +148,7 @@ function buildDefaultPromoteForm(item: AdminPortalTriageItemDto): PromoteFormSta
   return {
     package_key: `${keyPrefix}-${item.public_number}`,
     package_title: item.title.slice(0, 160),
-    public_title: item.title.slice(0, 160),
+    public_title: item.kind === "idea" ? item.title.slice(0, 160) : "",
     public_summary: item.kind === "idea" ? cleanBody.slice(0, 240) : "",
     inline_plan_md: [
       `# ${item.title}`,
@@ -1337,44 +1337,48 @@ export function AdminPortalTab({
                           </button>
                         </div>
 
-                        <div className="flex items-center gap-2">
-                          <select
-                            aria-label="Выбрать оригинал для дубликата"
-                            value={duplicateTargets[item.id] ?? ""}
-                            onChange={(e) =>
-                              setDuplicateTargets((prev) => ({
-                                ...prev,
-                                [item.id]: e.target.value
-                              }))
-                            }
-                            className="min-w-0 flex-1 rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5 text-xs text-[#171522]"
-                          >
-                            <option value="">Дубликат обращения...</option>
-                            {siblingItems.map((sib) => (
-                              <option key={sib.id} value={sib.id}>
-                                #{sib.public_number} — {sib.title}
-                              </option>
-                            ))}
-                          </select>
-                          <button
-                            type="button"
-                            disabled={isBusy || !duplicateTargets[item.id]}
-                            onClick={() =>
-                              void handleTriageDecision(
-                                item,
-                                {
-                                  action: "mark_duplicate",
-                                  duplicate_of_item_id: duplicateTargets[item.id],
-                                  decision_note: note.trim() || null
-                                },
-                                `Обращение #${item.public_number} объединено как дубликат`
-                              )
-                            }
-                            className="shrink-0 rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5 font-medium text-[#171522] hover:border-[#7D30EF] disabled:opacity-40"
-                          >
-                            Дубликат
-                          </button>
-                        </div>
+                        {item.moderation_status !== "duplicate" &&
+                        item.moderation_status !== "shipped" &&
+                        item.moderation_status !== "declined" ? (
+                          <div className="flex items-center gap-2">
+                            <select
+                              aria-label="Выбрать оригинал для дубликата"
+                              value={duplicateTargets[item.id] ?? ""}
+                              onChange={(e) =>
+                                setDuplicateTargets((prev) => ({
+                                  ...prev,
+                                  [item.id]: e.target.value
+                                }))
+                              }
+                              className="min-w-0 flex-1 rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5 text-xs text-[#171522]"
+                            >
+                              <option value="">Дубликат обращения...</option>
+                              {siblingItems.map((sib) => (
+                                <option key={sib.id} value={sib.id}>
+                                  #{sib.public_number} — {sib.title}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={isBusy || !duplicateTargets[item.id]}
+                              onClick={() =>
+                                void handleTriageDecision(
+                                  item,
+                                  {
+                                    action: "mark_duplicate",
+                                    duplicate_of_item_id: duplicateTargets[item.id],
+                                    decision_note: note.trim() || null
+                                  },
+                                  `Обращение #${item.public_number} объединено как дубликат`
+                                )
+                              }
+                              className="shrink-0 rounded-lg border border-[#E5E1F0] bg-[#FFFFFF] px-2.5 py-1.5 font-medium text-[#171522] hover:border-[#7D30EF] disabled:opacity-40"
+                            >
+                              Дубликат
+                            </button>
+                          </div>
+                        ) : null}
                       </div>
 
                       <div>
@@ -1888,6 +1892,21 @@ export function AdminPortalTab({
                   </button>
                 </div>
               </div>
+
+              <div
+                data-portal-menu-guide="true"
+                className="rounded-xl border border-[#E5E1F0] bg-[#F8F7FC] px-3.5 py-2.5 text-xs text-[#5C5773]"
+              >
+                Канон встраивания пункта меню «Идеи и баги» и команды{" "}
+                <code className="font-mono-tabular">/feedback</code> (параметры{" "}
+                <code className="font-mono-tabular">from</code>,{" "}
+                <code className="font-mono-tabular">v</code> и выпуск одноразового{" "}
+                <code className="font-mono-tabular">sq_ticket</code>): см. справочник{" "}
+                <code className="font-mono-tabular font-medium text-[#171522]">
+                  docs/portal-menu.md
+                </code>{" "}
+                в репозитории ShipQueue.
+              </div>
             </div>
           ) : null}
 
@@ -1920,7 +1939,9 @@ export function AdminPortalTab({
                 };
                 const effectivePkgStatus = pkg.latest_run?.status ?? pkg.status;
                 const isPublished = Boolean(pkg.published_public_title);
-                const bucket = derivePortalBucket(effectivePkgStatus);
+                const bucket = derivePortalBucket(effectivePkgStatus, {
+                  shippedAt: pkg.shipped_at ?? null
+                });
                 const isBusy = busyCardPkgId === pkg.id;
 
                 return (

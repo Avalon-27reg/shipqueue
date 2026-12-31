@@ -66,7 +66,9 @@ export default async function PortalPage({ params, searchParams }: PortalPagePro
     headers: syntheticHeaders
   });
 
-  const auth = await resolvePortalViewer(db, syntheticRequest, project);
+  const auth = await resolvePortalViewer(db, syntheticRequest, project, {
+    allowAdminBypassTeamGate: true
+  });
   if (!auth.ok) {
     if (project.portalAccessMode === "team_bridge") {
       return (
