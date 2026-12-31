@@ -1170,11 +1170,11 @@ export class HarnessRunner {
                 continue;
               }
 
-              if (isProviderUnavailableError(combinedErr)) {
+              if (item.candidate.pool.local_fallback || isProviderUnavailableError(combinedErr)) {
                 await this.quotaManager.markTransientUnavailable(
                   item.candidate.pool,
                   combinedErr,
-                  180
+                  item.candidate.pool.local_fallback ? 120 : 180
                 );
                 hitQuota = true;
                 continue;

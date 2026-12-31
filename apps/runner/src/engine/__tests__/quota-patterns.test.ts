@@ -57,9 +57,21 @@ describe("quota-patterns classifier", () => {
     expect(isProviderUnavailableError("Authentication failed: token expired or not logged in")).toBe(
       true
     );
+    expect(
+      isProviderUnavailableError(
+        'APIError: HTTP 404: The model `coder` does not exist. Valid aliases: qwen4.: {"error":{"message":"The model `coder` does not exist. Valid aliases: qwen4.","type":"NotFoundError","param":"model","code":404}}'
+      )
+    ).toBe(true);
+    expect(
+      isProviderUnavailableError(
+        "Error: The model 'gpt-5-preview' does not exist or you do not have access to it."
+      )
+    ).toBe(true);
+    expect(isProviderUnavailableError("APIError: unknown model 'llama.cpp/coder'")).toBe(true);
 
     expect(isProviderUnavailableError("TypeError: Cannot read properties of undefined")).toBe(false);
     expect(isProviderUnavailableError("AssertionError: expected 200 to be 404")).toBe(false);
+    expect(isProviderUnavailableError("Error: HTTP 404: User profile does not exist")).toBe(false);
     expect(isProviderUnavailableError("TS2322: Type 'string' is not assignable to type 'number'")).toBe(
       false
     );

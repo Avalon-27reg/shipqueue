@@ -45,6 +45,9 @@ const PROVIDER_UNAVAILABLE_PATTERNS: readonly RegExp[] = [
   /(?:^|[\s:(])(?:502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout)\b/i,
   /\bupstream\s+connect\s+error\b/i,
   /\b(?:authentication\s+failed|token\s+expired|not\s+logged\s+in|invalid[_ -]?api[_ -]?key|unauthorized|provideriniterror|model[_ -]?not[_ -]?found)\b/i,
+  /\bthe\s+model\s+[`'"]?[A-Za-z0-9_./:#-]+[`'"]?\s+does\s+not\s+exist\b/i,
+  /\bunknown\s+model\s+[`'"]?[A-Za-z0-9_./:#-]+[`'"]?/i,
+  /"type"\s*:\s*"NotFoundError"[^}]*"param"\s*:\s*"model"/i,
   /\bspawn\s+\S+\s+ENOENT\b/i
 ];
 

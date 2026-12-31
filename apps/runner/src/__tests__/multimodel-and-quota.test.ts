@@ -2404,4 +2404,159 @@ describe("Phase 1A: provider_pools, adapters (agy + opencode), ModelRouter, Quot
     });
     expect(allFourTouched.kind).toBe("blocked");
   });
+
+  it("22. phase reviewer model-not-found / local_fallback crash marks pool cooldown and enters WAITING_QUOTA without burning max_fix_attempts into BLOCKED", async () => {
+    const repo = await createTempGitRepoWithPlan({
+      planMarkdown: "# Plan\n\n## Фаза 1. Base - `[x]`\n\n## Фаза 2. Clean branding - `[ ]`\n"
+    });
+    tempDirs.push(repo.rootDir);
+
+    const pools: ProviderPoolConfig[] = [
+      {
+        id: "local-qwen",
+        adapter: "opencode",
+        family: "qwen",
+        models_by_tier: {
+          standard: "llama.cpp/coder",
+          review: "llama.cpp/coder"
+        },
+        roles: ["implement", "audit", "review", "premerge"],
+        priority: 5,
+        max_concurrency: 1,
+        local_fallback: true,
+        probe_kind: "http_models",
+        probe_url: "http://127.0.0.1:8096/v1/models",
+        min_quota_pct: 15
+      },
+      {
+        id: "agy-gemini",
+        adapter: "agy",
+        family: "google",
+        usage_group: "Gemini Models",
+        models_by_tier: {
+          standard: "gemini-4-carbon-medium",
+          complex: "gemini-4-carbon-high",
+          review: "gemini-4-carbon-low"
+        },
+        roles: ["implement", "audit", "review", "premerge"],
+        priority: 10,
+        max_concurrency: 1,
+        local_fallback: false,
+        probe_kind: "agy_usage",
+        min_quota_pct: 10
+      },
+      {
+        id: "agy-claude",
+        adapter: "agy",
+        family: "anthropic",
+        usage_group: "Claude and GPT models",
+        models_by_tier: {
+          standard: "claude-sonnet-5-5-low",
+          complex: "claude-sonnet-5-5-medium",
+          review: "claude-sonnet-5-5-low"
+        },
+        roles: ["implement", "audit", "review", "premerge"],
+        priority: 80,
+        reserve: true,
+        max_concurrency: 1,
+        local_fallback: false,
+        probe_kind: "agy_usage",
+        min_quota_pct: 10
+      }
+    ];
+
+    const api = createInMemoryRunnerApi({
+      projectSlug: "acme-app",
+      planPath: repo.planRelPath,
+      initialStatusOverride: "EXECUTING"
+    });
+    const claimed = await api.client.claim({});
+    expect(claimed.claimed).toBe(true);
+    if (!claimed.claimed) return;
+    claimed.run.executor_families_json = ["openai", "google"];
+    claimed.run.tier = "complex";
+    claimed.run.local_eligible = false;
+
+    const qm = new QuotaManager({ pools });
+    (qm.getHealthMap() as Map<string, ProviderHealthState>).set("agy-claude", {
+      pool_id: "agy-claude",
+      adapter: "agy",
+      family: "anthropic",
+      status: "cooldown",
+      cooldown_until: "2026-12-31T20:00:00.000Z",
+      remaining_5h_pct: 100,
+      remaining_weekly_pct: 0,
+      consecutive_failures: 1,
+      last_error: "weekly limit",
+      last_probe_at: null,
+      probe_requested_at: null
+    });
+
+    let implementCalls = 0;
+    let reviewCalls = 0;
+    const adapters = new Map<string, AgentAdapter>([
+      [
+        "agy",
+        {
+          name: "agy",
+          capabilities: ["audit", "implement", "review"],
+          async run(input) {
+            implementCalls += 1;
+            await fs.writeFile(path.join(input.cwd, "branding.txt"), `attempt-${implementCalls}\n`, "utf8");
+            return {
+              stdout: "implemented phase 2",
+              stderr: "",
+              exitCode: 0,
+              durationMs: 5,
+              model: input.model,
+              family: "google"
+            };
+          }
+        }
+      ],
+      [
+        "opencode",
+        {
+          name: "opencode",
+          capabilities: ["audit", "implement", "review"],
+          async run(input) {
+            reviewCalls += 1;
+            return {
+              stdout: "",
+              stderr:
+                'APIError: HTTP 404: The model `coder` does not exist. Valid aliases: qwen4.: {"error":{"message":"The model `coder` does not exist. Valid aliases: qwen4.","type":"NotFoundError","param":"model","code":404}}',
+              exitCode: 1,
+              durationMs: 5,
+              model: input.model,
+              family: "qwen"
+            };
+          }
+        }
+      ]
+    ]);
+
+    const harness = new HarnessRunner({
+      apiClient: api.client,
+      config: {
+        ...repo.makeRunnerConfig("acme-app"),
+        models: undefined,
+        provider_pools: pools,
+        routing: {
+          preferred_review_families: 1,
+          min_independent_review_families: 1,
+          max_quota_wait_minutes: 480,
+          escalation_after_failures: 2
+        }
+      },
+      adapters,
+      quotaManager: qm
+    });
+
+    const outcome = await harness.executeClaimedRun(claimed);
+    expect(outcome.status).toBe("WAITING_QUOTA");
+    expect(implementCalls).toBe(1);
+    expect(reviewCalls).toBe(1);
+    expect(qm.getHealth("local-qwen")?.status).toBe("cooldown");
+    expect(outcome.headCommitSha).toBeTruthy();
+  });
 });
