@@ -137,6 +137,8 @@ export const routingConfigSchema = z
     max_quota_wait_minutes: z.number().positive().default(480),
     escalation_after_failures: z.number().int().min(1).default(2),
     local_first_for_standard: z.boolean().default(false),
+    local_first_for_all_phases: z.boolean().default(false),
+    local_first_for_review: z.boolean().default(false),
     plan_audit: planAuditConfigSchema.optional()
   })
   .strict();
@@ -233,6 +235,7 @@ export const runnerConfigSchema = z
     runner: z
       .object({
         max_concurrent_runs: z.number().int().min(1).max(8).default(2),
+        max_concurrent_runs_per_project: z.number().int().min(1).max(8).optional(),
         max_concurrent_builds: z.number().int().min(1).max(4).default(1),
         min_free_disk_gb: z.number().positive().default(20),
         heartbeat_interval_sec: z.number().positive().default(20),

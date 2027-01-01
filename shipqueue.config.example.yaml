@@ -14,6 +14,7 @@ api:
 
 runner:
   max_concurrent_runs: 2
+  max_concurrent_runs_per_project: 1
   max_concurrent_builds: 1
   min_free_disk_gb: 20
   heartbeat_interval_sec: 20
@@ -112,6 +113,9 @@ routing:
   min_independent_review_families: 1
   max_quota_wait_minutes: 480
   escalation_after_failures: 2
+  local_first_for_standard: false
+  local_first_for_all_phases: false
+  local_first_for_review: false
   # Optional full /plan-audit pipeline in STAGE 1: AUDITING (relevance gate, Realist
   # codebase/migration check, readiness checklist, and multi-model council for size-L plans):
   plan_audit:

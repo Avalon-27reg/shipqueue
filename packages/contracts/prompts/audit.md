@@ -13,7 +13,7 @@ Execute all four audit passes thoroughly against the live repository code:
 2. Determine `relevance`:
    - `"already_implemented"`: every deliverable in the plan already exists in the codebase -> set `"status": "blocked"` and cite exact files/evidence in `open_questions`.
    - `"superseded"`: the plan's scope was absorbed or replaced by another plan -> set `"status": "blocked"` and name the successor plan in `open_questions`.
-   - `"partially_implemented"`: some phases are already implemented in code -> audit only the remaining open phases (and mark already-implemented phases `[x]` in `updated_plan_md` only when verified by concrete code evidence).
+   - `"partially_implemented"`: some phases or sub-items are already implemented in code -> audit only the remaining open work. For consolidated plans where earlier sub-packages already shipped to `HEAD`, mark EVERY fully implemented phase `- [x]` via `plan_edits` (`- [ ]` -> `- [x]`, verified by concrete code evidence) and narrow partially implemented open `[ ]` phases via `plan_edits` to ONLY the missing delta so zero tokens are wasted re-implementing shipped code.
    - `"not_started"`: audit all open `[ ]` phases in full.
 3. If a prerequisite file/table/module from an unshipped dependency does not exist yet in the repository, set `"status": "blocked"` and state which prerequisite package/file is missing in `open_questions`.
 

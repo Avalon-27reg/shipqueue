@@ -189,6 +189,7 @@ export class ModelRouter {
   private readonly pools: readonly ProviderPoolConfig[];
   private readonly preferredReviewFamilies: number;
   private readonly minIndependentReviewFamilies: number;
+  private readonly localFirstForReview: boolean;
 
   constructor(options: ModelRouterOptions) {
     this.pools = [...options.pools].sort(
@@ -196,6 +197,7 @@ export class ModelRouter {
     );
     this.preferredReviewFamilies = options.routing?.preferred_review_families ?? 2;
     this.minIndependentReviewFamilies = options.routing?.min_independent_review_families ?? 1;
+    this.localFirstForReview = Boolean(options.routing?.local_first_for_review);
   }
 
   getPools(): readonly ProviderPoolConfig[] {
@@ -206,6 +208,7 @@ export class ModelRouter {
     role: "implement" | "audit";
     tier: "standard" | "complex";
     localEligible: boolean;
+    allowLocalOnComplex?: boolean;
     healthMap: ReadonlyMap<string, ProviderHealthState>;
     excludePoolIds?: ReadonlySet<string>;
     currentExecutorFamilies?: ReadonlySet<string>;
@@ -251,7 +254,7 @@ export class ModelRouter {
       if (!pool.roles.includes(params.role)) return false;
       if (params.excludePoolIds?.has(pool.id)) return false;
       if (pool.local_fallback && params.role === "implement") {
-        if (params.tier === "complex") return false;
+        if (params.tier === "complex" && !params.allowLocalOnComplex) return false;
         if (!params.localEligible) return false;
       }
       return true;
@@ -327,6 +330,7 @@ export class ModelRouter {
     preferredFamilies?: number;
     minIndependentFamilies?: number;
     excludePoolIds?: ReadonlySet<string>;
+    preferLocalFirst?: boolean;
   }): ReviewerSelectionResult {
     const excludedFamilies = new Set(
       params.executorFamilies.map((f) => f.trim().toLowerCase()).filter(Boolean)
@@ -336,6 +340,8 @@ export class ModelRouter {
       minIndependent,
       params.preferredFamilies ?? this.preferredReviewFamilies
     );
+    const preferLocalFirst =
+      params.preferLocalFirst ?? (this.localFirstForReview && params.role === "review");
 
     const structurallyAvailable = this.pools.filter((pool) => {
       if (!pool.roles.includes(params.role)) return false;
@@ -359,25 +365,10 @@ export class ModelRouter {
 
     const selected: ResolvedPoolCandidate[] = [];
     const chosenFamilies = new Set<string>();
-    const cloudAvailable = structurallyAvailable.filter((p) => !p.local_fallback);
-    const localAvailable = structurallyAvailable.filter((p) => Boolean(p.local_fallback));
 
-    for (const pool of cloudAvailable) {
-      if (selected.length >= preferred) break;
-      if (getPoolStatus(pool, params.healthMap) !== "healthy") continue;
-      const fam = resolvePoolFamily(pool);
-      if (chosenFamilies.has(fam)) continue;
-      chosenFamilies.add(fam);
-      selected.push({
-        pool,
-        model: pool.models_by_tier.review ?? pool.models_by_tier.standard,
-        family: fam
-      });
-    }
-
-    if (selected.length < minIndependent) {
-      for (const pool of localAvailable) {
-        if (selected.length >= minIndependent) break;
+    if (preferLocalFirst) {
+      for (const pool of structurallyAvailable) {
+        if (selected.length >= preferred) break;
         if (getPoolStatus(pool, params.healthMap) !== "healthy") continue;
         const fam = resolvePoolFamily(pool);
         if (chosenFamilies.has(fam)) continue;
@@ -387,6 +378,37 @@ export class ModelRouter {
           model: pool.models_by_tier.review ?? pool.models_by_tier.standard,
           family: fam
         });
+      }
+    } else {
+      const cloudAvailable = structurallyAvailable.filter((p) => !p.local_fallback);
+      const localAvailable = structurallyAvailable.filter((p) => Boolean(p.local_fallback));
+
+      for (const pool of cloudAvailable) {
+        if (selected.length >= preferred) break;
+        if (getPoolStatus(pool, params.healthMap) !== "healthy") continue;
+        const fam = resolvePoolFamily(pool);
+        if (chosenFamilies.has(fam)) continue;
+        chosenFamilies.add(fam);
+        selected.push({
+          pool,
+          model: pool.models_by_tier.review ?? pool.models_by_tier.standard,
+          family: fam
+        });
+      }
+
+      if (selected.length < minIndependent) {
+        for (const pool of localAvailable) {
+          if (selected.length >= minIndependent) break;
+          if (getPoolStatus(pool, params.healthMap) !== "healthy") continue;
+          const fam = resolvePoolFamily(pool);
+          if (chosenFamilies.has(fam)) continue;
+          chosenFamilies.add(fam);
+          selected.push({
+            pool,
+            model: pool.models_by_tier.review ?? pool.models_by_tier.standard,
+            family: fam
+          });
+        }
       }
     }
 

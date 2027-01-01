@@ -174,6 +174,7 @@ export const claimBodySchema = z
     project_slugs: z.array(z.string().trim().min(1)).optional(),
     lease_ttl_sec: z.number().int().min(10).max(600).default(DEFAULT_LEASE_TTL_SEC),
     max_concurrent_runs: z.number().int().min(1).max(8).default(1),
+    max_concurrent_runs_per_project: z.number().int().min(1).max(8).optional(),
     runner_git_sha: z.string().trim().min(1).max(120).optional(),
     exclude_run_ids: z.array(z.string().uuid()).max(64).optional(),
     default_auto_ship_by_project: z
@@ -897,7 +898,34 @@ export async function claimNextRun(
       }
     }
 
+    const maxPerProject = input.max_concurrent_runs_per_project;
+    const overCapProjectIds = new Set<string>();
+
     for (const project of lockedProjects) {
+      if (maxPerProject !== undefined) {
+        const projectActiveLeased = await tx
+          .select({ id: runs.id })
+          .from(runs)
+          .where(
+            and(
+              eq(runs.projectId, project.id),
+              isNotNull(runs.runnerId),
+              or(
+                inArray(runs.status, [...ACTIVE_CONCURRENCY_STATES]),
+                and(
+                  eq(runs.status, "READY_FOR_STAGING"),
+                  isNotNull(runs.leaseExpiresAt),
+                  sql`${runs.leaseExpiresAt} >= ${now}`
+                )
+              )
+            )
+          );
+        if (projectActiveLeased.length >= maxPerProject) {
+          overCapProjectIds.add(project.id);
+          continue;
+        }
+      }
+
       const sharedMergeSet = buildNormalizedScopeSet(
         input.shared_merge_files_by_project?.[project.slug]
       );
@@ -1768,8 +1796,9 @@ export async function claimNextRun(
     }
 
     // (e) Global highest-priority QUEUED package across all locked projects
-    if (lockedProjects.length > 0) {
-      const lockedProjectMap = new Map(lockedProjects.map((p) => [p.id, p]));
+    const eligibleQueuedProjects = lockedProjects.filter((p) => !overCapProjectIds.has(p.id));
+    if (eligibleQueuedProjects.length > 0) {
+      const lockedProjectMap = new Map(eligibleQueuedProjects.map((p) => [p.id, p]));
       const queuedPackages = await tx
         .select()
         .from(packages)
@@ -1777,7 +1806,7 @@ export async function claimNextRun(
           and(
             inArray(
               packages.projectId,
-              lockedProjects.map((p) => p.id)
+              eligibleQueuedProjects.map((p) => p.id)
             ),
             eq(packages.status, "QUEUED")
           )

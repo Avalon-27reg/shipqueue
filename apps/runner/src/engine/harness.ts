@@ -410,7 +410,10 @@ export class HarnessRunner {
     const claimRes = await this.apiClient.claim({
       project_slugs: Object.keys(this.config.projects),
       lease_ttl_sec: this.config.runner.lease_ttl_sec,
-      max_concurrent_runs: this.config.runner.max_concurrent_runs
+      max_concurrent_runs: this.config.runner.max_concurrent_runs,
+      ...(this.config.runner.max_concurrent_runs_per_project !== undefined
+        ? { max_concurrent_runs_per_project: this.config.runner.max_concurrent_runs_per_project }
+        : {})
     });
 
     if (!claimRes.claimed) {
@@ -934,6 +937,8 @@ export class HarnessRunner {
       options?: {
         tierOverride?: "standard" | "complex";
         localEligibleOverride?: boolean;
+        allowLocalOnComplex?: boolean;
+        deferLocalFamilyRegistration?: boolean;
         excludePoolIds?: ReadonlySet<string>;
         skipWipCommitOnQuota?: boolean;
         suppressHeadTracking?: boolean;
@@ -951,6 +956,7 @@ export class HarnessRunner {
           role: "implement",
           tier: effectiveTier,
           localEligible: effectiveLocalEligible,
+          allowLocalOnComplex: options?.allowLocalOnComplex,
           healthMap: this.quotaManager.getHealthMap(),
           excludePoolIds: triedPools,
           currentExecutorFamilies: executorFamilies
@@ -1107,6 +1113,7 @@ export class HarnessRunner {
               role: "implement",
               tier: effectiveTier,
               localEligible: effectiveLocalEligible,
+              allowLocalOnComplex: options?.allowLocalOnComplex,
               healthMap: this.quotaManager.getHealthMap(),
               excludePoolIds: triedPools,
               currentExecutorFamilies: executorFamilies
@@ -1121,7 +1128,11 @@ export class HarnessRunner {
           await this.quotaManager.markHealthyOnSuccess(candidate.pool);
         }
 
-        if (dirty || committedByAgent || out.exitCode === 0) {
+        const shouldDeferFamily =
+          Boolean(options?.deferLocalFamilyRegistration) &&
+          Boolean(candidate.pool.local_fallback);
+
+        if (!shouldDeferFamily && (dirty || committedByAgent || out.exitCode === 0)) {
           executorFamilies.add(candidate.family);
         }
         await persistExecutorFamilyIfNew();
@@ -3155,7 +3166,12 @@ export class HarnessRunner {
               let consecutiveTier2Failures = 0;
               const failedLocalPoolsForPhase = new Set<string>();
 
-              for (let attempt = 1; attempt <= this.config.runner.max_fix_attempts; attempt += 1) {
+              const costSaverAllPhases =
+                !isSelfImprove && Boolean(this.config.routing?.local_first_for_all_phases);
+              let maxAttemptsForPhase = this.config.runner.max_fix_attempts;
+              let localBonusGranted = false;
+
+              for (let attempt = 1; attempt <= maxAttemptsForPhase; attempt += 1) {
                 const budgetHit = isBudgetExceeded(phaseStart);
                 if (budgetHit) return await pauseBudget(budgetHit);
 
@@ -3173,12 +3189,26 @@ export class HarnessRunner {
                   .join("\n\n");
 
                 const tryLocalFirst =
+                  failedLocalPoolsForPhase.size === 0 &&
                   attempt === 1 &&
-                  currentTier === "standard" &&
-                  Boolean(this.config.routing?.local_first_for_standard);
+                  (costSaverAllPhases ||
+                    (currentTier === "standard" &&
+                      Boolean(this.config.routing?.local_first_for_standard)));
+                const cloudAttemptIndex = localBonusGranted ? attempt - 1 : attempt;
+                const progressiveTierOverride: "standard" | "complex" | undefined =
+                  !tryLocalFirst &&
+                  costSaverAllPhases &&
+                  currentTier === "complex" &&
+                  cloudAttemptIndex === 1
+                    ? "standard"
+                    : undefined;
+
                 const execRun = await runImplementWithFailover(worktreePath, phasePrompt, {
+                  tierOverride: progressiveTierOverride,
                   localEligibleOverride:
                     (localEligible || tryLocalFirst) && failedLocalPoolsForPhase.size === 0,
+                  allowLocalOnComplex: tryLocalFirst && costSaverAllPhases,
+                  deferLocalFamilyRegistration: tryLocalFirst && costSaverAllPhases,
                   excludePoolIds: failedLocalPoolsForPhase
                 });
                 if (execRun.kind === "outcome") return execRun.outcome;
@@ -3204,6 +3234,16 @@ export class HarnessRunner {
                 if (execOut.exitCode !== 0) {
                   if (ranOnLocalPool) {
                     failedLocalPoolsForPhase.add(execRun.candidate.pool.id);
+                    if (costSaverAllPhases) {
+                      await runGit(worktreePath, ["reset", "--hard", phaseStartHeadSha]);
+                      await runGit(worktreePath, ["clean", "-fd"]);
+                      headCommitSha = phaseStartHeadSha;
+                      if (!localBonusGranted) {
+                        localBonusGranted = true;
+                        maxAttemptsForPhase += 1;
+                      }
+                      continue;
+                    }
                   }
                   const sig = computeErrorSignature(`executor:${phase.index}`, execOut.exitCode, execOut.stderr);
                   if (!ranOnLocalPool && sig === lastErrorSig) {
@@ -3233,11 +3273,36 @@ export class HarnessRunner {
                   continue;
                 }
 
+                // Short-circuit 0-change local attempts before spending build/review resources
+                if (
+                  ranOnLocalPool &&
+                  costSaverAllPhases &&
+                  !(await hasUncommittedChanges(worktreePath)) &&
+                  (await getHeadSha(worktreePath)) === phaseStartHeadSha
+                ) {
+                  failedLocalPoolsForPhase.add(execRun.candidate.pool.id);
+                  if (!localBonusGranted) {
+                    localBonusGranted = true;
+                    maxAttemptsForPhase += 1;
+                  }
+                  continue;
+                }
+
                 // Mandatory trusted phase_verify_cmds
                 const verifyRes = await runPhaseVerifyCmds(worktreePath, projectCfg.phase_verify_cmds);
                 if (!verifyRes.ok) {
                   if (ranOnLocalPool) {
                     failedLocalPoolsForPhase.add(execRun.candidate.pool.id);
+                    if (costSaverAllPhases) {
+                      await runGit(worktreePath, ["reset", "--hard", phaseStartHeadSha]);
+                      await runGit(worktreePath, ["clean", "-fd"]);
+                      headCommitSha = phaseStartHeadSha;
+                      if (!localBonusGranted) {
+                        localBonusGranted = true;
+                        maxAttemptsForPhase += 1;
+                      }
+                      continue;
+                    }
                   }
                   const sig = computeErrorSignature(verifyRes.cmd, verifyRes.exitCode, verifyRes.output);
                   if (!ranOnLocalPool && sig === lastErrorSig) {
@@ -3274,6 +3339,21 @@ export class HarnessRunner {
                   allowEmpty: false
                 });
                 if (allowlistBeforeCommit) return allowlistBeforeCommit;
+
+                if (ranOnLocalPool && !executorFamilies.has(execRun.candidate.family)) {
+                  executorFamilies.add(execRun.candidate.family);
+                  await this.apiClient.transition({
+                    run_id: claimed.run.id,
+                    to_status: currentStatus,
+                    head_commit_sha: headCommitSha,
+                    base_trunk_sha: baseTrunkSha,
+                    active_pool_id: execRun.candidate.pool.id,
+                    active_model: execRun.candidate.model,
+                    executor_families_json: Array.from(executorFamilies),
+                    tier: currentTier,
+                    local_eligible: localEligible
+                  });
+                }
 
                 // Commit phase implementation so read-only review clone and rebase see exact changes
                 headCommitSha = await commitAll(worktreePath, `feat(shipqueue): ${phase.title}`);
@@ -3320,6 +3400,10 @@ export class HarnessRunner {
                 }
                 if (ranOnLocalPool) {
                   failedLocalPoolsForPhase.add(execRun.candidate.pool.id);
+                  if (costSaverAllPhases && !localBonusGranted) {
+                    localBonusGranted = true;
+                    maxAttemptsForPhase += 1;
+                  }
                 }
                 if (currentTier === "standard" && !ranOnLocalPool) {
                   consecutiveTier2Failures += 1;

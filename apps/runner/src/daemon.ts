@@ -2017,6 +2017,9 @@ export class ShipQueueDaemon {
       project_slugs: Object.keys(this.config.projects),
       lease_ttl_sec: this.config.runner.lease_ttl_sec,
       max_concurrent_runs: this.config.runner.max_concurrent_runs,
+      ...(this.config.runner.max_concurrent_runs_per_project !== undefined
+        ? { max_concurrent_runs_per_project: this.config.runner.max_concurrent_runs_per_project }
+        : {}),
       ...(this.gitSha ? { runner_git_sha: this.gitSha } : {}),
       ...(activeRunIds.length > 0 ? { exclude_run_ids: activeRunIds } : {}),
       ...(Object.keys(defaultAutoShipByProject).length > 0

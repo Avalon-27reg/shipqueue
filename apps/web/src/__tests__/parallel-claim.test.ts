@@ -1314,4 +1314,72 @@ describe("Phase 1B: parallel claim, WAITING_SCOPE, (d2) priority & trunk reset, 
     await cancelRun(c1.run.id);
     await cancelRun(c2.run.id);
   });
+
+  it("13. max_concurrent_runs_per_project=1 prevents second concurrent run in same repo while allowing parallel run in a second project", async () => {
+    const pSame = await seedProjectWithPackages("par-cap-same", [
+      { key: "S-1", title: "Same 1", plan_path: "plans/s1.md", priority_score: 100 },
+      { key: "S-2", title: "Same 2", plan_path: "plans/s2.md", priority_score: 90 }
+    ]);
+    const pOther = await seedProjectWithPackages("par-cap-other", [
+      { key: "O-1", title: "Other 1", plan_path: "plans/o1.md", priority_score: 80 }
+    ]);
+
+    const c1 = (await (
+      await claimPost(
+        makeRequest(
+          "POST",
+          "/api/runner/claim",
+          {
+            project_slugs: [pSame.project.slug, pOther.project.slug],
+            max_concurrent_runs: 2,
+            max_concurrent_runs_per_project: 1,
+            lease_ttl_sec: 120
+          },
+          runnerToken
+        )
+      )
+    ).json()) as { claimed: boolean; project?: { slug: string }; run: { id: string } };
+    expect(c1.claimed).toBe(true);
+    expect(c1.project?.slug).toBe(pSame.project.slug);
+
+    // Asking only for pSame with max_concurrent_runs_per_project=1 MUST return claimed: false!
+    const cSameBlocked = (await (
+      await claimPost(
+        makeRequest(
+          "POST",
+          "/api/runner/claim",
+          {
+            project_slugs: [pSame.project.slug],
+            max_concurrent_runs: 2,
+            max_concurrent_runs_per_project: 1,
+            lease_ttl_sec: 120
+          },
+          runnerToken
+        )
+      )
+    ).json()) as { claimed: boolean };
+    expect(cSameBlocked.claimed).toBe(false);
+
+    // Asking across [pSame, pOther] skips pSame and claims pOther in parallel!
+    const c2 = (await (
+      await claimPost(
+        makeRequest(
+          "POST",
+          "/api/runner/claim",
+          {
+            project_slugs: [pSame.project.slug, pOther.project.slug],
+            max_concurrent_runs: 2,
+            max_concurrent_runs_per_project: 1,
+            lease_ttl_sec: 120
+          },
+          runnerToken
+        )
+      )
+    ).json()) as { claimed: boolean; project?: { slug: string }; run: { id: string } };
+    expect(c2.claimed).toBe(true);
+    expect(c2.project?.slug).toBe(pOther.project.slug);
+
+    await cancelRun(c1.run.id);
+    await cancelRun(c2.run.id);
+  });
 });
