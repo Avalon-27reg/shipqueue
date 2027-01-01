@@ -35,17 +35,17 @@ For every open `[ ]` phase and the plan as a whole, verify:
 3. Adversarially self-verify every finding (`findings`):
    - Is the code fact 100% verified by reading the actual file?
    - Does the fix preserve accepted scope and project rules without inventing bloat?
-   - Only include verified findings; provide `updated_plan_md` containing the complete, updated Markdown of the plan whenever verified fixes (migration number collision fix, path/symbol correction, missing edge-case/test check, readiness checklist completion) improve the plan. Preserve existing `[x]` phases and plan structure.
+   - Only include verified findings. When verified fixes (migration number collision fix, path/symbol correction, missing edge-case/test check, readiness checklist completion) improve the plan, express them as surgical `plan_edits` (`[{"target": "<exact existing snippet in plan>", "replacement": "<updated snippet>"}]`) so you NEVER echo unchanged sections of large plans or risk output-token truncation. Preserve existing `[x]` phases and plan structure. (Use `updated_plan_md` only for tiny plans under 120 lines; omit `updated_plan_md` altogether on larger plans or when no plan edits are needed.)
 
 ### Pass 3: Owner Fork vs Ready Verdict
-- Identify every file path expected to be read or modified in `scope_files` (at least 1 concrete relative path; include `plan_path` if `updated_plan_md` modifies the plan).
+- Identify every file path expected to be read or modified in `scope_files` (at least 1 concrete relative path; include `plan_path` if `plan_edits` or `updated_plan_md` modifies the plan).
 - If critical owner product/business decisions are truly missing (and cannot be safely inferred from the plan or repository conventions), set `status` to `"needs_owner_input"` and populate `open_questions`. Every item in `open_questions` MUST be written in plain owner-friendly language without raw code jargon and MUST include: (1) essence of the decision and business impact; (2) 2-3 concrete options; (3) which option is recommended by default.
 - If the plan violates repository constraints or is already implemented/superseded/missing prerequisites, set `status` to `"blocked"` and explain why in `open_questions`.
 - Otherwise set `status` to `"ready"` with `open_questions: []`.
 
 ## Output Contract (STRICT JSON ONLY)
 
-Respond with a single JSON object matching this exact schema and **no extra keys**:
+Respond with a single raw JSON object matching this exact schema and **no extra keys** (no prose before or after the JSON):
 
 ```json
 {
@@ -67,9 +67,14 @@ Respond with a single JSON object matching this exact schema and **no extra keys
       "verification_step": "Exact file/path checked in repo"
     }
   ],
-  "audit_summary": "Concise plain-language summary of what was verified and updated",
-  "updated_plan_md": "<optional: full updated Markdown text of the plan when verified improvements were applied>"
+  "plan_edits": [
+    {
+      "target": "<exact existing snippet from the target plan>",
+      "replacement": "<updated snippet>"
+    }
+  ],
+  "audit_summary": "Concise plain-language summary of what was verified and updated"
 }
 ```
 
-Do **NOT** include `plan_sha256`, `audit_code_sha`, or `audit_trunk_sha` - cryptographic and git hashes are always computed by the harness code.
+Do **NOT** copy large plans (>120 lines) into `updated_plan_md` (use `plan_edits` instead, or `plan_edits: []` when no plan text change is needed). Do **NOT** include `plan_sha256`, `audit_code_sha`, or `audit_trunk_sha` - cryptographic and git hashes are always computed by the harness code.

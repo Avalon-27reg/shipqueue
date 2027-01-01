@@ -1,5 +1,13 @@
 import { z } from "zod";
 
+const nullToUndefined = <T extends z.ZodTypeAny>(schema: T) =>
+  z.preprocess((val) => (val === null ? undefined : val), schema);
+
+const optionalNonEmptyString = z.preprocess(
+  (val) => (val === null || (typeof val === "string" && val.trim() === "") ? undefined : val),
+  z.string().trim().min(1).optional()
+);
+
 export const auditStatusSchema = z.enum(["ready", "needs_owner_input", "blocked"]);
 
 export const auditTierSchema = z.enum(["standard", "complex"]);
@@ -21,9 +29,19 @@ export const auditFindingSchema = z
     title: z.string().trim().min(1),
     problem: z.string().trim().min(1),
     proposal: z.string().trim().min(1),
-    severity: auditFindingSeveritySchema.default("recommended"),
-    verification_step: z.string().trim().min(1).optional(),
-    replacement_hint: z.string().trim().min(1).optional()
+    severity: nullToUndefined(auditFindingSeveritySchema.default("recommended")),
+    verification_step: optionalNonEmptyString,
+    replacement_hint: optionalNonEmptyString
+  })
+  .strict();
+
+export const auditPlanEditSchema = z
+  .object({
+    target: z
+      .string()
+      .min(1)
+      .refine((s) => s.trim().length > 0, "target must not be blank"),
+    replacement: z.string()
   })
   .strict();
 
@@ -31,7 +49,7 @@ export const councilReviewVerdictSchema = z
   .object({
     verdict: z.enum(["AGREED", "OBJECTIONS"]),
     summary: z.string().trim().min(1),
-    objections: z.array(auditFindingSchema).default([])
+    objections: nullToUndefined(z.array(auditFindingSchema).default([]))
   })
   .strict();
 
@@ -46,13 +64,14 @@ export const auditReportSchema = z
     plan_path: z.string().trim().min(1),
     scope_files: z.array(z.string().trim().min(1)).min(1),
     open_questions: z.array(z.string().trim().min(1)),
-    tier: auditTierSchema.default("standard"),
-    local_eligible: z.boolean().default(false),
-    relevance: auditRelevanceVerdictSchema.optional(),
-    size: auditSizeSchema.optional(),
-    findings: z.array(auditFindingSchema).optional(),
-    updated_plan_md: z.string().trim().min(1).optional(),
-    audit_summary: z.string().trim().min(1).optional()
+    tier: nullToUndefined(auditTierSchema.default("standard")),
+    local_eligible: nullToUndefined(z.boolean().default(false)),
+    relevance: nullToUndefined(auditRelevanceVerdictSchema.optional()),
+    size: nullToUndefined(auditSizeSchema.optional()),
+    findings: nullToUndefined(z.array(auditFindingSchema).optional()),
+    plan_edits: nullToUndefined(z.array(auditPlanEditSchema).optional()),
+    updated_plan_md: optionalNonEmptyString,
+    audit_summary: optionalNonEmptyString
   })
   .strict();
 
@@ -61,5 +80,6 @@ export type AuditStatus = z.infer<typeof auditStatusSchema>;
 export type AuditRelevanceVerdict = z.infer<typeof auditRelevanceVerdictSchema>;
 export type AuditSize = z.infer<typeof auditSizeSchema>;
 export type AuditFinding = z.infer<typeof auditFindingSchema>;
+export type AuditPlanEdit = z.infer<typeof auditPlanEditSchema>;
 export type CouncilReviewVerdict = z.infer<typeof councilReviewVerdictSchema>;
 export type AuditReport = z.infer<typeof auditReportSchema>;

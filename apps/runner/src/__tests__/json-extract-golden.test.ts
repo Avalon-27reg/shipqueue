@@ -323,4 +323,87 @@ describe("Golden corpus: json-extract verdict extraction and NDJSON parsers", ()
     expect(parsed.inputTokens).toBe(2500 + 180000 + 1500 + 195000);
     expect(parsed.outputTokens).toBe(400 + 12000 + 600 + 8000);
   });
+
+  it("11. rejects truncated outer JSON containing incidental {} or {\"status\":\"ok\"} in markdown when structural predicate is supplied", () => {
+    const truncatedLargeAudit =
+      '{"status":"ready","plan_path":"plans/modular/m03b.md","scope_files":["apps/web/lib/company-info.ts"],"open_questions":[],"updated_plan_md":"# Пакет M03b\\nПри пустых настройках `readContractCityPrefixes({})` сохраняет пустой объект `{}` и `/api/health` отдаёт `{\\"status\\":\\"ok\\"}`...';
+
+    expect(() => extractJsonObject(truncatedLargeAudit, isAuditReportCandidate)).toThrow(
+      /Could not extract matching JSON object/i
+    );
+    expect(() => extractJsonObject("{}", isAuditReportCandidate)).toThrow(
+      /Could not extract matching JSON object/i
+    );
+
+    // A complete single JSON object with >=2 audit keys that omitted "status" is still returned so Zod names "status"
+    const missingStatus =
+      '{"plan_path":"plans/modular/m03b.md","scope_files":["apps/web/lib/company-info.ts"],"open_questions":[]}';
+    expect(extractJsonObject(missingStatus, isAuditReportCandidate)).toEqual({
+      plan_path: "plans/modular/m03b.md",
+      scope_files: ["apps/web/lib/company-info.ts"],
+      open_questions: []
+    });
+  });
+
+  it("12. auditReportSchema and premergeVerdictSchema normalize null/empty optional fields and support surgical plan_edits while rejecting forged hashes", () => {
+    const parsedAudit = auditReportSchema.parse({
+      status: "ready",
+      plan_path: "plans/modular/m03b.md",
+      scope_files: ["src/a.ts"],
+      open_questions: [],
+      relevance: null,
+      size: null,
+      findings: [
+        {
+          phase: "Фаза 1",
+          title: "Исправлен номер миграции",
+          problem: "0188 занят",
+          proposal: "Использовать 0189",
+          verification_step: null,
+          replacement_hint: ""
+        }
+      ],
+      plan_edits: [
+        {
+          target: "0188_contractor_firms.sql",
+          replacement: "0189_contractor_firms.sql"
+        }
+      ],
+      updated_plan_md: null,
+      audit_summary: ""
+    });
+
+    expect(parsedAudit.updated_plan_md).toBeUndefined();
+    expect(parsedAudit.audit_summary).toBeUndefined();
+    expect(parsedAudit.findings?.[0]?.verification_step).toBeUndefined();
+    expect(parsedAudit.plan_edits).toEqual([
+      {
+        target: "0188_contractor_firms.sql",
+        replacement: "0189_contractor_firms.sql"
+      }
+    ]);
+
+    expect(
+      auditReportSchema.safeParse({
+        status: "ready",
+        plan_path: "plans/p.md",
+        scope_files: ["src/a.ts"],
+        open_questions: [],
+        plan_sha256: "deadbeef"
+      }).success
+    ).toBe(false);
+
+    const parsedPremerge = premergeVerdictSchema.parse({
+      regression: { status: "pass", evidence: "all tests green" },
+      side_effects: { status: "pass", evidence: "none" },
+      think_ahead: { status: "pass", evidence: "checked" },
+      compatibility: { status: "pass", evidence: "additive" },
+      floor_guard: { status: "pass", exit_code: 0, notes: null },
+      human_summary: null,
+      check_path: null,
+      check_steps: null
+    });
+    expect(parsedPremerge.human_summary).toBeUndefined();
+    expect(parsedPremerge.check_steps).toBeUndefined();
+  });
 });

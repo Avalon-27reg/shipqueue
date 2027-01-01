@@ -107,9 +107,11 @@ function collectFencedJsonObjects(text: string): BalancedObjectCandidate[] {
 }
 
 export function isAuditReportCandidate(candidate: Record<string, unknown>): boolean {
+  const auditKeys = ["plan_path", "scope_files", "open_questions"] as const;
+  const presentAuditKeys = auditKeys.filter((k) => k in candidate).length;
   return (
-    typeof candidate.status === "string" &&
-    ("plan_path" in candidate || "scope_files" in candidate || "open_questions" in candidate)
+    (typeof candidate.status === "string" && presentAuditKeys >= 1) ||
+    presentAuditKeys >= 2
   );
 }
 
@@ -139,6 +141,8 @@ export function isPremergeVerdictCandidate(candidate: Record<string, unknown>): 
  * candidate closest to the end of the response so earlier quoted snippets (e.g.
  * `{"regression":"pass"}` examples in prose or earlier code fences) never override
  * the real trailing verdict.
+ * When `predicate` is supplied, incidental inner objects like `{}` or `{"status":"ok"}`
+ * inside prose or truncated markdown are never returned as false matches.
  */
 export function extractJsonObject(
   raw: string,
@@ -152,9 +156,20 @@ export function extractJsonObject(
   try {
     const direct = JSON.parse(trimmed) as unknown;
     if (isPlainObject(direct)) {
-      return direct;
+      if (!predicate || predicate(direct)) {
+        return direct;
+      }
+      throw new Error(
+        "Could not extract matching JSON object from model output (top-level JSON did not match expected structure)"
+      );
     }
-  } catch {
+  } catch (directErr) {
+    if (
+      directErr instanceof Error &&
+      directErr.message.startsWith("Could not extract matching JSON object")
+    ) {
+      throw directErr;
+    }
     // Continue to fenced + balanced scanning
   }
 
@@ -169,6 +184,9 @@ export function extractJsonObject(
         return candidate.value;
       }
     }
+    throw new Error(
+      "Could not extract matching JSON object from model output (response may be truncated or missing required JSON structure)"
+    );
   }
 
   if (allCandidates.length > 0) {

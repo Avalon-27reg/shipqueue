@@ -11,6 +11,7 @@ import {
   isSelfImprovePackage,
   premergeVerdictSchema,
   type AuditFinding,
+  type AuditPlanEdit,
   type AuditSize,
   type PackageRunStatus,
   type PremergeVerdict,
@@ -333,6 +334,15 @@ async function resolveTrustedFloorGuardScriptPath(override?: string): Promise<st
     }
   }
   throw new Error("Trusted scripts/floor-guard.mjs not found (fail-closed)");
+}
+
+function formatZodIssues(error: z.ZodError): string {
+  return error.issues
+    .map((issue) => {
+      const pathLabel = issue.path.length > 0 ? `${issue.path.join(".")}: ` : "";
+      return `${pathLabel}${issue.message}`;
+    })
+    .join("; ");
 }
 
 export class HarnessRunner {
@@ -1377,7 +1387,8 @@ export class HarnessRunner {
           const runAuditCallWithFailover = async (
             auditPrompt: string,
             tierHint: "standard" | "complex",
-            preferredCandidate?: ResolvedPoolCandidate | null
+            preferredCandidate?: ResolvedPoolCandidate | null,
+            options?: { blockOnFailure?: boolean }
           ): Promise<
             | {
                 kind: "ran";
@@ -1385,12 +1396,22 @@ export class HarnessRunner {
                 candidate: ResolvedPoolCandidate;
               }
             | { kind: "outcome"; outcome: HarnessRunOutcome }
+            | { kind: "failed"; reason: string }
           > => {
-            let callOut: AgentInvocationResult | null = null;
-            let chosenCandidate: ResolvedPoolCandidate | null = null;
+            const blockOnFailure = options?.blockOnFailure ?? true;
+            let lastExitOut: AgentInvocationResult | null = null;
+            let lastOutputFailure: {
+              kind: "parse" | "schema";
+              reason: string;
+              adapter: string;
+              model: string;
+              exitCode: number | null;
+              stdoutSample: string;
+            } | null = null;
             const triedAuditPools = new Set<string>();
 
             while (true) {
+              let chosenCandidate: ResolvedPoolCandidate;
               if (
                 preferredCandidate &&
                 !triedAuditPools.has(preferredCandidate.pool.id) &&
@@ -1407,9 +1428,18 @@ export class HarnessRunner {
                   excludePoolIds: triedAuditPools
                 });
                 if (auditSel.kind === "blocked") {
+                  if (lastOutputFailure || lastExitOut) {
+                    break;
+                  }
+                  if (!blockOnFailure) {
+                    return { kind: "failed", reason: auditSel.reason };
+                  }
                   return { kind: "outcome", outcome: await blockRun(auditSel.reason) };
                 }
                 if (auditSel.kind === "wait_quota") {
+                  if (!blockOnFailure && (lastOutputFailure || lastExitOut)) {
+                    break;
+                  }
                   return {
                     kind: "outcome",
                     outcome: await waitQuota(
@@ -1425,140 +1455,249 @@ export class HarnessRunner {
 
               const activeAuditor = chosenCandidate;
               const auditor = this.resolveAdapterForPool(activeAuditor.pool);
-              const out = await runWithPoolPermit(
-                activeAuditor.pool.id,
-                () =>
-                  auditor.run({
-                    role: "audit",
-                    model: activeAuditor.model,
-                    familyOverride: activeAuditor.family,
-                    cwd: auditCloneDir,
-                    prompt: auditPrompt,
-                    readOnly: true,
-                    readOnlyConfigPath: activeAuditor.pool.read_only_config_path,
-                    signal: heartbeat.signal,
-                    agentHomeBaseDir: this.config.runner.agent_home,
-                    sandboxUser: this.config.runner.sandbox_user,
-                    extraEnv: this.getPoolEnv(activeAuditor.pool),
-                    onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
-                  }),
-                heartbeat.signal,
-                activeAuditor.pool.max_concurrency
-              );
-              heartbeat.setActivePgid(null);
-              trackTokens(out.inputTokens, out.outputTokens);
+              let poolFailureReason = "";
+              let retryNextPool = false;
 
-              // Fail-closed: verify read-only clone was not modified
-              await assertCleanWorkingTree(auditCloneDir);
-
-              if (out.exitCode !== 0) {
-                const combinedErr = `${out.stderr}\n${out.stdout}`;
-                const quotaErr = classifyQuotaError(combinedErr, out.exitCode);
-                if (quotaErr.kind === "rate_limit" || quotaErr.kind === "exhausted") {
-                  if (quotaErr.kind === "exhausted") {
-                    await this.quotaManager.markExhausted(activeAuditor.pool, combinedErr);
-                  } else {
-                    await this.quotaManager.markRateLimited(
-                      activeAuditor.pool,
-                      quotaErr,
-                      combinedErr
-                    );
+              for (let parseAttempt = 1; parseAttempt <= 2; parseAttempt += 1) {
+                if (parseAttempt > 1 || triedAuditPools.size > 0) {
+                  const budgetHitAudit = isBudgetExceeded();
+                  if (budgetHitAudit) {
+                    return { kind: "outcome", outcome: await pauseBudget(budgetHitAudit) };
                   }
-                  triedAuditPools.add(activeAuditor.pool.id);
-                  continue;
                 }
+                const effectiveModel =
+                  parseAttempt === 2 && activeAuditor.pool.models_by_tier.complex?.trim()
+                    ? activeAuditor.pool.models_by_tier.complex.trim()
+                    : activeAuditor.model;
+                const effectivePrompt =
+                  parseAttempt === 1
+                    ? auditPrompt
+                    : [
+                        auditPrompt,
+                        "## URGENT JSON REPAIR RETRY",
+                        `Your previous response failed strict AuditReport JSON validation: ${poolFailureReason}`,
+                        "CRITICAL RULES FOR THIS RETRY:",
+                        "1. Respond ONLY with a single raw JSON object (start with `{` and end with `}`). Do NOT include markdown prose before or after the JSON.",
+                        "2. Include all required fields: `status` (\"ready\" | \"needs_owner_input\" | \"blocked\"), `plan_path` (non-empty string), `scope_files` (non-empty string array), and `open_questions` (string array, `[]` when status is ready).",
+                        "3. Do NOT copy large plans into `updated_plan_md` (which causes output truncation); express any plan text fixes compactly in `plan_edits` (`[{\"target\":\"...\",\"replacement\":\"...\"}]`) or `plan_edits: []`."
+                      ].join("\n\n");
 
-                if (isProviderUnavailableError(combinedErr)) {
-                  await this.quotaManager.markTransientUnavailable(
-                    activeAuditor.pool,
-                    combinedErr,
-                    180
-                  );
-                  triedAuditPools.add(activeAuditor.pool.id);
-                  const afterCooldownSel = this.router.selectForRole({
+                const out = await runWithPoolPermit(
+                  activeAuditor.pool.id,
+                  () =>
+                    auditor.run({
+                      role: "audit",
+                      model: effectiveModel,
+                      familyOverride: activeAuditor.family,
+                      cwd: auditCloneDir,
+                      prompt: effectivePrompt,
+                      readOnly: true,
+                      readOnlyConfigPath: activeAuditor.pool.read_only_config_path,
+                      signal: heartbeat.signal,
+                      agentHomeBaseDir: this.config.runner.agent_home,
+                      sandboxUser: this.config.runner.sandbox_user,
+                      extraEnv: this.getPoolEnv(activeAuditor.pool),
+                      onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
+                    }),
+                  heartbeat.signal,
+                  activeAuditor.pool.max_concurrency
+                );
+                heartbeat.setActivePgid(null);
+                trackTokens(out.inputTokens, out.outputTokens);
+
+                // Fail-closed: verify read-only clone was not modified
+                await assertCleanWorkingTree(auditCloneDir);
+
+                if (out.exitCode !== 0) {
+                  lastExitOut = out;
+                  const combinedErr = `${out.stderr}\n${out.stdout}`;
+                  const quotaErr = classifyQuotaError(combinedErr, out.exitCode);
+                  if (quotaErr.kind === "rate_limit" || quotaErr.kind === "exhausted") {
+                    if (quotaErr.kind === "exhausted") {
+                      await this.quotaManager.markExhausted(activeAuditor.pool, combinedErr);
+                    } else {
+                      await this.quotaManager.markRateLimited(
+                        activeAuditor.pool,
+                        quotaErr,
+                        combinedErr
+                      );
+                    }
+                    triedAuditPools.add(activeAuditor.pool.id);
+                    retryNextPool = true;
+                    break;
+                  }
+
+                  if (isProviderUnavailableError(combinedErr)) {
+                    await this.quotaManager.markTransientUnavailable(
+                      activeAuditor.pool,
+                      combinedErr,
+                      180
+                    );
+                    triedAuditPools.add(activeAuditor.pool.id);
+                    const afterCooldownSel = this.router.selectForRole({
+                      role: "audit",
+                      tier: tierHint,
+                      localEligible: false,
+                      healthMap: this.quotaManager.getHealthMap(),
+                      excludePoolIds: triedAuditPools
+                    });
+                    if (afterCooldownSel.kind !== "blocked") {
+                      retryNextPool = true;
+                    }
+                    break;
+                  }
+
+                  const nextAuditExclude = new Set<string>([
+                    ...triedAuditPools,
+                    activeAuditor.pool.id
+                  ]);
+                  const nextAuditSel = this.router.selectForRole({
                     role: "audit",
                     tier: tierHint,
                     localEligible: false,
                     healthMap: this.quotaManager.getHealthMap(),
-                    excludePoolIds: triedAuditPools
+                    excludePoolIds: nextAuditExclude
                   });
-                  if (afterCooldownSel.kind !== "blocked") {
-                    continue;
+                  if (nextAuditSel.kind === "selected") {
+                    triedAuditPools.add(activeAuditor.pool.id);
+                    retryNextPool = true;
                   }
+                  break;
                 }
 
-                const nextAuditExclude = new Set<string>([
-                  ...triedAuditPools,
-                  activeAuditor.pool.id
-                ]);
-                const nextAuditSel = this.router.selectForRole({
+                await this.quotaManager.markHealthyOnSuccess(activeAuditor.pool);
+
+                let extractedAudit: unknown;
+                try {
+                  extractedAudit = extractJsonObject(out.stdout, isAuditReportCandidate);
+                } catch (parseErr) {
+                  const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+                  poolFailureReason = parseMsg;
+                  lastOutputFailure = {
+                    kind: "parse",
+                    reason: parseMsg,
+                    adapter: activeAuditor.pool.adapter,
+                    model: effectiveModel,
+                    exitCode: out.exitCode,
+                    stdoutSample: out.stdout.slice(0, 1000)
+                  };
+                  await this.emitEvent(
+                    claimed,
+                    "audit.output_invalid_retry",
+                    `Auditor ${effectiveModel} (${activeAuditor.pool.id}) attempt ${parseAttempt}/2 failed JSON extraction: ${parseMsg}`,
+                    "warn",
+                    {
+                      pool_id: activeAuditor.pool.id,
+                      model: effectiveModel,
+                      attempt: parseAttempt,
+                      kind: "parse",
+                      error: parseMsg,
+                      stdout_tail: this.redactor.redactString(out.stdout.slice(-500))
+                    }
+                  );
+                  continue;
+                }
+
+                const parsedReport = auditReportSchema.safeParse(extractedAudit);
+                if (!parsedReport.success) {
+                  const schemaMsg = formatZodIssues(parsedReport.error);
+                  poolFailureReason = schemaMsg;
+                  lastOutputFailure = {
+                    kind: "schema",
+                    reason: schemaMsg,
+                    adapter: activeAuditor.pool.adapter,
+                    model: effectiveModel,
+                    exitCode: out.exitCode,
+                    stdoutSample: out.stdout.slice(0, 1000)
+                  };
+                  await this.emitEvent(
+                    claimed,
+                    "audit.output_invalid_retry",
+                    `Auditor ${effectiveModel} (${activeAuditor.pool.id}) attempt ${parseAttempt}/2 failed schema validation: ${schemaMsg}`,
+                    "warn",
+                    {
+                      pool_id: activeAuditor.pool.id,
+                      model: effectiveModel,
+                      attempt: parseAttempt,
+                      kind: "schema",
+                      error: schemaMsg,
+                      stdout_tail: this.redactor.redactString(out.stdout.slice(-500))
+                    }
+                  );
+                  continue;
+                }
+
+                return {
+                  kind: "ran",
+                  report: parsedReport.data,
+                  candidate: {
+                    ...activeAuditor,
+                    model: effectiveModel
+                  }
+                };
+              }
+
+              if (retryNextPool) {
+                continue;
+              }
+
+              // Both parse/schema attempts failed on activeAuditor -> try next healthy audit pool
+              if (lastOutputFailure) {
+                triedAuditPools.add(activeAuditor.pool.id);
+                const nextPoolSel = this.router.selectForRole({
                   role: "audit",
                   tier: tierHint,
                   localEligible: false,
                   healthMap: this.quotaManager.getHealthMap(),
-                  excludePoolIds: nextAuditExclude
+                  excludePoolIds: triedAuditPools
                 });
-                if (nextAuditSel.kind === "selected") {
-                  triedAuditPools.add(activeAuditor.pool.id);
+                if (nextPoolSel.kind === "selected") {
                   continue;
                 }
               }
-              if (out.exitCode === 0) {
-                await this.quotaManager.markHealthyOnSuccess(activeAuditor.pool);
-              }
-              callOut = out;
+
               break;
             }
 
-            if (!callOut || callOut.exitCode !== 0 || !chosenCandidate) {
-              const auditErrDetail = callOut
-                ? this.redactor.redactString(
-                    formatCommandFailureOutput(`${callOut.stderr}\n${callOut.stdout}`, 600)
-                  )
-                : "";
-              return {
-                kind: "outcome",
-                outcome: await blockRun(
-                  `AUDIT_FAILED: exit=${callOut?.exitCode}${auditErrDetail ? ` (${auditErrDetail})` : ""}`
-                )
-              };
-            }
-
-            let extractedAudit: unknown;
-            try {
-              extractedAudit = extractJsonObject(callOut.stdout, isAuditReportCandidate);
-            } catch (parseErr) {
-              const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+            if (lastOutputFailure) {
+              const sigKind =
+                lastOutputFailure.kind === "parse" ? "audit_parse" : "audit_schema";
               await reportSelfImproveIncident(
                 "adapter_parse",
-                `adapter_parse:audit:${computeErrorSignature("audit_parse", callOut.exitCode, parseMsg)}`,
+                `adapter_parse:audit:${computeErrorSignature(sigKind, lastOutputFailure.exitCode, lastOutputFailure.reason)}`,
                 {
                   stage: "AUDITING",
-                  adapter: chosenCandidate.pool.adapter,
-                  error: parseMsg,
-                  stdout_sample: callOut.stdout.slice(0, 1000)
+                  adapter: lastOutputFailure.adapter,
+                  model: lastOutputFailure.model,
+                  error: lastOutputFailure.reason,
+                  stdout_sample: lastOutputFailure.stdoutSample
                 }
               );
+              const reason =
+                lastOutputFailure.kind === "parse"
+                  ? `AUDIT_PARSE_FAILED: ${lastOutputFailure.reason}`
+                  : `AUDIT_SCHEMA_INVALID: ${lastOutputFailure.reason}`;
+              if (!blockOnFailure) {
+                return { kind: "failed", reason };
+              }
               return {
                 kind: "outcome",
-                outcome: await blockRun(`AUDIT_PARSE_FAILED: ${parseMsg}`)
+                outcome: await blockRun(reason)
               };
             }
 
-            const parsedReport = auditReportSchema.safeParse(extractedAudit);
-            if (!parsedReport.success) {
-              return {
-                kind: "outcome",
-                outcome: await blockRun(
-                  `AUDIT_SCHEMA_INVALID: ${parsedReport.error.issues.map((i) => i.message).join("; ")}`
+            const auditErrDetail = lastExitOut
+              ? this.redactor.redactString(
+                  formatCommandFailureOutput(`${lastExitOut.stderr}\n${lastExitOut.stdout}`, 600)
                 )
-              };
+              : "";
+            const exitReason = `AUDIT_FAILED: exit=${lastExitOut?.exitCode}${auditErrDetail ? ` (${auditErrDetail})` : ""}`;
+            if (!blockOnFailure) {
+              return { kind: "failed", reason: exitReason };
             }
-
             return {
-              kind: "ran",
-              report: parsedReport.data,
-              candidate: chosenCandidate
+              kind: "outcome",
+              outcome: await blockRun(exitReason)
             };
           };
 
@@ -1591,6 +1730,62 @@ export class HarnessRunner {
               return null;
             }
             return `${trimmedCandidate}\n`;
+          };
+
+          const resolveReportPlanUpdate = async (
+            report: {
+              plan_edits?: readonly AuditPlanEdit[];
+              updated_plan_md?: string;
+            },
+            baselinePlanMd: string
+          ): Promise<string | null> => {
+            if (
+              !effectivePlanAuditCfg.apply_plan_updates ||
+              isSelfImprove ||
+              inlinePlanMd !== null
+            ) {
+              return null;
+            }
+            if (Array.isArray(report.plan_edits) && report.plan_edits.length > 0) {
+              let candidate =
+                typeof report.updated_plan_md === "string" && report.updated_plan_md.trim()
+                  ? report.updated_plan_md
+                  : baselinePlanMd;
+              let appliedCount = 0;
+              let unmatchedCount = 0;
+              for (const edit of report.plan_edits) {
+                const safeReplacement = this.redactor.redactString(edit.replacement);
+                let idx = candidate.indexOf(edit.target);
+                let matchLen = edit.target.length;
+                if (idx === -1 && edit.target.includes("\r\n")) {
+                  const lfTarget = edit.target.replace(/\r\n/g, "\n");
+                  idx = candidate.indexOf(lfTarget);
+                  matchLen = lfTarget.length;
+                }
+                if (idx !== -1) {
+                  candidate =
+                    candidate.slice(0, idx) +
+                    safeReplacement +
+                    candidate.slice(idx + matchLen);
+                  appliedCount += 1;
+                } else {
+                  unmatchedCount += 1;
+                }
+              }
+              if (unmatchedCount > 0) {
+                await this.emitEvent(
+                  claimed,
+                  "audit.plan_edits.unmatched",
+                  `Skipped ${unmatchedCount} unmatched plan_edits entry(ies) (${appliedCount} applied)`,
+                  "warn",
+                  { applied_count: appliedCount, unmatched_count: unmatchedCount }
+                );
+              }
+              if (appliedCount > 0) {
+                return validateCandidatePlanUpdate(candidate, baselinePlanMd);
+              }
+            }
+            return validateCandidatePlanUpdate(report.updated_plan_md, baselinePlanMd);
           };
 
           if (reAuditHint && !hasOwnerInput && reAuditHint.payload_json) {
@@ -1697,12 +1892,15 @@ export class HarnessRunner {
             if (initialAudit.kind === "outcome") {
               return initialAudit.outcome;
             }
+            if (initialAudit.kind === "failed") {
+              return await blockRun(initialAudit.reason);
+            }
             resolvedAuditData = initialAudit.report;
             auditorCandidate = initialAudit.candidate;
 
             let workingPlanText = planTextForAudit;
-            const validatedInitialPlan = await validateCandidatePlanUpdate(
-              resolvedAuditData.updated_plan_md,
+            const validatedInitialPlan = await resolveReportPlanUpdate(
+              resolvedAuditData,
               workingPlanText
             );
             if (validatedInitialPlan !== null) {
@@ -1940,7 +2138,7 @@ export class HarnessRunner {
                   "1. Is the cited code fact true? (Discard hallucinations.)",
                   "2. Does the proposed fix preserve accepted scope and project constraints?",
                   "3. Is it a genuine correctness/safety/readiness improvement rather than subjective style bloat?",
-                  "Incorporate all verified fixes into `updated_plan_md` (returning the complete updated Markdown of the plan) and update `scope_files`, `tier`, `findings`, `status`, and `open_questions` accordingly.",
+                  "Incorporate all verified fixes using surgical `plan_edits` (`[{\"target\":\"<exact existing snippet>\",\"replacement\":\"<updated snippet>\"}]` - do NOT copy large plans into `updated_plan_md`) and update `scope_files`, `tier`, `findings`, `status`, and `open_questions` accordingly.",
                   JSON.stringify(roundObjections, null, 2),
                   workflowContext
                     ? `\n## Repository Context (.shipqueue/WORKFLOW.md)\n${this.redactor.redactString(workflowContext)}`
@@ -1954,16 +2152,30 @@ export class HarnessRunner {
                 const judged = await runAuditCallWithFailover(
                   judgePrompt,
                   "complex",
-                  auditorCandidate
+                  auditorCandidate,
+                  { blockOnFailure: false }
                 );
                 if (judged.kind === "outcome") {
                   return judged.outcome;
                 }
+                if (judged.kind === "failed") {
+                  councilSkippedNotes.push(
+                    `round ${round} judge synthesis skipped (${judged.reason})`
+                  );
+                  await this.emitEvent(
+                    claimed,
+                    "audit.council.judge_fallback",
+                    `Council judge synthesis failed validation (${judged.reason}); keeping verified initial audit report`,
+                    "warn",
+                    { round, reason: judged.reason }
+                  );
+                  break;
+                }
                 resolvedAuditData = judged.report;
                 auditorCandidate = judged.candidate;
 
-                const validatedJudgedPlan = await validateCandidatePlanUpdate(
-                  resolvedAuditData.updated_plan_md,
+                const validatedJudgedPlan = await resolveReportPlanUpdate(
+                  resolvedAuditData,
                   workingPlanText
                 );
                 if (validatedJudgedPlan !== null) {
@@ -3420,48 +3632,67 @@ export class HarnessRunner {
           .filter(Boolean)
           .join("\n\n");
 
-        const premergeRun = await runReviewersWithFailover({
-          role: "premerge",
-          wtDir: worktreePath,
-          prompt: premergePrompt
-        });
-        if (premergeRun.kind === "outcome") {
-          return premergeRun.outcome;
-        }
+        let parsedVerdicts: Array<{ model: string; verdict: PremergeVerdict }> = [];
+        for (let premergeParseAttempt = 1; premergeParseAttempt <= 2; premergeParseAttempt += 1) {
+          const effectivePremergePrompt =
+            premergeParseAttempt === 1
+              ? premergePrompt
+              : `${premergePrompt}\n\n## URGENT JSON REPAIR RETRY\nYour previous response could not be parsed as a JSON premerge verdict. Respond ONLY with a single raw JSON object (start with \`{\` and end with \`}\`, no prose before or after).`;
 
-        const parsedVerdicts: Array<{ model: string; verdict: PremergeVerdict }> = [];
-        for (const item of premergeRun.results) {
-          if (item.out.exitCode !== 0) {
-            return await blockRun(
-              `PREMERGE_AGENT_FAILED: model=${item.candidate.model} exit=${item.out.exitCode}`
-            );
+          const premergeRun = await runReviewersWithFailover({
+            role: "premerge",
+            wtDir: worktreePath,
+            prompt: effectivePremergePrompt
+          });
+          if (premergeRun.kind === "outcome") {
+            return premergeRun.outcome;
           }
-          let parsed;
-          try {
-            parsed = premergeVerdictSchema.safeParse(
-              extractJsonObject(item.out.stdout, isPremergeVerdictCandidate)
-            );
-          } catch (parseErr) {
-            const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
-            await reportSelfImproveIncident(
-              "adapter_parse",
-              `adapter_parse:premerge:${computeErrorSignature("premerge_parse", item.out.exitCode, parseMsg)}`,
-              {
-                stage: "PREMERGE",
-                adapter: item.candidate.pool.adapter,
-                model: item.candidate.model,
-                error: parseMsg,
-                stdout_sample: item.out.stdout.slice(0, 1000)
+
+          parsedVerdicts = [];
+          let needsJsonRepairRetry = false;
+          for (const item of premergeRun.results) {
+            if (item.out.exitCode !== 0) {
+              return await blockRun(
+                `PREMERGE_AGENT_FAILED: model=${item.candidate.model} exit=${item.out.exitCode}`
+              );
+            }
+            let rawPremergeObj: unknown;
+            try {
+              rawPremergeObj = extractJsonObject(item.out.stdout, isPremergeVerdictCandidate);
+            } catch (parseErr) {
+              const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+              if (premergeParseAttempt === 1) {
+                needsJsonRepairRetry = true;
+                break;
               }
-            );
-            parsed = { success: false as const };
+              await reportSelfImproveIncident(
+                "adapter_parse",
+                `adapter_parse:premerge:${computeErrorSignature("premerge_parse", item.out.exitCode, parseMsg)}`,
+                {
+                  stage: "PREMERGE",
+                  adapter: item.candidate.pool.adapter,
+                  model: item.candidate.model,
+                  error: parseMsg,
+                  stdout_sample: item.out.stdout.slice(0, 1000)
+                }
+              );
+              return await blockRun(
+                `PREMERGE_NOT_GREEN: model=${item.candidate.model} verdict failed schema or evidence check`
+              );
+            }
+
+            const parsed = premergeVerdictSchema.safeParse(rawPremergeObj);
+            if (!parsed.success) {
+              return await blockRun(
+                `PREMERGE_NOT_GREEN: model=${item.candidate.model} verdict failed schema or evidence check`
+              );
+            }
+            parsedVerdicts.push({ model: item.candidate.model, verdict: parsed.data });
           }
-          if (!parsed.success) {
-            return await blockRun(
-              `PREMERGE_NOT_GREEN: model=${item.candidate.model} verdict failed schema or evidence check`
-            );
+
+          if (!needsJsonRepairRetry) {
+            break;
           }
-          parsedVerdicts.push({ model: item.candidate.model, verdict: parsed.data });
         }
 
         // Deterministic harness-executed floor-guard overrides any model-claimed floor_guard

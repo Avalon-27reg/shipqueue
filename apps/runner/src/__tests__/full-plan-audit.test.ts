@@ -605,4 +605,465 @@ describe("Full /plan-audit pipeline in STAGE 1: AUDITING", () => {
     const branches = await runGit(repo.repoDir, ["branch", "--list", "shipqueue/*"]);
     expect(branches.stdout).toContain("shipqueue/");
   });
+
+  it("4. recovers via repair retry + cross-pool failover when primary auditor returns truncated JSON with inner {} and applies surgical plan_edits preserving $1/$$/{}", async () => {
+    const largePlan = [
+      "# Пакет M03b. Свои фирмы-исполнители",
+      "",
+      "> **Что получим по итогу:** Чистые реквизиты без чужих подстановок.",
+      "",
+      "## Фаза 1. Условия договора и города - `[ ]`",
+      "- При пустых настройках `readContractCityPrefixes({})` сохраняет `{}`.",
+      "- SQL шаблон использует параметр `$1` и блок `$$` в миграции `0188_contractor_firms.sql`."
+    ].join("\n");
+
+    const repo = await createTempGitRepoWithPlan({
+      planMarkdown: largePlan,
+      planRelPath: "plans/modular/m03b.md"
+    });
+    tempDirs.push(repo.rootDir);
+
+    let googleAuditCalls = 0;
+    let anthropicAuditCalls = 0;
+    let phase1PlanText = "";
+
+    const adapters = new Map<string, AgentAdapter>([
+      [
+        "mock-google",
+        {
+          name: "mock-google",
+          capabilities: ["audit", "implement", "review"],
+          async run(input) {
+            if (input.role === "audit") {
+              googleAuditCalls += 1;
+              // Simulate exact modular-m03b truncated JSON output containing inner `{}`
+              return {
+                stdout:
+                  '{"status":"ready","plan_path":"plans/modular/m03b.md","scope_files":["src/firms.ts"],"open_questions":[],"updated_plan_md":"# Пакет M03b\\nПри пустых настройках `readContractCityPrefixes({})` сохраняет `{}`...',
+                stderr: "",
+                exitCode: 0,
+                durationMs: 10,
+                model: "gemini-4-carbon-medium",
+                family: "google"
+              };
+            }
+            phase1PlanText = await fs.readFile(path.join(input.cwd, repo.planRelPath), "utf8");
+            const abs = path.join(input.cwd, "src/firms.ts");
+            await fs.mkdir(path.dirname(abs), { recursive: true });
+            await fs.writeFile(abs, "export const firms = [];\n", "utf8");
+            return {
+              stdout: "implemented",
+              stderr: "",
+              exitCode: 0,
+              durationMs: 10,
+              model: "gemini-4-carbon-medium",
+              family: "google"
+            };
+          }
+        }
+      ],
+      [
+        "mock-anthropic",
+        {
+          name: "mock-anthropic",
+          capabilities: ["audit", "implement", "review"],
+          async run(input) {
+            if (input.role === "audit") {
+              anthropicAuditCalls += 1;
+              return {
+                stdout: JSON.stringify({
+                  status: "ready",
+                  plan_path: repo.planRelPath,
+                  scope_files: ["src/firms.ts"],
+                  open_questions: [],
+                  tier: "standard",
+                  local_eligible: false,
+                  relevance: "not_started",
+                  size: "M",
+                  plan_edits: [
+                    {
+                      target: "0188_contractor_firms.sql",
+                      replacement: "0189_contractor_firms.sql /* keep $1 and $$ and $& intact */"
+                    }
+                  ],
+                  audit_summary: "Применена точечная правка номера миграции через plan_edits."
+                }),
+                stderr: "",
+                exitCode: 0,
+                durationMs: 10,
+                model: "claude-sonnet-5-5-medium",
+                family: "anthropic"
+              };
+            }
+            if (input.prompt.toLowerCase().includes("premerge")) {
+              return {
+                stdout: JSON.stringify({
+                  regression: { status: "pass", evidence: "ok" },
+                  side_effects: { status: "pass", evidence: "ok" },
+                  think_ahead: { status: "pass", evidence: "ok" },
+                  compatibility: { status: "pass", evidence: "ok" },
+                  floor_guard: { status: "pass", exit_code: 0 }
+                }),
+                stderr: "",
+                exitCode: 0,
+                durationMs: 10,
+                model: "claude-sonnet-5-5-low",
+                family: "anthropic"
+              };
+            }
+            return {
+              stdout: JSON.stringify({ verdict: "APPROVED", summary: "ok" }),
+              stderr: "",
+              exitCode: 0,
+              durationMs: 10,
+              model: "claude-sonnet-5-5-low",
+              family: "anthropic"
+            };
+          }
+        }
+      ],
+      [
+        "mock-deepseek",
+        {
+          name: "mock-deepseek",
+          capabilities: ["audit", "review"],
+          async run(input) {
+            if (input.prompt.toLowerCase().includes("premerge")) {
+              return {
+                stdout: JSON.stringify({
+                  regression: { status: "pass", evidence: "ok" },
+                  side_effects: { status: "pass", evidence: "ok" },
+                  think_ahead: { status: "pass", evidence: "ok" },
+                  compatibility: { status: "pass", evidence: "ok" },
+                  floor_guard: { status: "pass", exit_code: 0 }
+                }),
+                stderr: "",
+                exitCode: 0,
+                durationMs: 10,
+                model: "deepseek/deepseek-v4-pro",
+                family: "deepseek"
+              };
+            }
+            return {
+              stdout: JSON.stringify({ verdict: "APPROVED", summary: "ok" }),
+              stderr: "",
+              exitCode: 0,
+              durationMs: 10,
+              model: "deepseek/deepseek-v4-pro",
+              family: "deepseek"
+            };
+          }
+        }
+      ]
+    ]);
+
+    const api = createInMemoryRunnerApi({
+      projectSlug: "synergy-crm",
+      planPath: repo.planRelPath
+    });
+    const config = makeMultimodelAuditConfig(
+      repo.makeRunnerConfig("synergy-crm", { has_remote: false, base_ref: "main" })
+    );
+
+    const harness = new HarnessRunner({
+      apiClient: api.client,
+      config,
+      adapters
+    });
+
+    const outcome = await harness.runOnce();
+    expect(outcome.status).toBe("READY_FOR_STAGING");
+    // Google tried initial + 1 repair retry, then failed over to Anthropic
+    expect(googleAuditCalls).toBe(2);
+    expect(anthropicAuditCalls).toBe(1);
+    expect(phase1PlanText).toContain("0189_contractor_firms.sql /* keep $1 and $$ and $& intact */");
+    expect(phase1PlanText).toContain("readContractCityPrefixes({})");
+  });
+
+  it("5. formats exact field paths in AUDIT_SCHEMA_INVALID and falls back cleanly to verified initial audit if council judge fails JSON validation", async () => {
+    const lPlan = [
+      "# L-Plan: Resilient Council Judge",
+      "",
+      "## Фаза 1. Реализация - `[ ]`",
+      "- Сделать `src/core-1.ts`."
+    ].join("\n");
+
+    const repo = await createTempGitRepoWithPlan({
+      planMarkdown: lPlan,
+      planRelPath: "plans/l-judge-fallback.md"
+    });
+    tempDirs.push(repo.rootDir);
+
+    const largeScope = Array.from({ length: 11 }, (_, idx) => `src/core-${idx + 1}.ts`);
+    let phase1PlanSeen = "";
+
+    const adapters = new Map<string, AgentAdapter>([
+      [
+        "mock-google",
+        {
+          name: "mock-google",
+          capabilities: ["audit", "implement", "review"],
+          async run(input) {
+            if (input.role === "audit") {
+              if (input.prompt.includes("COUNCIL OBJECTIONS TO ADJUDICATE")) {
+                // Judge returns truncated/broken response with `{}`
+                return {
+                  stdout: "Truncated judge synthesis mentioning empty `{}` object...",
+                  stderr: "",
+                  exitCode: 0,
+                  durationMs: 5,
+                  model: "gemini-4-carbon-high",
+                  family: "google"
+                };
+              }
+              return {
+                stdout: JSON.stringify({
+                  status: "ready",
+                  plan_path: repo.planRelPath,
+                  scope_files: largeScope,
+                  open_questions: [],
+                  tier: "complex",
+                  local_eligible: false,
+                  relevance: "not_started",
+                  size: "L"
+                }),
+                stderr: "",
+                exitCode: 0,
+                durationMs: 5,
+                model: "gemini-4-carbon-high",
+                family: "google"
+              };
+            }
+            phase1PlanSeen = await fs.readFile(path.join(input.cwd, repo.planRelPath), "utf8");
+            const abs = path.join(input.cwd, "src/core-1.ts");
+            await fs.mkdir(path.dirname(abs), { recursive: true });
+            await fs.writeFile(abs, "export const core = 1;\n", "utf8");
+            return {
+              stdout: "ok",
+              stderr: "",
+              exitCode: 0,
+              durationMs: 5,
+              model: "gemini-4-carbon-high",
+              family: "google"
+            };
+          }
+        }
+      ],
+      [
+        "mock-anthropic",
+        {
+          name: "mock-anthropic",
+          capabilities: ["audit", "review"],
+          async run(input) {
+            if (input.role === "audit") {
+              // Failover judge also returns broken schema missing open_questions
+              return {
+                stdout: JSON.stringify({
+                  status: "ready",
+                  plan_path: repo.planRelPath,
+                  scope_files: largeScope
+                }),
+                stderr: "",
+                exitCode: 0,
+                durationMs: 5,
+                model: "claude-sonnet-5-5-medium",
+                family: "anthropic"
+              };
+            }
+            if (input.prompt.includes("PLAN_COUNCIL_REVIEW")) {
+              return {
+                stdout: JSON.stringify({
+                  verdict: "OBJECTIONS",
+                  summary: "Minor suggestion",
+                  objections: [
+                    {
+                      phase: "Фаза 1",
+                      title: "Проверить экспорт",
+                      problem: "Уточнить имя константы",
+                      proposal: "Назвать core",
+                      severity: "minor"
+                    }
+                  ]
+                }),
+                stderr: "",
+                exitCode: 0,
+                durationMs: 5,
+                model: "claude-sonnet-5-5-low",
+                family: "anthropic"
+              };
+            }
+            if (input.prompt.toLowerCase().includes("premerge")) {
+              return {
+                stdout: JSON.stringify({
+                  regression: { status: "pass", evidence: "ok" },
+                  side_effects: { status: "pass", evidence: "ok" },
+                  think_ahead: { status: "pass", evidence: "ok" },
+                  compatibility: { status: "pass", evidence: "ok" },
+                  floor_guard: { status: "pass", exit_code: 0 }
+                }),
+                stderr: "",
+                exitCode: 0,
+                durationMs: 5,
+                model: "claude-sonnet-5-5-low",
+                family: "anthropic"
+              };
+            }
+            return {
+              stdout: JSON.stringify({ verdict: "APPROVED", summary: "ok" }),
+              stderr: "",
+              exitCode: 0,
+              durationMs: 5,
+              model: "claude-sonnet-5-5-low",
+              family: "anthropic"
+            };
+          }
+        }
+      ],
+      [
+        "mock-deepseek",
+        {
+          name: "mock-deepseek",
+          capabilities: ["audit", "review"],
+          async run(input) {
+            if (input.role === "audit") {
+              return {
+                stdout: JSON.stringify({
+                  status: "ready",
+                  plan_path: repo.planRelPath,
+                  scope_files: largeScope
+                }),
+                stderr: "",
+                exitCode: 0,
+                durationMs: 5,
+                model: "deepseek/deepseek-v4-pro",
+                family: "deepseek"
+              };
+            }
+            if (input.prompt.includes("PLAN_COUNCIL_REVIEW")) {
+              return {
+                stdout: JSON.stringify({ verdict: "AGREED", summary: "ok", objections: [] }),
+                stderr: "",
+                exitCode: 0,
+                durationMs: 5,
+                model: "deepseek/deepseek-v4-pro",
+                family: "deepseek"
+              };
+            }
+            if (input.prompt.toLowerCase().includes("premerge")) {
+              return {
+                stdout: JSON.stringify({
+                  regression: { status: "pass", evidence: "ok" },
+                  side_effects: { status: "pass", evidence: "ok" },
+                  think_ahead: { status: "pass", evidence: "ok" },
+                  compatibility: { status: "pass", evidence: "ok" },
+                  floor_guard: { status: "pass", exit_code: 0 }
+                }),
+                stderr: "",
+                exitCode: 0,
+                durationMs: 5,
+                model: "deepseek/deepseek-v4-pro",
+                family: "deepseek"
+              };
+            }
+            return {
+              stdout: JSON.stringify({ verdict: "APPROVED", summary: "ok" }),
+              stderr: "",
+              exitCode: 0,
+              durationMs: 5,
+              model: "deepseek/deepseek-v4-pro",
+              family: "deepseek"
+            };
+          }
+        }
+      ]
+    ]);
+
+    const api = createInMemoryRunnerApi({
+      projectSlug: "judge-fb",
+      planPath: repo.planRelPath
+    });
+    const config = makeMultimodelAuditConfig(
+      repo.makeRunnerConfig("judge-fb", {
+        has_remote: false,
+        base_ref: "main",
+        plan_audit: {
+          mode: "full",
+          council_policy: "size_l",
+          max_council_rounds: 1,
+          preferred_council_families: 2,
+          size_l_min_scope_files: 10,
+          apply_plan_updates: true
+        }
+      })
+    );
+
+    const harness = new HarnessRunner({
+      apiClient: api.client,
+      config,
+      adapters
+    });
+
+    const outcome = await harness.runOnce();
+    expect(outcome.status).toBe("READY_FOR_STAGING");
+    expect(phase1PlanSeen).toContain("## Консилиум");
+    expect(
+      api.state.events.some(
+        (e) =>
+          e.event_type === "audit.council.judge_fallback" &&
+          String(e.message).includes("open_questions: Required")
+      )
+    ).toBe(true);
+  });
+
+  it("6. blocks with exact field paths in AUDIT_SCHEMA_INVALID when every audit pool fails initial + repair schema validation", async () => {
+    const simplePlan = "# Plan\n\n## Фаза 1. Work - `[ ]`\n- Do `src/a.ts`.\n";
+    const repo = await createTempGitRepoWithPlan({
+      planMarkdown: simplePlan,
+      planRelPath: "plans/broken-audit.md"
+    });
+    tempDirs.push(repo.rootDir);
+
+    const brokenAdapter: AgentAdapter = {
+      name: "broken",
+      capabilities: ["audit", "implement", "review"],
+      async run() {
+        return {
+          stdout: JSON.stringify({
+            status: "ready",
+            plan_path: repo.planRelPath,
+            scope_files: ["src/a.ts"]
+          }),
+          stderr: "",
+          exitCode: 0,
+          durationMs: 5,
+          model: "broken-model",
+          family: "google"
+        };
+      }
+    };
+
+    const adapters = new Map<string, AgentAdapter>([
+      ["mock-google", brokenAdapter],
+      ["mock-anthropic", { ...brokenAdapter, name: "mock-anthropic" }],
+      ["mock-deepseek", { ...brokenAdapter, name: "mock-deepseek" }]
+    ]);
+
+    const api = createInMemoryRunnerApi({
+      projectSlug: "broken-proj",
+      planPath: repo.planRelPath
+    });
+    const config = makeMultimodelAuditConfig(
+      repo.makeRunnerConfig("broken-proj", { has_remote: false, base_ref: "main" })
+    );
+
+    const harness = new HarnessRunner({
+      apiClient: api.client,
+      config,
+      adapters
+    });
+
+    const outcome = await harness.runOnce();
+    expect(outcome.status).toBe("BLOCKED");
+    expect(outcome.reason).toContain("AUDIT_SCHEMA_INVALID: open_questions: Required");
+  });
 });

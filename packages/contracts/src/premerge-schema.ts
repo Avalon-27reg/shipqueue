@@ -22,7 +22,7 @@ export const floorGuardVerdictSchema = z
   .object({
     status: premergeItemStatusSchema,
     exit_code: z.number().int(),
-    notes: z.array(z.string()).optional()
+    notes: z.preprocess((val) => (val === null ? undefined : val), z.array(z.string()).optional())
   })
   .strict()
   .superRefine((val, ctx) => {
@@ -60,8 +60,14 @@ export const premergeVerdictSchema = z
     think_ahead: premergeCheckItemSchema,
     compatibility: premergeCheckItemSchema,
     floor_guard: floorGuardVerdictSchema,
-    human_summary: z.string().trim().min(1).max(800).optional(),
-    user_visible_changes: z.boolean().optional(),
+    human_summary: z.preprocess(
+      (val) => (val === null || (typeof val === "string" && val.trim() === "") ? undefined : val),
+      z.string().trim().min(1).max(800).optional()
+    ),
+    user_visible_changes: z.preprocess(
+      (val) => (val === null ? undefined : val),
+      z.boolean().optional()
+    ),
     check_path: z
       .string()
       .trim()
@@ -72,7 +78,10 @@ export const premergeVerdictSchema = z
       .max(200)
       .nullable()
       .optional(),
-    check_steps: z.array(premergeCheckStepSchema).max(8).optional()
+    check_steps: z.preprocess(
+      (val) => (val === null ? undefined : val),
+      z.array(premergeCheckStepSchema).max(8).optional()
+    )
   })
   .strict();
 
