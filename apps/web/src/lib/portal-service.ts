@@ -343,6 +343,35 @@ export async function exchangePortalBridgeTicket(
   return { ok: true, redirectLocation, setCookieHeader };
 }
 
+const teamLoginInProcessMutexes = new Map<string, Promise<void>>();
+
+export function getTeamLoginInProcessMutexCount(): number {
+  return teamLoginInProcessMutexes.size;
+}
+
+async function withTeamLoginInProcessMutex<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = teamLoginInProcessMutexes.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(
+    () => current,
+    () => current
+  );
+  teamLoginInProcessMutexes.set(key, tail);
+
+  await prev.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (teamLoginInProcessMutexes.get(key) === tail) {
+      teamLoginInProcessMutexes.delete(key);
+    }
+  }
+}
+
 export async function loginPortalWithTeamCode(
   db: ShipQueueDb,
   request: Request,
@@ -364,21 +393,14 @@ export async function loginPortalWithTeamCode(
   const totalBucketKey = `rate:teamlogin_total:15m:${project.id}:${ipHash}:${bucket15m}`;
   const failBucketKey = `rate:teamlogin_fail:15m:${project.id}:${ipHash}:${bucket15m}`;
 
-  const [totalRate, [failBucketRow]] = await Promise.all([
-    consumeRateBucket(db, {
-      bucketKey: totalBucketKey,
-      hitsDelta: 1,
-      bytesDelta: 0,
-      maxHits: RATE_TEAM_LOGIN_ATTEMPTS_PER_15M,
-      windowSec: 15 * 60,
-      now
-    }),
-    db
-      .select({ hits: portalRateBuckets.hits, expiresAt: portalRateBuckets.expiresAt })
-      .from(portalRateBuckets)
-      .where(eq(portalRateBuckets.bucketKey, failBucketKey))
-      .limit(1)
-  ]);
+  const totalRate = await consumeRateBucket(db, {
+    bucketKey: totalBucketKey,
+    hitsDelta: 1,
+    bytesDelta: 0,
+    maxHits: RATE_TEAM_LOGIN_ATTEMPTS_PER_15M,
+    windowSec: 15 * 60,
+    now
+  });
 
   if (!totalRate.allowed) {
     return {
@@ -390,48 +412,79 @@ export async function loginPortalWithTeamCode(
     };
   }
 
-  if (
-    failBucketRow &&
-    failBucketRow.expiresAt.getTime() > now.getTime() &&
-    failBucketRow.hits >= RATE_TEAM_LOGIN_PER_15M
-  ) {
-    const retryAfterSec = Math.max(
-      1,
-      Math.ceil((failBucketRow.expiresAt.getTime() - now.getTime()) / 1000)
-    );
-    return {
-      ok: false,
-      status: 429,
-      code: "RATE_LIMITED",
-      error: "Too many login attempts; try again later",
-      retryAfterSec
-    };
-  }
+  const lockScopeKey = `${project.id}:${ipHash}`;
+  const authOutcome = await withTeamLoginInProcessMutex(lockScopeKey, () =>
+    db.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext('shipqueue:teamlogin'), hashtext(${lockScopeKey}))`
+      );
 
-  if (!project.portalTeamCodeHash || !verifyAdminPassword(teamCode, project.portalTeamCodeHash)) {
-    const failRate = await consumeRateBucket(db, {
-      bucketKey: failBucketKey,
-      hitsDelta: 1,
-      bytesDelta: 0,
-      maxHits: RATE_TEAM_LOGIN_PER_15M,
-      windowSec: 15 * 60,
-      now
-    });
-    if (!failRate.allowed) {
+      const [failBucketRow] = await tx
+        .select({ hits: portalRateBuckets.hits, expiresAt: portalRateBuckets.expiresAt })
+        .from(portalRateBuckets)
+        .where(eq(portalRateBuckets.bucketKey, failBucketKey))
+        .limit(1);
+
+      if (
+        failBucketRow &&
+        failBucketRow.expiresAt.getTime() > now.getTime() &&
+        failBucketRow.hits >= RATE_TEAM_LOGIN_PER_15M
+      ) {
+        const retryAfterSec = Math.max(
+          1,
+          Math.ceil((failBucketRow.expiresAt.getTime() - now.getTime()) / 1000)
+        );
+        return {
+          ok: false as const,
+          status: 429,
+          code: "RATE_LIMITED",
+          error: "Too many login attempts; try again later",
+          retryAfterSec
+        };
+      }
+
+      const [freshProj] = await tx
+        .select({ portalTeamCodeHash: projects.portalTeamCodeHash })
+        .from(projects)
+        .where(eq(projects.id, project.id))
+        .limit(1);
+      const activeTeamCodeHash = freshProj?.portalTeamCodeHash ?? null;
+
+      if (!activeTeamCodeHash || !verifyAdminPassword(teamCode, activeTeamCodeHash)) {
+        const failRate = await consumeRateBucket(tx, {
+          bucketKey: failBucketKey,
+          hitsDelta: 1,
+          bytesDelta: 0,
+          maxHits: RATE_TEAM_LOGIN_PER_15M,
+          windowSec: 15 * 60,
+          now
+        });
+        if (!failRate.allowed) {
+          return {
+            ok: false as const,
+            status: 429,
+            code: "RATE_LIMITED",
+            error: "Too many login attempts; try again later",
+            retryAfterSec: failRate.retryAfterSec
+          };
+        }
+        return {
+          ok: false as const,
+          status: 401,
+          code: "INVALID_TEAM_CODE",
+          error: "Invalid team access code"
+        };
+      }
+
       return {
-        ok: false,
-        status: 429,
-        code: "RATE_LIMITED",
-        error: "Too many login attempts; try again later",
-        retryAfterSec: failRate.retryAfterSec
+        ok: true as const,
+        portalTeamCodeHash: activeTeamCodeHash
       };
-    }
-    return {
-      ok: false,
-      status: 401,
-      code: "INVALID_TEAM_CODE",
-      error: "Invalid team access code"
-    };
+    })
+  );
+
+  if (!authOutcome.ok) {
+    return authOutcome;
   }
 
   const cookieSecret = await getPortalCookieSecret(db);
@@ -448,7 +501,7 @@ export async function loginPortalWithTeamCode(
     ? verifiedExistingUid.actor_uid
     : `team_${crypto.randomBytes(16).toString("hex")}`;
 
-  const codeFp = computeTeamCodeFingerprint(project.portalTeamCodeHash);
+  const codeFp = computeTeamCodeFingerprint(authOutcome.portalTeamCodeHash);
   const cookieToken = signPortalCookiePayload(
     {
       slug: project.slug,

@@ -65,6 +65,7 @@ import { POST as runnerPortalNotifClaimPost } from "../app/api/runner/portal/not
 import { POST as runnerPortalNotifReportPost } from "../app/api/runner/portal/notifications/[id]/report/route";
 import { hashAdminPassword, resetAdminLoginRateLimiter } from "../lib/admin-auth";
 import { getPortalCookieSecret, verifyPortalCookieToken } from "../lib/portal-auth";
+import { getTeamLoginInProcessMutexCount } from "../lib/portal-service";
 
 const TEST_DATABASE_URL = getTestDatabaseUrl();
 const CLI_TOKEN = `portal-test-cli-${crypto.randomBytes(8).toString("hex")}`;
@@ -2827,5 +2828,71 @@ describe("Wave 2 Phase 2: Portal API, Persistent Limits, 1GB Budget, Triage & Se
     );
     expect(lockedOutValidAttempt.status).toBe(429);
     expect(((await lockedOutValidAttempt.json()) as { code: string }).code).toBe("RATE_LIMITED");
+  });
+
+  it("15. Phase 9 Convergence R3 (concurrent TOCTOU): Promise.all burst of 30 team-login requests (29 wrong + 30th valid) enforces 10 401s, 20 429s, and 0 200s while 12 concurrent valid office NAT logins all return 200", async () => {
+    const slug = `p9-toctou-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+    const proj = await createProjectViaAdmin({
+      slug,
+      name: "Phase 9 Concurrent Team Login Proj",
+      queue_mode: "runner",
+      portal_access_mode: "team_bridge"
+    });
+
+    const setCodeRes = await adminProjectPortalPatch(
+      makeReq("PATCH", `/api/admin/projects/${proj.id}/portal`, {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: { team_code: "office-team-v2-concurrent" }
+      }),
+      { params: Promise.resolve({ id: proj.id }) }
+    );
+    expect(setCodeRes.status).toBe(200);
+
+    // 1. Attacker burst: 30 simultaneous requests from one IP (first 29 wrong codes, 30th valid code)
+    const attackerIp = "198.51.100.241";
+    const burstRequests = Array.from({ length: 30 }, (_, idx) => {
+      const code = idx === 29 ? "office-team-v2-concurrent" : `wrong-burst-code-${idx + 1}`;
+      return portalTeamLoginPost(
+        makeReq("POST", `/api/portal/${slug}/team-login`, {
+          origin: "http://127.0.0.1:3200",
+          portalHeader: true,
+          ip: attackerIp,
+          body: { team_code: code }
+        }),
+        { params: Promise.resolve({ slug }) }
+      );
+    });
+
+    const burstResponses = await Promise.all(burstRequests);
+    const statuses = burstResponses.map((r) => r.status);
+    expect(statuses.filter((s) => s === 200)).toHaveLength(0);
+    expect(statuses.filter((s) => s === 401)).toHaveLength(10);
+    expect(statuses.filter((s) => s === 429)).toHaveLength(20);
+    expect(burstResponses[29]!.status).toBe(429);
+
+    const failBuckets = await db
+      .select()
+      .from(portalRateBuckets)
+      .where(sql`${portalRateBuckets.bucketKey} LIKE ${`rate:teamlogin_fail:15m:${proj.id}:%`}`);
+    expect(failBuckets).toHaveLength(1);
+    expect(failBuckets[0]!.hits).toBe(10);
+
+    // 2. Office NAT burst after rotation: 12 simultaneous valid logins from one shared office IP -> all 12 get 200 OK
+    const sharedOfficeNatIp = "198.51.100.242";
+    const officeValidBurst = Array.from({ length: 12 }, () =>
+      portalTeamLoginPost(
+        makeReq("POST", `/api/portal/${slug}/team-login`, {
+          origin: "http://127.0.0.1:3200",
+          portalHeader: true,
+          ip: sharedOfficeNatIp,
+          body: { team_code: "office-team-v2-concurrent" }
+        }),
+        { params: Promise.resolve({ slug }) }
+      )
+    );
+    const officeValidResponses = await Promise.all(officeValidBurst);
+    expect(officeValidResponses.map((r) => r.status)).toEqual(Array(12).fill(200));
+    expect(getTeamLoginInProcessMutexCount()).toBe(0);
   });
 });
