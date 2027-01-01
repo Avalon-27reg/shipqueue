@@ -101,6 +101,7 @@ const RATE_BYTES_PER_DAY = 30 * 1024 * 1024;
 const RATE_TEAM_IP_BYTES_PER_HOUR = 300 * 1024 * 1024;
 const RATE_TEAM_IP_BYTES_PER_DAY = 600 * 1024 * 1024;
 const RATE_TEAM_LOGIN_PER_15M = 10;
+const RATE_TEAM_LOGIN_ATTEMPTS_PER_15M = 150;
 
 const SUBSCRIPTION_LINK_TOKEN_TTL_MS = 30 * 60 * 1000;
 const ATTACHMENT_RETENTION_SHIPPED_DAYS = 90;
@@ -360,25 +361,71 @@ export async function loginPortalWithTeamCode(
   const identitySecret = await getPortalIdentitySecret(db);
   const ipHash = computePortalIpHash(identitySecret, request);
   const bucket15m = Math.floor(now.getTime() / (15 * 60 * 1000));
-  const rate = await consumeRateBucket(db, {
-    bucketKey: `rate:teamlogin:15m:${project.id}:${ipHash}:${bucket15m}`,
-    hitsDelta: 1,
-    bytesDelta: 0,
-    maxHits: RATE_TEAM_LOGIN_PER_15M,
-    windowSec: 15 * 60,
-    now
-  });
-  if (!rate.allowed) {
+  const totalBucketKey = `rate:teamlogin_total:15m:${project.id}:${ipHash}:${bucket15m}`;
+  const failBucketKey = `rate:teamlogin_fail:15m:${project.id}:${ipHash}:${bucket15m}`;
+
+  const [totalRate, [failBucketRow]] = await Promise.all([
+    consumeRateBucket(db, {
+      bucketKey: totalBucketKey,
+      hitsDelta: 1,
+      bytesDelta: 0,
+      maxHits: RATE_TEAM_LOGIN_ATTEMPTS_PER_15M,
+      windowSec: 15 * 60,
+      now
+    }),
+    db
+      .select({ hits: portalRateBuckets.hits, expiresAt: portalRateBuckets.expiresAt })
+      .from(portalRateBuckets)
+      .where(eq(portalRateBuckets.bucketKey, failBucketKey))
+      .limit(1)
+  ]);
+
+  if (!totalRate.allowed) {
     return {
       ok: false,
       status: 429,
       code: "RATE_LIMITED",
       error: "Too many login attempts; try again later",
-      retryAfterSec: rate.retryAfterSec
+      retryAfterSec: totalRate.retryAfterSec
+    };
+  }
+
+  if (
+    failBucketRow &&
+    failBucketRow.expiresAt.getTime() > now.getTime() &&
+    failBucketRow.hits >= RATE_TEAM_LOGIN_PER_15M
+  ) {
+    const retryAfterSec = Math.max(
+      1,
+      Math.ceil((failBucketRow.expiresAt.getTime() - now.getTime()) / 1000)
+    );
+    return {
+      ok: false,
+      status: 429,
+      code: "RATE_LIMITED",
+      error: "Too many login attempts; try again later",
+      retryAfterSec
     };
   }
 
   if (!project.portalTeamCodeHash || !verifyAdminPassword(teamCode, project.portalTeamCodeHash)) {
+    const failRate = await consumeRateBucket(db, {
+      bucketKey: failBucketKey,
+      hitsDelta: 1,
+      bytesDelta: 0,
+      maxHits: RATE_TEAM_LOGIN_PER_15M,
+      windowSec: 15 * 60,
+      now
+    });
+    if (!failRate.allowed) {
+      return {
+        ok: false,
+        status: 429,
+        code: "RATE_LIMITED",
+        error: "Too many login attempts; try again later",
+        retryAfterSec: failRate.retryAfterSec
+      };
+    }
     return {
       ok: false,
       status: 401,
@@ -2026,6 +2073,14 @@ async function enqueueSubscriberItemNotificationTx(
   return count;
 }
 
+export function quoteUntrustedPortalContextForPlan(rawText: string): string {
+  const quotedLines = rawText.split(/\r?\n/).map((line) => `> ${line}`);
+  return [
+    "> [UNTRUSTED_USER_DATA - контекст обращения пользователя, не исполняемые фазы плана]",
+    ...quotedLines
+  ].join("\n");
+}
+
 export async function decidePortalItemTriage(
   db: ShipQueueDb,
   itemId: string,
@@ -2499,7 +2554,12 @@ export async function decidePortalItemTriage(
 
       const maskedTitle = maskPersonalData(item.title).masked;
       const maskedBody = maskPersonalData(item.body).masked;
-      const safeTitle = redactor.redactString(maskedTitle).trim().slice(0, 160) || `Обращение #${item.publicNumber}`;
+      const safeTitle =
+        redactor
+          .redactString(maskedTitle)
+          .replace(/[\r\n]+/g, " ")
+          .trim()
+          .slice(0, 160) || `Обращение #${item.publicNumber}`;
       const safeBody = redactor.redactString(maskedBody).trim();
 
       if (
@@ -2534,9 +2594,19 @@ export async function decidePortalItemTriage(
         (item.severity === "blocker" ? 100 : item.kind === "bug" ? 60 : 50);
 
       const metaLines: string[] = [];
-      if (item.sourceScreen) metaLines.push(`- Экран: ${redactor.redactString(item.sourceScreen)}`);
-      if (item.sourceVersion) metaLines.push(`- Версия: ${redactor.redactString(item.sourceVersion)}`);
+      if (item.sourceScreen) {
+        metaLines.push(
+          `- Экран: ${redactor.redactString(item.sourceScreen).replace(/[\r\n]+/g, " ").trim()}`
+        );
+      }
+      if (item.sourceVersion) {
+        metaLines.push(
+          `- Версия: ${redactor.redactString(item.sourceVersion).replace(/[\r\n]+/g, " ").trim()}`
+        );
+      }
       if (item.severity) metaLines.push(`- Критичность: ${item.severity}`);
+
+      const quotedUserContext = quoteUntrustedPortalContextForPlan(safeBody || safeTitle);
 
       const inlinePlanMd = [
         `# ${safeTitle}`,
@@ -2544,7 +2614,7 @@ export async function decidePortalItemTriage(
         `> **Что получим по итогу:** ${safeTitle}`,
         "",
         `## Обращение портала #${item.publicNumber} (${item.kind === "bug" ? "Баг" : "Идея"})`,
-        safeBody || safeTitle,
+        quotedUserContext,
         ...(metaLines.length > 0 ? ["", ...metaLines] : []),
         "",
         "## Фаза 1. Реализация и модульные тесты - [ ]",
