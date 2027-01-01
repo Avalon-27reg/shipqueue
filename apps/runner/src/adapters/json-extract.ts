@@ -113,6 +113,13 @@ export function isAuditReportCandidate(candidate: Record<string, unknown>): bool
   );
 }
 
+export function isCouncilReviewVerdictCandidate(candidate: Record<string, unknown>): boolean {
+  return (
+    (candidate.verdict === "AGREED" || candidate.verdict === "OBJECTIONS") &&
+    typeof candidate.summary === "string"
+  );
+}
+
 export function isReviewVerdictCandidate(candidate: Record<string, unknown>): boolean {
   return typeof candidate.verdict === "string";
 }

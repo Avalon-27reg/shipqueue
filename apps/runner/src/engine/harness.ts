@@ -6,9 +6,12 @@ import { fileURLToPath } from "node:url";
 import {
   auditReportSchema,
   checkSelfImproveAllowlist,
+  councilReviewVerdictSchema,
   isPremergeGreen,
   isSelfImprovePackage,
   premergeVerdictSchema,
+  type AuditFinding,
+  type AuditSize,
   type PackageRunStatus,
   type PremergeVerdict,
   type SystemIncidentCategory
@@ -24,6 +27,7 @@ import {
   extractJsonObject,
   filterAllowedAdapterEnv,
   isAuditReportCandidate,
+  isCouncilReviewVerdictCandidate,
   isPremergeVerdictCandidate,
   isReviewVerdictCandidate,
   type AgentAdapter,
@@ -31,9 +35,11 @@ import {
 } from "../adapters/index.js";
 import {
   normalizeProviderPools,
+  planAuditConfigSchema,
   readDeclarativeWorkflowContext,
   resolvePoolHostEnv,
   validateRunnerConfigModels,
+  type PlanAuditConfig,
   type ProviderPoolConfig,
   type RunnerConfig
 } from "../config.js";
@@ -197,6 +203,97 @@ export function formatBoundedDiffForPrompt(
 
   const truncated = sliceUtf8ByBytes(diffText, budgetForDiff);
   return `${fileListHeader}${truncated}\n\n[Diff truncated at ${budgetForDiff} of ${totalDiffBytes} bytes to stay below OS argv MAX_ARG_STRLEN; inspect the full changed files directly in the repository clone.]`;
+}
+
+function resolveCouncilFocusForFamily(family: string): string {
+  switch (family.trim().toLowerCase()) {
+    case "anthropic":
+      return "Purpose, simplicity, scope fidelity, and eliminating unnecessary complexity or code-for-code's-sake";
+    case "openai":
+      return "Code contracts, DB migrations, phase ordering, and verifiable completion criteria";
+    case "google":
+      return "Production risks, multi-tenant data isolation, permissions, retries, and backward compatibility";
+    case "deepseek":
+      return "Logic gaps, edge cases, algorithms, concurrency/race conditions, and hidden assumptions";
+    default:
+      return "Codebase fact verification: exact file paths, symbols, tables, migrations, and references";
+  }
+}
+
+function inferEffectivePlanSize(params: {
+  reportedSize?: AuditSize;
+  tier: "standard" | "complex";
+  scopeFiles: readonly string[];
+  planMarkdown: string;
+  sizeLMinScopeFiles: number;
+}): AuditSize {
+  if (params.reportedSize === "L") return "L";
+  if (params.scopeFiles.length >= params.sizeLMinScopeFiles) return "L";
+  const hasMigrationOrSensitive = params.scopeFiles.some((f) =>
+    /(^|\/)(auth|billing|migrations?)(\/|\.)/i.test(f)
+  );
+  if (hasMigrationOrSensitive && params.tier === "complex") return "L";
+  if (/^\*\*Размер:\*\*\s*L\b/im.test(params.planMarkdown)) return "L";
+  if (params.reportedSize === "S" || params.reportedSize === "M") {
+    return params.reportedSize;
+  }
+  return params.scopeFiles.length <= 2 ? "S" : "M";
+}
+
+function appendPlanCouncilSection(params: {
+  planMarkdown: string;
+  participants: ReadonlyArray<{ model: string; family: string; focus: string }>;
+  rounds: number;
+  agreed: boolean;
+  unresolvedObjections: readonly AuditFinding[];
+  skippedNotes: readonly string[];
+  nowIso: string;
+}): string {
+  const trimmed = params.planMarkdown.trimEnd();
+  if (/^#{2,3}\s+Консилиум\b/im.test(trimmed)) {
+    return `${trimmed}\n`;
+  }
+  const dateOnly = params.nowIso.slice(0, 10);
+  const rosterLines = params.participants.map(
+    (p) => `- \`${p.model}\` (\`${p.family}\`): ${p.focus}`
+  );
+  const outcomeLine = params.agreed
+    ? `- **Итог:** согласие достигнуто за ${params.rounds} круг(а/ов).`
+    : `- **Итог:** завершено за ${params.rounds} круг(а/ов), незакрытых замечаний: ${params.unresolvedObjections.length}.`;
+  const skippedLines =
+    params.skippedNotes.length > 0
+      ? [`- **Не проверено:** ${params.skippedNotes.join("; ")}`]
+      : [];
+  const unresolvedLines =
+    params.unresolvedObjections.length > 0
+      ? [
+          "",
+          "| Возражение | Фаза | Предложение |",
+          "|---|---|---|",
+          ...params.unresolvedObjections.map(
+            (o) =>
+              `| ${o.title.replace(/\|/g, "/")} | ${o.phase.replace(/\|/g, "/")} | ${o.proposal.replace(/\|/g, "/")} |`
+          )
+        ]
+      : [];
+
+  return [
+    trimmed,
+    "",
+    "---",
+    "",
+    "## Консилиум",
+    "",
+    `- **Дата:** ${dateOnly}`,
+    "- **Предмет:** технический план (автоматический `/plan-audit` в ShipQueue)",
+    `- **Кругов:** ${params.rounds}`,
+    outcomeLine,
+    ...skippedLines,
+    "- **Состав:**",
+    ...rosterLines,
+    ...unresolvedLines,
+    ""
+  ].join("\n");
 }
 
 async function loadBuiltinAuditPrompt(): Promise<string> {
@@ -625,6 +722,14 @@ export class HarnessRunner {
     let keepFailedWorktree = false;
 
     const existingAuditCheckpoint = claimed.checkpoints.find((c) => c.step_key === "audit");
+    let pendingAuditedPlanMd: string | null =
+      typeof existingAuditCheckpoint?.payload_json?.updated_plan_md === "string" &&
+      existingAuditCheckpoint.payload_json.updated_plan_md.trim().length > 0
+        ? existingAuditCheckpoint.payload_json.updated_plan_md
+        : null;
+    const effectivePlanAuditCfg: PlanAuditConfig = planAuditConfigSchema.parse(
+      projectCfg.plan_audit ?? this.config.routing?.plan_audit ?? {}
+    );
     let auditTrunkShaForDrift: string | null =
       typeof existingAuditCheckpoint?.payload_json?.audit_trunk_sha === "string"
         ? existingAuditCheckpoint.payload_json.audit_trunk_sha
@@ -1260,6 +1365,233 @@ export class HarnessRunner {
           const hasOwnerInput = claimed.checkpoints.some((c) => c.step_key === "owner_input");
           let resolvedAuditData: z.infer<typeof auditReportSchema> | null = null;
           let auditorCandidate: ResolvedPoolCandidate | null = null;
+          let effectivePlanSize: AuditSize = "M";
+          let councilRan = false;
+          let councilRounds = 0;
+          let councilAgreed = true;
+          const councilParticipants: Array<{ model: string; family: string; focus: string }> = [];
+          const councilSkippedNotes: string[] = [];
+          let councilUnresolvedObjections: AuditFinding[] = [];
+          let planUpdatedByAudit = false;
+
+          const runAuditCallWithFailover = async (
+            auditPrompt: string,
+            tierHint: "standard" | "complex",
+            preferredCandidate?: ResolvedPoolCandidate | null
+          ): Promise<
+            | {
+                kind: "ran";
+                report: z.infer<typeof auditReportSchema>;
+                candidate: ResolvedPoolCandidate;
+              }
+            | { kind: "outcome"; outcome: HarnessRunOutcome }
+          > => {
+            let callOut: AgentInvocationResult | null = null;
+            let chosenCandidate: ResolvedPoolCandidate | null = null;
+            const triedAuditPools = new Set<string>();
+
+            while (true) {
+              if (
+                preferredCandidate &&
+                !triedAuditPools.has(preferredCandidate.pool.id) &&
+                (this.quotaManager.getHealthMap().get(preferredCandidate.pool.id)?.status ??
+                  "healthy") === "healthy"
+              ) {
+                chosenCandidate = preferredCandidate;
+              } else {
+                const auditSel = this.router.selectForRole({
+                  role: "audit",
+                  tier: tierHint,
+                  localEligible: false,
+                  healthMap: this.quotaManager.getHealthMap(),
+                  excludePoolIds: triedAuditPools
+                });
+                if (auditSel.kind === "blocked") {
+                  return { kind: "outcome", outcome: await blockRun(auditSel.reason) };
+                }
+                if (auditSel.kind === "wait_quota") {
+                  return {
+                    kind: "outcome",
+                    outcome: await waitQuota(
+                      auditSel.reason,
+                      auditSel.earliestResumeAt,
+                      auditSel.allCloudExhausted,
+                      { waitingRole: "audit" }
+                    )
+                  };
+                }
+                chosenCandidate = auditSel.candidate;
+              }
+
+              const activeAuditor = chosenCandidate;
+              const auditor = this.resolveAdapterForPool(activeAuditor.pool);
+              const out = await runWithPoolPermit(
+                activeAuditor.pool.id,
+                () =>
+                  auditor.run({
+                    role: "audit",
+                    model: activeAuditor.model,
+                    familyOverride: activeAuditor.family,
+                    cwd: auditCloneDir,
+                    prompt: auditPrompt,
+                    readOnly: true,
+                    readOnlyConfigPath: activeAuditor.pool.read_only_config_path,
+                    signal: heartbeat.signal,
+                    agentHomeBaseDir: this.config.runner.agent_home,
+                    sandboxUser: this.config.runner.sandbox_user,
+                    extraEnv: this.getPoolEnv(activeAuditor.pool),
+                    onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
+                  }),
+                heartbeat.signal,
+                activeAuditor.pool.max_concurrency
+              );
+              heartbeat.setActivePgid(null);
+              trackTokens(out.inputTokens, out.outputTokens);
+
+              // Fail-closed: verify read-only clone was not modified
+              await assertCleanWorkingTree(auditCloneDir);
+
+              if (out.exitCode !== 0) {
+                const combinedErr = `${out.stderr}\n${out.stdout}`;
+                const quotaErr = classifyQuotaError(combinedErr, out.exitCode);
+                if (quotaErr.kind === "rate_limit" || quotaErr.kind === "exhausted") {
+                  if (quotaErr.kind === "exhausted") {
+                    await this.quotaManager.markExhausted(activeAuditor.pool, combinedErr);
+                  } else {
+                    await this.quotaManager.markRateLimited(
+                      activeAuditor.pool,
+                      quotaErr,
+                      combinedErr
+                    );
+                  }
+                  triedAuditPools.add(activeAuditor.pool.id);
+                  continue;
+                }
+
+                if (isProviderUnavailableError(combinedErr)) {
+                  await this.quotaManager.markTransientUnavailable(
+                    activeAuditor.pool,
+                    combinedErr,
+                    180
+                  );
+                  triedAuditPools.add(activeAuditor.pool.id);
+                  const afterCooldownSel = this.router.selectForRole({
+                    role: "audit",
+                    tier: tierHint,
+                    localEligible: false,
+                    healthMap: this.quotaManager.getHealthMap(),
+                    excludePoolIds: triedAuditPools
+                  });
+                  if (afterCooldownSel.kind !== "blocked") {
+                    continue;
+                  }
+                }
+
+                const nextAuditExclude = new Set<string>([
+                  ...triedAuditPools,
+                  activeAuditor.pool.id
+                ]);
+                const nextAuditSel = this.router.selectForRole({
+                  role: "audit",
+                  tier: tierHint,
+                  localEligible: false,
+                  healthMap: this.quotaManager.getHealthMap(),
+                  excludePoolIds: nextAuditExclude
+                });
+                if (nextAuditSel.kind === "selected") {
+                  triedAuditPools.add(activeAuditor.pool.id);
+                  continue;
+                }
+              }
+              if (out.exitCode === 0) {
+                await this.quotaManager.markHealthyOnSuccess(activeAuditor.pool);
+              }
+              callOut = out;
+              break;
+            }
+
+            if (!callOut || callOut.exitCode !== 0 || !chosenCandidate) {
+              const auditErrDetail = callOut
+                ? this.redactor.redactString(
+                    formatCommandFailureOutput(`${callOut.stderr}\n${callOut.stdout}`, 600)
+                  )
+                : "";
+              return {
+                kind: "outcome",
+                outcome: await blockRun(
+                  `AUDIT_FAILED: exit=${callOut?.exitCode}${auditErrDetail ? ` (${auditErrDetail})` : ""}`
+                )
+              };
+            }
+
+            let extractedAudit: unknown;
+            try {
+              extractedAudit = extractJsonObject(callOut.stdout, isAuditReportCandidate);
+            } catch (parseErr) {
+              const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+              await reportSelfImproveIncident(
+                "adapter_parse",
+                `adapter_parse:audit:${computeErrorSignature("audit_parse", callOut.exitCode, parseMsg)}`,
+                {
+                  stage: "AUDITING",
+                  adapter: chosenCandidate.pool.adapter,
+                  error: parseMsg,
+                  stdout_sample: callOut.stdout.slice(0, 1000)
+                }
+              );
+              return {
+                kind: "outcome",
+                outcome: await blockRun(`AUDIT_PARSE_FAILED: ${parseMsg}`)
+              };
+            }
+
+            const parsedReport = auditReportSchema.safeParse(extractedAudit);
+            if (!parsedReport.success) {
+              return {
+                kind: "outcome",
+                outcome: await blockRun(
+                  `AUDIT_SCHEMA_INVALID: ${parsedReport.error.issues.map((i) => i.message).join("; ")}`
+                )
+              };
+            }
+
+            return {
+              kind: "ran",
+              report: parsedReport.data,
+              candidate: chosenCandidate
+            };
+          };
+
+          const validateCandidatePlanUpdate = async (
+            candidatePlanMd: string | undefined,
+            baselinePlanMd: string
+          ): Promise<string | null> => {
+            if (
+              !effectivePlanAuditCfg.apply_plan_updates ||
+              isSelfImprove ||
+              inlinePlanMd !== null ||
+              typeof candidatePlanMd !== "string"
+            ) {
+              return null;
+            }
+            const trimmedCandidate = this.redactor.redactString(candidatePlanMd).trim();
+            if (!trimmedCandidate || trimmedCandidate === baselinePlanMd.trim()) {
+              return null;
+            }
+            const openBefore = parseOpenPhases(baselinePlanMd).length;
+            const openAfter = parseOpenPhases(trimmedCandidate).length;
+            if (openBefore > 0 && openAfter === 0) {
+              await this.emitEvent(
+                claimed,
+                "audit.plan_update.rejected",
+                "Rejected auditor updated_plan_md because it left 0 open [ ] phases",
+                "warn",
+                { open_phases_before: openBefore, open_phases_after: openAfter }
+              );
+              return null;
+            }
+            return `${trimmedCandidate}\n`;
+          };
 
           if (reAuditHint && !hasOwnerInput && reAuditHint.payload_json) {
             const hintPayload = reAuditHint.payload_json;
@@ -1361,152 +1693,343 @@ export class HarnessRunner {
               .filter(Boolean)
               .join("\n");
 
-            let auditOut: AgentInvocationResult | null = null;
-            const triedAuditPools = new Set<string>();
-            while (true) {
-              const auditSel = this.router.selectForRole({
-                role: "audit",
-                tier: currentTier,
-                localEligible: false,
-                healthMap: this.quotaManager.getHealthMap(),
-                excludePoolIds: triedAuditPools
-              });
-              if (auditSel.kind === "blocked") {
-                return await blockRun(auditSel.reason);
-              }
-              if (auditSel.kind === "wait_quota") {
-                return await waitQuota(
-                  auditSel.reason,
-                  auditSel.earliestResumeAt,
-                  auditSel.allCloudExhausted,
-                  { waitingRole: "audit" }
-                );
-              }
-              auditorCandidate = auditSel.candidate;
-              const auditor = this.resolveAdapterForPool(auditorCandidate.pool);
-              const activeAuditor = auditorCandidate;
-              const out = await runWithPoolPermit(
-                activeAuditor.pool.id,
-                () =>
-                  auditor.run({
-                    role: "audit",
-                    model: activeAuditor.model,
-                    familyOverride: activeAuditor.family,
-                    cwd: auditCloneDir,
-                    prompt,
-                    readOnly: true,
-                    readOnlyConfigPath: activeAuditor.pool.read_only_config_path,
-                    signal: heartbeat.signal,
-                    agentHomeBaseDir: this.config.runner.agent_home,
-                    sandboxUser: this.config.runner.sandbox_user,
-                    extraEnv: this.getPoolEnv(activeAuditor.pool),
-                    onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
-                  }),
-                heartbeat.signal,
-                activeAuditor.pool.max_concurrency
-              );
-              heartbeat.setActivePgid(null);
-              trackTokens(out.inputTokens, out.outputTokens);
+            const initialAudit = await runAuditCallWithFailover(prompt, currentTier);
+            if (initialAudit.kind === "outcome") {
+              return initialAudit.outcome;
+            }
+            resolvedAuditData = initialAudit.report;
+            auditorCandidate = initialAudit.candidate;
 
-              // Fail-closed: verify read-only clone was not modified
-              await assertCleanWorkingTree(auditCloneDir);
+            let workingPlanText = planTextForAudit;
+            const validatedInitialPlan = await validateCandidatePlanUpdate(
+              resolvedAuditData.updated_plan_md,
+              workingPlanText
+            );
+            if (validatedInitialPlan !== null) {
+              workingPlanText = this.redactor.redactString(validatedInitialPlan);
+              pendingAuditedPlanMd = validatedInitialPlan;
+              planUpdatedByAudit = true;
+            }
 
-              if (out.exitCode !== 0) {
-                const combinedErr = `${out.stderr}\n${out.stdout}`;
-                const quotaErr = classifyQuotaError(combinedErr, out.exitCode);
-                if (quotaErr.kind === "rate_limit" || quotaErr.kind === "exhausted") {
-                  if (quotaErr.kind === "exhausted") {
-                    await this.quotaManager.markExhausted(auditorCandidate.pool, combinedErr);
-                  } else {
-                    await this.quotaManager.markRateLimited(
-                      auditorCandidate.pool,
-                      quotaErr,
-                      combinedErr
-                    );
-                  }
-                  continue;
+            effectivePlanSize = inferEffectivePlanSize({
+              reportedSize: resolvedAuditData.size,
+              tier: resolvedAuditData.tier,
+              scopeFiles: resolvedAuditData.scope_files,
+              planMarkdown: workingPlanText,
+              sizeLMinScopeFiles: effectivePlanAuditCfg.size_l_min_scope_files
+            });
+
+            const shouldRunCouncil =
+              effectivePlanAuditCfg.mode === "full" &&
+              !isSelfImprove &&
+              resolvedAuditData.status === "ready" &&
+              (effectivePlanAuditCfg.council_policy === "always" ||
+                (effectivePlanAuditCfg.council_policy === "size_l" && effectivePlanSize === "L"));
+
+            if (shouldRunCouncil && auditorCandidate) {
+              const judgeFamily = auditorCandidate.family;
+              const seenParticipants = new Map<
+                string,
+                { model: string; family: string; focus: string }
+              >();
+              const maxRounds = effectivePlanAuditCfg.max_council_rounds;
+
+              for (let round = 1; round <= maxRounds; round += 1) {
+                const budgetHitCouncil = isBudgetExceeded();
+                if (budgetHitCouncil) {
+                  return await pauseBudget(budgetHitCouncil);
                 }
-
-                if (isProviderUnavailableError(combinedErr)) {
-                  await this.quotaManager.markTransientUnavailable(
-                    auditorCandidate.pool,
-                    combinedErr,
-                    180
-                  );
-                  const afterCooldownSel = this.router.selectForRole({
-                    role: "audit",
-                    tier: currentTier,
-                    localEligible: false,
-                    healthMap: this.quotaManager.getHealthMap(),
-                    excludePoolIds: triedAuditPools
-                  });
-                  if (afterCooldownSel.kind !== "blocked") {
-                    continue;
-                  }
-                }
-
-                const nextAuditExclude = new Set<string>([
-                  ...triedAuditPools,
-                  auditorCandidate.pool.id
-                ]);
-                const nextAuditSel = this.router.selectForRole({
-                  role: "audit",
-                  tier: currentTier,
-                  localEligible: false,
+                const councilSel = this.router.selectReviewers({
+                  role: "review",
+                  executorFamilies: [judgeFamily],
                   healthMap: this.quotaManager.getHealthMap(),
-                  excludePoolIds: nextAuditExclude
+                  preferredFamilies: effectivePlanAuditCfg.preferred_council_families,
+                  minIndependentFamilies: 1
                 });
-                if (nextAuditSel.kind === "selected") {
-                  triedAuditPools.add(auditorCandidate.pool.id);
-                  continue;
-                }
-              }
-              if (out.exitCode === 0) {
-                await this.quotaManager.markHealthyOnSuccess(auditorCandidate.pool);
-              }
-              auditOut = out;
-              break;
-            }
 
-            if (!auditOut || auditOut.exitCode !== 0) {
-              const auditErrDetail = auditOut
-                ? this.redactor.redactString(
-                    formatCommandFailureOutput(
-                      `${auditOut.stderr}\n${auditOut.stdout}`,
-                      600
+                if (councilSel.kind !== "selected") {
+                  councilSkippedNotes.push(`round ${round}: ${councilSel.reason}`);
+                  break;
+                }
+                if (councilSel.candidates.length === 0) {
+                  councilSkippedNotes.push(`round ${round}: 0 council candidates selected`);
+                  break;
+                }
+
+                councilRan = true;
+                councilRounds = round;
+
+                const councilCloneDirs: string[] = [];
+                const roundObjections: Array<{
+                  model: string;
+                  family: string;
+                  finding: AuditFinding;
+                }> = [];
+
+                try {
+                  for (const cand of councilSel.candidates) {
+                    const cDir = await fs.mkdtemp(
+                      path.join(os.tmpdir(), `sq-plan-council-${cand.pool.id}-`)
+                    );
+                    councilCloneDirs.push(cDir);
+                    await createReadOnlyClone(auditCloneDir, cDir);
+                  }
+
+                  const councilAbort = new AbortController();
+                  const combinedCouncilSignal = AbortSignal.any([
+                    heartbeat.signal,
+                    councilAbort.signal
+                  ]);
+                  const roundWaitMs: number[] = [];
+
+                  const councilSettled = await Promise.allSettled(
+                    councilSel.candidates.map(async (cand, idx) => {
+                      const cloneDir = councilCloneDirs[idx]!;
+                      const focus = resolveCouncilFocusForFamily(cand.family);
+                      const councilPrompt = [
+                        "# PLAN_COUNCIL_REVIEW (Multi-Model Plan Audit Council)",
+                        "You are an independent council reviewer from a distinct model family.",
+                        "IMPORTANT SANDBOX NOTE: Shell/terminal command execution is strictly disabled in this read-only review sandbox and attempting a shell command will abort your turn. Use ONLY built-in read-only file/search tools (Read/Glob/Grep).",
+                        `Your primary focus (while still reporting any critical defect outside it): ${focus}.`,
+                        `Relevant discovered scope paths (start reading here): ${resolvedAuditData!.scope_files.slice(0, 40).join(", ")}`,
+                        workflowContext
+                          ? `Repository context:\n${this.redactor.redactString(workflowContext)}`
+                          : "",
+                        ownerDecisionsContext,
+                        `Target Plan (${claimed.package.plan_path}, Round ${round}/${maxRounds}):\n${workingPlanText}`,
+                        "Verify against actual repository files: (1) purpose & scope fidelity; (2) codebase facts (files, symbols, tables, free migration numbers); (3) phase order & dependencies; (4) multi-tenant safety, permissions, idempotency, backward compatibility; (5) verifiable phase completion criteria; (6) no unnecessary complexity.",
+                        "Only report concrete, evidence-backed objections with a specific failure scenario and exact fix proposal (no style nitpicks).",
+                        'Respond with STRICT JSON ONLY matching this exact schema (no extra keys): {"verdict":"AGREED"|"OBJECTIONS","summary":"...","objections":[{"phase":"...","title":"...","problem":"...","proposal":"...","severity":"critical"|"recommended"|"minor","verification_step":"..."}]}'
+                      ]
+                        .filter(Boolean)
+                        .join("\n\n");
+
+                      const adapter = this.resolveAdapterForPool(cand.pool);
+                      const waitStart = Date.now();
+                      const release = await this.poolSemaphore.acquire(
+                        cand.pool.id,
+                        combinedCouncilSignal,
+                        cand.pool.max_concurrency
+                      );
+                      roundWaitMs.push(Math.max(0, Date.now() - waitStart));
+                      try {
+                        const out = await adapter.run({
+                          role: "review",
+                          model: cand.model,
+                          familyOverride: cand.family,
+                          cwd: cloneDir,
+                          prompt: councilPrompt,
+                          readOnly: true,
+                          readOnlyConfigPath: cand.pool.read_only_config_path,
+                          signal: combinedCouncilSignal,
+                          agentHomeBaseDir: this.config.runner.agent_home,
+                          sandboxUser: this.config.runner.sandbox_user,
+                          extraEnv: this.getPoolEnv(cand.pool),
+                          onSpawn: (pgid) => heartbeat.setActivePgid(pgid)
+                        });
+                        await assertCleanWorkingTree(cloneDir);
+                        return { cand, focus, out };
+                      } finally {
+                        release();
+                      }
+                    })
+                  );
+                  if (roundWaitMs.length > 0) {
+                    totalSemaphoreWaitMs += Math.min(...roundWaitMs);
+                  }
+                  heartbeat.setActivePgid(null);
+
+                  for (const item of councilSettled) {
+                    if (item.status === "rejected") {
+                      if (
+                        heartbeat.signal.aborted &&
+                        item.reason instanceof SandboxAbortedError
+                      ) {
+                        throw item.reason;
+                      }
+                      councilSkippedNotes.push(
+                        `member error: ${item.reason instanceof Error ? item.reason.message : String(item.reason)}`
+                      );
+                      continue;
+                    }
+                    const { cand, focus, out } = item.value;
+                    trackTokens(out.inputTokens, out.outputTokens);
+                    if (out.exitCode !== 0) {
+                      const combinedErr = `${out.stderr}\n${out.stdout}`;
+                      const quotaErr = classifyQuotaError(combinedErr, out.exitCode);
+                      if (quotaErr.kind === "exhausted") {
+                        await this.quotaManager.markExhausted(cand.pool, combinedErr);
+                      } else if (quotaErr.kind === "rate_limit") {
+                        await this.quotaManager.markRateLimited(cand.pool, quotaErr, combinedErr);
+                      } else if (
+                        cand.pool.local_fallback ||
+                        isProviderUnavailableError(combinedErr)
+                      ) {
+                        await this.quotaManager.markTransientUnavailable(
+                          cand.pool,
+                          combinedErr,
+                          cand.pool.local_fallback ? 120 : 180
+                        );
+                      }
+                      councilSkippedNotes.push(
+                        `${cand.family} (${cand.model}): НЕ ПРОВЕРЕНО (exit=${String(out.exitCode)})`
+                      );
+                      continue;
+                    }
+
+                    await this.quotaManager.markHealthyOnSuccess(cand.pool);
+                    seenParticipants.set(cand.family, {
+                      model: cand.model,
+                      family: cand.family,
+                      focus
+                    });
+
+                    try {
+                      const rawObj = extractJsonObject(
+                        out.stdout,
+                        isCouncilReviewVerdictCandidate
+                      );
+                      const parsedCouncil = councilReviewVerdictSchema.safeParse(rawObj);
+                      if (!parsedCouncil.success) {
+                        councilSkippedNotes.push(
+                          `${cand.family} (${cand.model}): invalid council JSON schema`
+                        );
+                        continue;
+                      }
+                      if (
+                        parsedCouncil.data.verdict === "OBJECTIONS" &&
+                        parsedCouncil.data.objections.length > 0
+                      ) {
+                        for (const obj of parsedCouncil.data.objections) {
+                          roundObjections.push({
+                            model: cand.model,
+                            family: cand.family,
+                            finding: obj
+                          });
+                        }
+                      }
+                    } catch {
+                      councilSkippedNotes.push(
+                        `${cand.family} (${cand.model}): unparseable council JSON`
+                      );
+                    }
+                  }
+                } finally {
+                  await Promise.all(
+                    councilCloneDirs.map((d) =>
+                      fs.rm(d, { recursive: true, force: true }).catch(() => undefined)
                     )
-                  )
-                : "";
-              return await blockRun(
-                `AUDIT_FAILED: exit=${auditOut?.exitCode}${auditErrDetail ? ` (${auditErrDetail})` : ""}`
-              );
-            }
+                  );
+                }
 
-            let extractedAudit: unknown;
-            try {
-              extractedAudit = extractJsonObject(auditOut.stdout, isAuditReportCandidate);
-            } catch (parseErr) {
-              const parseMsg = parseErr instanceof Error ? parseErr.message : String(parseErr);
-              await reportSelfImproveIncident(
-                "adapter_parse",
-                `adapter_parse:audit:${computeErrorSignature("audit_parse", auditOut.exitCode, parseMsg)}`,
+                if (roundObjections.length === 0) {
+                  councilAgreed = true;
+                  councilUnresolvedObjections = [];
+                  break;
+                }
+
+                councilAgreed = false;
+                councilUnresolvedObjections = roundObjections.map((r) => r.finding);
+
+                // Judge adversarially adjudicates council objections against live repository facts
+                const judgePrompt = [
+                  auditPromptTemplate,
+                  "## COUNCIL OBJECTIONS TO ADJUDICATE (Adversarial Verification)",
+                  "Independent council models raised the following objections against the target plan.",
+                  "Verify EVERY objection directly against the live repository files (Read/Glob/Grep):",
+                  "1. Is the cited code fact true? (Discard hallucinations.)",
+                  "2. Does the proposed fix preserve accepted scope and project constraints?",
+                  "3. Is it a genuine correctness/safety/readiness improvement rather than subjective style bloat?",
+                  "Incorporate all verified fixes into `updated_plan_md` (returning the complete updated Markdown of the plan) and update `scope_files`, `tier`, `findings`, `status`, and `open_questions` accordingly.",
+                  JSON.stringify(roundObjections, null, 2),
+                  workflowContext
+                    ? `\n## Repository Context (.shipqueue/WORKFLOW.md)\n${this.redactor.redactString(workflowContext)}`
+                    : "",
+                  ownerDecisionsContext ? `\n${ownerDecisionsContext}` : "",
+                  `\n## Current Plan (${claimed.package.plan_path})\n${workingPlanText}`
+                ]
+                  .filter(Boolean)
+                  .join("\n\n");
+
+                const judged = await runAuditCallWithFailover(
+                  judgePrompt,
+                  "complex",
+                  auditorCandidate
+                );
+                if (judged.kind === "outcome") {
+                  return judged.outcome;
+                }
+                resolvedAuditData = judged.report;
+                auditorCandidate = judged.candidate;
+
+                const validatedJudgedPlan = await validateCandidatePlanUpdate(
+                  resolvedAuditData.updated_plan_md,
+                  workingPlanText
+                );
+                if (validatedJudgedPlan !== null) {
+                  workingPlanText = this.redactor.redactString(validatedJudgedPlan);
+                  pendingAuditedPlanMd = validatedJudgedPlan;
+                  planUpdatedByAudit = true;
+                }
+
+                if (resolvedAuditData.status !== "ready") {
+                  break;
+                }
+              }
+
+              councilParticipants.push(...seenParticipants.values());
+
+              if (
+                councilRan &&
+                councilParticipants.length > 0 &&
+                resolvedAuditData.status === "ready" &&
+                effectivePlanAuditCfg.apply_plan_updates &&
+                !isSelfImprove &&
+                inlinePlanMd === null
+              ) {
+                const baseForCouncilSection = pendingAuditedPlanMd ?? planTextForAudit;
+                pendingAuditedPlanMd = appendPlanCouncilSection({
+                  planMarkdown: baseForCouncilSection,
+                  participants: councilParticipants,
+                  rounds: councilRounds,
+                  agreed: councilAgreed,
+                  unresolvedObjections: councilAgreed ? [] : councilUnresolvedObjections,
+                  skippedNotes: councilSkippedNotes,
+                  nowIso: new Date().toISOString()
+                });
+                planUpdatedByAudit = true;
+              }
+
+              await this.emitEvent(
+                claimed,
+                "audit.council.completed",
+                `Plan council completed in ${councilRounds} round(s) across ${councilParticipants.length} independent family(ies) (agreed=${String(councilAgreed)})`,
+                "info",
                 {
-                  stage: "AUDITING",
-                  adapter: auditorCandidate?.pool.adapter ?? "unknown",
-                  error: parseMsg,
-                  stdout_sample: auditOut.stdout.slice(0, 1000)
+                  size: effectivePlanSize,
+                  rounds: councilRounds,
+                  agreed: councilAgreed,
+                  participants: councilParticipants,
+                  skipped_notes: councilSkippedNotes,
+                  plan_updated: planUpdatedByAudit
                 }
               );
-              return await blockRun(`AUDIT_PARSE_FAILED: ${parseMsg}`);
             }
 
-            const parsedReport = auditReportSchema.safeParse(extractedAudit);
-            if (!parsedReport.success) {
-              return await blockRun(
-                `AUDIT_SCHEMA_INVALID: ${parsedReport.error.issues.map((i) => i.message).join("; ")}`
-              );
+            if (
+              planUpdatedByAudit &&
+              inlinePlanMd === null &&
+              !resolvedAuditData.scope_files.some(
+                (f) =>
+                  normalizeRelPath(f).normalized ===
+                  normalizeRelPath(claimed.package.plan_path).normalized
+              )
+            ) {
+              resolvedAuditData = {
+                ...resolvedAuditData,
+                scope_files: [...resolvedAuditData.scope_files, claimed.package.plan_path]
+              };
             }
-            resolvedAuditData = parsedReport.data;
           }
 
           if (resolvedAuditData.status === "needs_owner_input") {
@@ -1550,13 +2073,28 @@ export class HarnessRunner {
             localEligible = false;
           }
 
-          const auditCheckpointPayload = {
+          const auditCheckpointPayload: Record<string, unknown> = {
             plan_sha256: planSha256,
             audit_code_sha: auditCodeSha,
             audit_trunk_sha: auditTrunkSha,
             scope_files: resolvedAuditData.scope_files,
             tier: currentTier,
-            local_eligible: localEligible
+            local_eligible: localEligible,
+            plan_audit_mode: effectivePlanAuditCfg.mode,
+            size: effectivePlanSize,
+            relevance: resolvedAuditData.relevance ?? "not_started",
+            findings_count: resolvedAuditData.findings?.length ?? 0,
+            council_ran: councilRan,
+            council_rounds: councilRounds,
+            council_agreed: councilRan ? councilAgreed : null,
+            council_families: councilParticipants.map((p) => p.family),
+            plan_updated: planUpdatedByAudit,
+            ...(resolvedAuditData.audit_summary
+              ? { audit_summary: resolvedAuditData.audit_summary }
+              : {}),
+            ...(pendingAuditedPlanMd && Buffer.byteLength(pendingAuditedPlanMd, "utf8") <= 256 * 1024
+              ? { updated_plan_md: pendingAuditedPlanMd }
+              : {})
           };
 
           try {
@@ -1665,6 +2203,36 @@ export class HarnessRunner {
       }
       if (claimed.run.head_commit_sha !== null) {
         headCommitSha = await getHeadSha(worktreePath);
+      } else if (
+        pendingAuditedPlanMd &&
+        inlinePlanMd === null &&
+        !isSelfImprove &&
+        currentStatus === "EXECUTING" &&
+        claimed.run.revision_no === 0 &&
+        effectivePlanAuditCfg.apply_plan_updates
+      ) {
+        const planNorm = normalizeRelPath(claimed.package.plan_path).normalized;
+        const planTouchesProtected =
+          planNorm.length > 0 &&
+          matchProtectedPaths([planNorm], projectCfg.protected_paths).length > 0;
+        if (!planTouchesProtected) {
+          await writeSafeRepoFile(worktreePath, claimed.package.plan_path, pendingAuditedPlanMd);
+          if (await hasUncommittedChanges(worktreePath)) {
+            headCommitSha = await commitAll(
+              worktreePath,
+              `docs(plan): apply plan-audit refinements for ${claimed.package.key}`
+            );
+            await this.apiClient.transition({
+              run_id: claimed.run.id,
+              to_status: "EXECUTING",
+              head_commit_sha: headCommitSha,
+              base_trunk_sha: baseTrunkSha,
+              scope_files_json: auditScopeFiles.length > 0 ? auditScopeFiles : undefined,
+              tier: currentTier,
+              local_eligible: localEligible
+            });
+          }
+        }
       }
 
       const setupCmds = projectCfg.worktree_setup_cmds ?? [];

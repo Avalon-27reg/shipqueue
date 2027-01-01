@@ -115,13 +115,29 @@ export const providerPoolSchema = z
     }
   });
 
+export const planAuditModeSchema = z.enum(["basic", "full"]);
+
+export const planAuditCouncilPolicySchema = z.enum(["off", "size_l", "always"]);
+
+export const planAuditConfigSchema = z
+  .object({
+    mode: planAuditModeSchema.default("basic"),
+    council_policy: planAuditCouncilPolicySchema.default("size_l"),
+    max_council_rounds: z.number().int().min(1).max(3).default(2),
+    preferred_council_families: z.number().int().min(1).max(4).default(2),
+    size_l_min_scope_files: z.number().int().min(2).max(100).default(10),
+    apply_plan_updates: z.boolean().default(true)
+  })
+  .strict();
+
 export const routingConfigSchema = z
   .object({
     preferred_review_families: z.number().int().min(1).max(4).default(2),
     min_independent_review_families: z.number().int().min(1).max(4).default(1),
     max_quota_wait_minutes: z.number().positive().default(480),
     escalation_after_failures: z.number().int().min(1).default(2),
-    local_first_for_standard: z.boolean().default(false)
+    local_first_for_standard: z.boolean().default(false),
+    plan_audit: planAuditConfigSchema.optional()
   })
   .strict();
 
@@ -190,6 +206,7 @@ export const projectConfigSchema = z
     shared_merge_files: z.array(z.string().trim().min(1)).default([]),
     shared_merge_regenerate_cmds: z.array(z.string().trim().min(1)).default([]),
     auto_resolve_conflicts: z.boolean().optional(),
+    plan_audit: planAuditConfigSchema.optional(),
     trusted_scripts: trustedScriptsSchema.optional()
   })
   .strict();
@@ -278,6 +295,9 @@ export type ModelRoleConfig = z.infer<typeof modelRoleConfigSchema>;
 export type ModelsConfig = z.infer<typeof modelsConfigSchema>;
 export type ProviderPoolRole = z.infer<typeof providerPoolRoleSchema>;
 export type ProviderPoolConfig = z.infer<typeof providerPoolSchema>;
+export type PlanAuditMode = z.infer<typeof planAuditModeSchema>;
+export type PlanAuditCouncilPolicy = z.infer<typeof planAuditCouncilPolicySchema>;
+export type PlanAuditConfig = z.infer<typeof planAuditConfigSchema>;
 export type RoutingConfig = z.infer<typeof routingConfigSchema>;
 export type SelfImproveConfig = z.infer<typeof selfImproveConfigSchema>;
 export type BudgetCapConfig = z.infer<typeof budgetCapSchema>;

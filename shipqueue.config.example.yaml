@@ -112,6 +112,15 @@ routing:
   min_independent_review_families: 1
   max_quota_wait_minutes: 480
   escalation_after_failures: 2
+  # Optional full /plan-audit pipeline in STAGE 1: AUDITING (relevance gate, Realist
+  # codebase/migration check, readiness checklist, and multi-model council for size-L plans):
+  plan_audit:
+    mode: "full"
+    council_policy: "size_l"
+    max_council_rounds: 2
+    preferred_council_families: 2
+    size_l_min_scope_files: 10
+    apply_plan_updates: true
 
 # Self-Improve contour is disabled and requires manual approval by default.
 self_improve:
