@@ -48,7 +48,8 @@ import {
 import {
   applyPiiMaskToDraft,
   mergePortalDraftWithSaved,
-  PortalSubmitModal
+  PortalSubmitModal,
+  resolvePortalSubmitHttpError
 } from "../app/p/[slug]/portal-submit-modal";
 import { PortalTeamGate } from "../app/p/[slug]/portal-team-gate";
 import { AdminDashboardClient } from "../app/admin/admin-dashboard-client";
@@ -789,5 +790,61 @@ describe("Phase 3 UI: /p/[slug] portal and /admin triage tab", () => {
     expect(phase7Html).toContain("Колонка: Сейчас в работе");
     expect(phase7Html).toContain("Колонка: Сделано");
     expect(phase7Html).not.toContain('aria-label="Выбрать оригинал для дубликата"');
+  });
+
+  it("11. Phase 8 UI: distinguishes 429 PORTAL_ATTACHMENT_QUOTA_EXCEEDED from 429 RATE_LIMITED and renders 1-click attachment reset in PortalSubmitModal", () => {
+    expect(
+      resolvePortalSubmitHttpError(429, { code: "PORTAL_ATTACHMENT_QUOTA_EXCEEDED" })
+    ).toEqual({
+      message:
+        "Хранилище скриншотов на портале заполнено. Удалите вложения и отправьте текст обращения без скриншотов.",
+      isAttachmentQuotaExceeded: true
+    });
+    expect(resolvePortalSubmitHttpError(429, { code: "RATE_LIMITED" })).toEqual({
+      message: "Слишком много отправок подряд. Попробуйте чуть позже.",
+      isAttachmentQuotaExceeded: false
+    });
+
+    const quotaModalHtml = renderToStaticMarkup(
+      React.createElement(PortalSubmitModal, {
+        slug: "acme-crm",
+        isOpen: true,
+        initialType: "bug",
+        initialTitle: "Баг со скриншотом",
+        initialBody: "Хранилище заполнено",
+        initialErrorResponse: {
+          status: 429,
+          code: "PORTAL_ATTACHMENT_QUOTA_EXCEEDED"
+        },
+        onClose: () => undefined,
+        onSubmitted: () => undefined
+      })
+    );
+
+    expect(quotaModalHtml).toContain(
+      "Хранилище скриншотов на портале заполнено. Удалите вложения и отправьте текст обращения без скриншотов."
+    );
+    expect(quotaModalHtml).toContain('data-clear-attachments-quota="true"');
+    expect(quotaModalHtml).not.toContain("Слишком много отправок подряд. Попробуйте чуть позже.");
+
+    const rateLimitModalHtml = renderToStaticMarkup(
+      React.createElement(PortalSubmitModal, {
+        slug: "acme-crm",
+        isOpen: true,
+        initialType: "idea",
+        initialTitle: "Частая отправка",
+        initialBody: "Проверка обычного лимита",
+        initialErrorResponse: {
+          status: 429,
+          code: "RATE_LIMITED"
+        },
+        onClose: () => undefined,
+        onSubmitted: () => undefined
+      })
+    );
+
+    expect(rateLimitModalHtml).toContain("Слишком много отправок подряд. Попробуйте чуть позже.");
+    expect(rateLimitModalHtml).not.toContain("Хранилище скриншотов на портале заполнено.");
+    expect(rateLimitModalHtml).not.toContain('data-clear-attachments-quota="true"');
   });
 });

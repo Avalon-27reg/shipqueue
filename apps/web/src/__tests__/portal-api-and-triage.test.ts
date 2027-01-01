@@ -34,6 +34,7 @@ import {
 import { POST as adminPackageCancelPost } from "../app/api/admin/packages/[id]/cancel/route";
 import { POST as adminPackageManualStatusPost } from "../app/api/admin/packages/[id]/manual-status/route";
 import { PATCH as adminPackagePublicCardPatch } from "../app/api/admin/packages/[id]/public-card/route";
+import { POST as adminPackagesMovePost } from "../app/api/admin/packages/move/route";
 import { GET as adminPortalItemsGet } from "../app/api/admin/portal/items/route";
 import { POST as adminPortalItemDecidePost } from "../app/api/admin/portal/items/[id]/decide/route";
 import { POST as adminPortalNotificationRetryPost } from "../app/api/admin/portal/notifications/[id]/retry/route";
@@ -61,6 +62,7 @@ import { POST as runnerPortalSubUnlinkPost } from "../app/api/runner/portal/subs
 import { POST as runnerPortalNotifClaimPost } from "../app/api/runner/portal/notifications/claim/route";
 import { POST as runnerPortalNotifReportPost } from "../app/api/runner/portal/notifications/[id]/report/route";
 import { hashAdminPassword, resetAdminLoginRateLimiter } from "../lib/admin-auth";
+import { getPortalCookieSecret, verifyPortalCookieToken } from "../lib/portal-auth";
 
 const TEST_DATABASE_URL = getTestDatabaseUrl();
 const CLI_TOKEN = `portal-test-cli-${crypto.randomBytes(8).toString("hex")}`;
@@ -2273,5 +2275,378 @@ describe("Wave 2 Phase 2: Portal API, Persistent Limits, 1GB Budget, Triage & Se
       );
       expect(empPost.status).toBe(201);
     }
+  });
+
+  it("12. Phase 8 Convergence R2: sq_team_uid domain separation, instant team_code session revocation via code_fp while keeping browser actor_uid on re-login, stable admin:owner bypass identity across admin re-logins, and universal open-phase enforcement across all QUEUED transitions and manual->runner non-terminal packages", async () => {
+    const slug = `p8-conv-${Date.now()}`;
+    const proj = await createProjectViaAdmin({
+      slug,
+      name: "Phase 8 Convergence App",
+      queue_mode: "manual",
+      portal_access_mode: "team_bridge"
+    });
+
+    const setCode1 = await adminProjectPortalPatch(
+      makeReq("PATCH", `/api/admin/projects/${proj.id}/portal`, {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: { team_code: "team-secret-v1" }
+      }),
+      { params: Promise.resolve({ id: proj.id }) }
+    );
+    expect(setCode1.status).toBe(200);
+
+    // 1a. Domain separation: sq_team_uid_<slug> token MUST be rejected if forged into sq_team_<slug>
+    const loginV1 = await portalTeamLoginPost(
+      makeReq("POST", `/api/portal/${slug}/team-login`, {
+        origin: "http://127.0.0.1:3200",
+        portalHeader: true,
+        ip: "198.51.100.201",
+        body: { team_code: "team-secret-v1" }
+      }),
+      { params: Promise.resolve({ slug }) }
+    );
+    expect(loginV1.status).toBe(200);
+    const { cookiePair: sessionCookieV1 } = extractCookieValue(loginV1, `sq_team_${slug}`);
+    const { cookiePair: uidCookieV1 } = extractCookieValue(loginV1, `sq_team_uid_${slug}`);
+    const rawUidToken = uidCookieV1.slice(`sq_team_uid_${slug}=`.length);
+    const rawSessionToken = sessionCookieV1.slice(`sq_team_${slug}=`.length);
+
+    const cookieSecret = await getPortalCookieSecret(db);
+    expect(verifyPortalCookieToken(rawUidToken, cookieSecret, slug)).toBeNull();
+
+    const forgedSessionRoadmap = await portalRoadmapGet(
+      makeReq("GET", `/api/portal/${slug}/roadmap`, {
+        cookie: `sq_team_${slug}=${rawUidToken}`
+      }),
+      { params: Promise.resolve({ slug }) }
+    );
+    expect(forgedSessionRoadmap.status).toBe(401);
+
+    const forgedSessionItems = await portalItemsGet(
+      makeReq("GET", `/api/portal/${slug}/items?tab=mine`, {
+        cookie: `sq_team_${slug}=${rawUidToken}`
+      }),
+      { params: Promise.resolve({ slug }) }
+    );
+    expect(forgedSessionItems.status).toBe(401);
+
+    // Valid v1 session submits an item
+    const empItemRes = await portalItemsPost(
+      makeReq("POST", `/api/portal/${slug}/items`, {
+        cookie: `${sessionCookieV1}; ${uidCookieV1}`,
+        origin: "http://127.0.0.1:3200",
+        portalHeader: true,
+        ip: "198.51.100.201",
+        body: {
+          kind: "bug",
+          title: "Баг до смены командного кода",
+          body: "Должен остаться у автора после ввода нового кода"
+        }
+      }),
+      { params: Promise.resolve({ slug }) }
+    );
+    expect(empItemRes.status).toBe(201);
+
+    // 1b. Rotating team_code immediately revokes old 30d sq_team_<slug> session (401),
+    // while re-login with NEW code lawfully reuses actor_uid from sq_team_uid_<slug>
+    const rotateCode = await adminProjectPortalPatch(
+      makeReq("PATCH", `/api/admin/projects/${proj.id}/portal`, {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: { team_code: "team-secret-v2-rotated" }
+      }),
+      { params: Promise.resolve({ id: proj.id }) }
+    );
+    expect(rotateCode.status).toBe(200);
+
+    const staleSessionAfterRotate = await portalRoadmapGet(
+      makeReq("GET", `/api/portal/${slug}/roadmap`, {
+        cookie: sessionCookieV1
+      }),
+      { params: Promise.resolve({ slug }) }
+    );
+    expect(staleSessionAfterRotate.status).toBe(401);
+
+    // Reverse domain separation check: passing session token inside sq_team_uid_<slug> must NOT reuse actor_uid
+    const loginWithForgedUid = await portalTeamLoginPost(
+      makeReq("POST", `/api/portal/${slug}/team-login`, {
+        cookie: `sq_team_uid_${slug}=${rawSessionToken}`,
+        origin: "http://127.0.0.1:3200",
+        portalHeader: true,
+        ip: "198.51.100.202",
+        body: { team_code: "team-secret-v2-rotated" }
+      }),
+      { params: Promise.resolve({ slug }) }
+    );
+    expect(loginWithForgedUid.status).toBe(200);
+    const { cookiePair: forgedUidNewSession } = extractCookieValue(
+      loginWithForgedUid,
+      `sq_team_${slug}`
+    );
+    const mineForgedUid = await portalItemsGet(
+      makeReq("GET", `/api/portal/${slug}/items?tab=mine`, { cookie: forgedUidNewSession }),
+      { params: Promise.resolve({ slug }) }
+    );
+    const mineForgedItems = ((await mineForgedUid.json()) as { items: Array<{ title: string }> })
+      .items;
+    expect(mineForgedItems.map((i) => i.title)).not.toContain("Баг до смены командного кода");
+
+    // Legitimate re-login with sq_team_uid_<slug> and NEW code preserves author's items
+    const loginV2 = await portalTeamLoginPost(
+      makeReq("POST", `/api/portal/${slug}/team-login`, {
+        cookie: uidCookieV1,
+        origin: "http://127.0.0.1:3200",
+        portalHeader: true,
+        ip: "198.51.100.201",
+        body: { team_code: "team-secret-v2-rotated" }
+      }),
+      { params: Promise.resolve({ slug }) }
+    );
+    expect(loginV2.status).toBe(200);
+    const { cookiePair: sessionCookieV2 } = extractCookieValue(loginV2, `sq_team_${slug}`);
+
+    const mineAfterReauth = await portalItemsGet(
+      makeReq("GET", `/api/portal/${slug}/items?tab=mine`, { cookie: sessionCookieV2 }),
+      { params: Promise.resolve({ slug }) }
+    );
+    expect(mineAfterReauth.status).toBe(200);
+    const mineAfterReauthJson = (await mineAfterReauth.json()) as {
+      items: Array<{ title: string }>;
+    };
+    expect(mineAfterReauthJson.items.map((i) => i.title)).toContain(
+      "Баг до смены командного кода"
+    );
+
+    // Removing team_code (null) also immediately revokes active team_code session (401)
+    const clearCode = await adminProjectPortalPatch(
+      makeReq("PATCH", `/api/admin/projects/${proj.id}/portal`, {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: { team_code: null }
+      }),
+      { params: Promise.resolve({ id: proj.id }) }
+    );
+    expect(clearCode.status).toBe(200);
+
+    const staleAfterClear = await portalRoadmapGet(
+      makeReq("GET", `/api/portal/${slug}/roadmap`, { cookie: sessionCookieV2 }),
+      { params: Promise.resolve({ slug }) }
+    );
+    expect(staleAfterClear.status).toBe(401);
+
+    // 2. Stable actorUid "admin:owner" across /admin re-logins
+    const ownerCreateIdea = await portalItemsPost(
+      makeReq("POST", `/api/portal/${slug}/items`, {
+        cookie: adminCookie,
+        origin: "http://127.0.0.1:3200",
+        portalHeader: true,
+        ip: "198.51.100.205",
+        body: {
+          kind: "idea",
+          title: "Идея владельца через admin bypass",
+          body: "Не должна пропасть из Моих обращений после перелогина"
+        }
+      }),
+      { params: Promise.resolve({ slug }) }
+    );
+    expect(ownerCreateIdea.status).toBe(201);
+    const ownerIdeaId = ((await ownerCreateIdea.json()) as { item: { id: string } }).item.id;
+
+    await adminPortalItemDecidePost(
+      makeReq("POST", `/api/admin/portal/items/${ownerIdeaId}/decide`, {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: { action: "approve_public" }
+      }),
+      { params: Promise.resolve({ id: ownerIdeaId }) }
+    );
+
+    // Re-login to /admin (creates a brand-new admin_sessions row with a new session UUID)
+    const prevAdminCookie = adminCookie;
+    await loginAdmin();
+    expect(adminCookie).not.toBe(prevAdminCookie);
+
+    const ownerMineAfterRelogin = await portalItemsGet(
+      makeReq("GET", `/api/portal/${slug}/items?tab=mine`, { cookie: adminCookie }),
+      { params: Promise.resolve({ slug }) }
+    );
+    expect(ownerMineAfterRelogin.status).toBe(200);
+    const ownerMineItems = (
+      (await ownerMineAfterRelogin.json()) as {
+        items: Array<{ id: string; viewer_is_author: boolean; viewer_has_voted: boolean }>;
+      }
+    ).items;
+    const foundOwnerIdea = ownerMineItems.find((i) => i.id === ownerIdeaId);
+    expect(foundOwnerIdea).toBeDefined();
+    expect(foundOwnerIdea?.viewer_is_author).toBe(true);
+    expect(foundOwnerIdea?.viewer_has_voted).toBe(true);
+
+    // 4a. manual -> runner checks ALL non-terminal packages outside DRAFT/SHIPPED/CANCELLED
+    const [pausedBadPkg] = await db
+      .insert(packages)
+      .values({
+        projectId: proj.id,
+        key: "paused-no-phases",
+        title: "Paused manual package without open phases",
+        planPath: "manual://paused-no-phases",
+        inlinePlanMd: "# Only heading, zero open phases",
+        status: "PAUSED"
+      })
+      .returning();
+
+    const [pausedValidManualPkg] = await db
+      .insert(packages)
+      .values({
+        projectId: proj.id,
+        key: "paused-valid-phases",
+        title: "Paused manual package with open phase",
+        planPath: "manual://paused-valid-phases",
+        inlinePlanMd: "# Plan\n\n## Phase 1. Do work - [ ]\n- Step",
+        status: "PAUSED"
+      })
+      .returning();
+
+    const blockedSwitchOnPaused = await adminProjectPortalPatch(
+      makeReq("PATCH", `/api/admin/projects/${proj.id}/portal`, {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: { queue_mode: "runner" }
+      }),
+      { params: Promise.resolve({ id: proj.id }) }
+    );
+    expect(blockedSwitchOnPaused.status).toBe(409);
+    expect(((await blockedSwitchOnPaused.json()) as { code: string }).code).toBe(
+      "INCOMPATIBLE_QUEUED_PACKAGES"
+    );
+
+    // Move pausedBadPkg to CANCELLED -> manual -> runner succeeds and converts pausedValidManualPkg to inline://
+    await db
+      .update(packages)
+      .set({ status: "CANCELLED" })
+      .where(eq(packages.id, pausedBadPkg!.id));
+
+    const allowedSwitch = await adminProjectPortalPatch(
+      makeReq("PATCH", `/api/admin/projects/${proj.id}/portal`, {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: { queue_mode: "runner" }
+      }),
+      { params: Promise.resolve({ id: proj.id }) }
+    );
+    expect(allowedSwitch.status).toBe(200);
+
+    const [convertedPausedPkg] = await db
+      .select()
+      .from(packages)
+      .where(eq(packages.id, pausedValidManualPkg!.id));
+    expect(convertedPausedPkg!.planPath).toBe("inline://paused-valid-phases.md");
+
+    // 4b. transitionManualPackageStatus enforces parseOpenPhases >= 1 on EVERY transition -> QUEUED (PAUSED, BLOCKED, FAILED, EXECUTING)
+    for (const fromStatus of ["PAUSED", "BLOCKED", "FAILED", "EXECUTING"] as const) {
+      const [nonDraftPkg] = await db
+        .insert(packages)
+        .values({
+          projectId: proj.id,
+          key: `from-${fromStatus.toLowerCase()}-pkg`,
+          title: `Transition from ${fromStatus}`,
+          planPath: `manual://from-${fromStatus.toLowerCase()}-pkg`,
+          inlinePlanMd: "# Closed\n## Phase 1. Done - [x]\n- Done",
+          status: fromStatus
+        })
+        .returning();
+
+      const badToQueued = await adminPackageManualStatusPost(
+        makeReq("POST", `/api/admin/packages/${nonDraftPkg!.id}/manual-status`, {
+          cookie: adminCookie,
+          csrf: adminCsrf,
+          body: { to_status: "QUEUED" }
+        }),
+        { params: Promise.resolve({ id: nonDraftPkg!.id }) }
+      );
+      expect(badToQueued.status).toBe(409);
+      expect(((await badToQueued.json()) as { code: string }).code).toBe(
+        "PLAN_HAS_NO_OPEN_PHASES"
+      );
+
+      const goodToQueued = await adminPackageManualStatusPost(
+        makeReq("POST", `/api/admin/packages/${nonDraftPkg!.id}/manual-status`, {
+          cookie: adminCookie,
+          csrf: adminCsrf,
+          body: {
+            to_status: "QUEUED",
+            inline_plan_md: "# Plan\n\n## Phase 1. Reopened - [ ]\n- Execute"
+          }
+        }),
+        { params: Promise.resolve({ id: nonDraftPkg!.id }) }
+      );
+      expect(goodToQueued.status).toBe(200);
+      const [afterGood] = await db
+        .select()
+        .from(packages)
+        .where(eq(packages.id, nonDraftPkg!.id));
+      expect(afterGood!.status).toBe("QUEUED");
+      expect(afterGood!.planPath).toBe(`inline://from-${fromStatus.toLowerCase()}-pkg.md`);
+    }
+
+    // 4c. moveAdminPackage (kanban drag to queue or work) enforces parseOpenPhases >= 1 and converts valid manual:// -> inline://
+    const [kanbanBadPkg] = await db
+      .insert(packages)
+      .values({
+        projectId: proj.id,
+        key: "kanban-bad-paused",
+        title: "Kanban bad paused",
+        planPath: "inline://kanban-bad-paused.md",
+        inlinePlanMd: "# Empty phases",
+        status: "PAUSED"
+      })
+      .returning();
+
+    for (const targetCol of ["queue", "work"] as const) {
+      const badMove = await adminPackagesMovePost(
+        makeReq("POST", "/api/admin/packages/move", {
+          cookie: adminCookie,
+          csrf: adminCsrf,
+          body: {
+            action: "move_column",
+            package_id: kanbanBadPkg!.id,
+            target_column: targetCol
+          }
+        })
+      );
+      expect(badMove.status).toBe(409);
+      expect(((await badMove.json()) as { code: string }).code).toBe("PLAN_HAS_NO_OPEN_PHASES");
+    }
+
+    const [kanbanValidManual] = await db
+      .insert(packages)
+      .values({
+        projectId: proj.id,
+        key: "kanban-valid-manual",
+        title: "Kanban valid manual",
+        planPath: "manual://kanban-valid-manual",
+        inlinePlanMd: "# Kanban Plan\n\n## Phase 1. Ship via runner - [ ]\n- Implement",
+        status: "PAUSED"
+      })
+      .returning();
+
+    const goodMove = await adminPackagesMovePost(
+      makeReq("POST", "/api/admin/packages/move", {
+        cookie: adminCookie,
+        csrf: adminCsrf,
+        body: {
+          action: "move_column",
+          package_id: kanbanValidManual!.id,
+          target_column: "work"
+        }
+      })
+    );
+    expect(goodMove.status).toBe(200);
+    const [afterKanbanMove] = await db
+      .select()
+      .from(packages)
+      .where(eq(packages.id, kanbanValidManual!.id));
+    expect(afterKanbanMove!.status).toBe("QUEUED");
+    expect(afterKanbanMove!.planPath).toBe("inline://kanban-valid-manual.md");
   });
 });

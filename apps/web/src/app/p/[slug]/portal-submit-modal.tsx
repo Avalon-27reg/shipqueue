@@ -200,6 +200,47 @@ async function maybeCompressImageFile(file: File): Promise<File> {
   }
 }
 
+export function resolvePortalSubmitHttpError(
+  status: number,
+  data?: { code?: string; error?: string } | null
+): { message: string; isAttachmentQuotaExceeded: boolean } {
+  if (status === 401) {
+    return {
+      message: "Сессия портала истекла. Обновите страницу или войдите заново.",
+      isAttachmentQuotaExceeded: false
+    };
+  }
+  if (status === 415) {
+    return {
+      message: "Неподдерживаемый формат изображения. Используйте PNG, JPEG или WebP.",
+      isAttachmentQuotaExceeded: false
+    };
+  }
+  if (status === 413) {
+    return {
+      message: "Превышен допустимый размер вложений (максимум 3 МБ на файл).",
+      isAttachmentQuotaExceeded: false
+    };
+  }
+  if (status === 429) {
+    if (data?.code === "PORTAL_ATTACHMENT_QUOTA_EXCEEDED") {
+      return {
+        message:
+          "Хранилище скриншотов на портале заполнено. Удалите вложения и отправьте текст обращения без скриншотов.",
+        isAttachmentQuotaExceeded: true
+      };
+    }
+    return {
+      message: "Слишком много отправок подряд. Попробуйте чуть позже.",
+      isAttachmentQuotaExceeded: false
+    };
+  }
+  return {
+    message: data?.error ?? "Не удалось отправить обращение.",
+    isAttachmentQuotaExceeded: false
+  };
+}
+
 export interface PortalSubmitModalProps {
   slug: string;
   isOpen: boolean;
@@ -209,6 +250,7 @@ export interface PortalSubmitModalProps {
   initialTitle?: string;
   initialBody?: string;
   initialSeverity?: PortalItemSeverity;
+  initialErrorResponse?: { status: number; code?: string; error?: string } | null;
   onClose: () => void;
   onSubmitted: (item: PublicPortalItemDto, attachmentsDroppedQuota: boolean) => void;
 }
@@ -222,11 +264,15 @@ export function PortalSubmitModal({
   initialTitle = "",
   initialBody = "",
   initialSeverity = "normal",
+  initialErrorResponse = null,
   onClose,
   onSubmitted
 }: PortalSubmitModalProps) {
   const safeInitialFrom = sanitizeSourceScreen(initialFrom) ?? "";
   const safeInitialVersion = sanitizeSourceVersion(initialVersion) ?? "";
+  const initialResolvedError = initialErrorResponse
+    ? resolvePortalSubmitHttpError(initialErrorResponse.status, initialErrorResponse)
+    : null;
 
   const [kind, setKind] = useState<PortalItemKind>(initialType ?? "bug");
   const [title, setTitle] = useState<string>(initialTitle);
@@ -236,7 +282,10 @@ export function PortalSubmitModal({
   const [sourceVersion, setSourceVersion] = useState<string>(safeInitialVersion);
   const [files, setFiles] = useState<File[]>([]);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(initialResolvedError?.message ?? null);
+  const [attachmentQuotaExceeded, setAttachmentQuotaExceeded] = useState<boolean>(
+    initialResolvedError?.isAttachmentQuotaExceeded ?? false
+  );
   const [serverPiiKinds, setServerPiiKinds] = useState<PiiKind[]>([]);
   const [draftHydrated, setDraftHydrated] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -311,6 +360,7 @@ export function PortalSubmitModal({
   async function addCandidateFiles(incoming: File[]) {
     if (incoming.length === 0) return;
     setError(null);
+    setAttachmentQuotaExceeded(false);
     const next: File[] = [...files];
 
     for (const rawFile of incoming) {
@@ -366,6 +416,7 @@ export function PortalSubmitModal({
 
     setBusy(true);
     setError(null);
+    setAttachmentQuotaExceeded(false);
     setServerPiiKinds([]);
 
     try {
@@ -426,17 +477,9 @@ export function PortalSubmitModal({
       }
 
       if (!response.ok || !data.item) {
-        if (response.status === 401) {
-          setError("Сессия портала истекла. Обновите страницу или войдите заново.");
-        } else if (response.status === 415) {
-          setError("Неподдерживаемый формат изображения. Используйте PNG, JPEG или WebP.");
-        } else if (response.status === 413) {
-          setError("Превышен допустимый размер вложений (максимум 3 МБ на файл).");
-        } else if (response.status === 429) {
-          setError("Слишком много отправок подряд. Попробуйте чуть позже.");
-        } else {
-          setError(data.error ?? "Не удалось отправить обращение.");
-        }
+        const resolved = resolvePortalSubmitHttpError(response.status, data);
+        setError(resolved.message);
+        setAttachmentQuotaExceeded(resolved.isAttachmentQuotaExceeded);
         return;
       }
 
@@ -717,7 +760,16 @@ export function PortalSubmitModal({
                     </span>
                     <button
                       type="button"
-                      onClick={() => setFiles((prev) => prev.filter((_, i) => i !== idx))}
+                      onClick={() =>
+                        setFiles((prev) => {
+                          const next = prev.filter((_, i) => i !== idx);
+                          if (next.length === 0 && attachmentQuotaExceeded) {
+                            setAttachmentQuotaExceeded(false);
+                            setError(null);
+                          }
+                          return next;
+                        })
+                      }
                       className="min-h-[44px] rounded-lg px-2.5 text-xs font-medium text-[#9F2F2D] hover:bg-[#FDEBEC]"
                     >
                       Удалить
@@ -763,7 +815,24 @@ export function PortalSubmitModal({
               role="alert"
               className="rounded-xl border border-[#F0C8CA] bg-[#FDEBEC] px-4 py-3 text-xs text-[#9F2F2D]"
             >
-              {error}
+              <p>{error}</p>
+              {attachmentQuotaExceeded ? (
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-clear-attachments-quota="true"
+                    disabled={busy}
+                    onClick={() => {
+                      setFiles([]);
+                      setAttachmentQuotaExceeded(false);
+                      setError(null);
+                    }}
+                    className="min-h-[44px] rounded-xl border border-[#D99A9E] bg-[#FFFFFF] px-3.5 py-2 text-xs font-medium text-[#9F2F2D] transition-colors hover:bg-[#FCE2E4] disabled:opacity-50"
+                  >
+                    Удалить вложения в 1 клик
+                  </button>
+                </div>
+              ) : null}
             </div>
           ) : null}
 

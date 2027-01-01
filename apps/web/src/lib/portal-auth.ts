@@ -20,19 +20,27 @@ export const PORTAL_CSRF_HEADER_VALUE = "ShipQueuePortal";
 
 type DbOrTx = Pick<ShipQueueDb, "select" | "insert" | "update" | "delete" | "execute">;
 
+export type PortalSessionCookieMode = "team_bridge" | "team_code" | "public";
+export type PortalCookieMode = PortalSessionCookieMode | "team_uid";
+
 export interface PortalCookiePayload {
   slug: string;
   actor_uid: string;
   role_label: string | null;
-  mode: "team_bridge" | "team_code" | "public";
+  mode: PortalCookieMode;
+  code_fp?: string;
   exp: number;
 }
+
+export type PortalSessionCookiePayload = Omit<PortalCookiePayload, "mode"> & {
+  mode: PortalSessionCookieMode;
+};
 
 export interface ResolvedPortalViewer {
   voterHash: string;
   actorUid: string;
   roleLabel: string | null;
-  mode: "team_bridge" | "team_code" | "public";
+  mode: PortalSessionCookieMode;
   isAdmin: boolean;
   setCookieHeader?: string;
 }
@@ -149,6 +157,10 @@ export function shouldUsePortalSecureCookie(request?: Request): boolean {
   return true;
 }
 
+export function computeTeamCodeFingerprint(portalTeamCodeHash: string): string {
+  return sha256Hex(portalTeamCodeHash).slice(0, 16);
+}
+
 export function signPortalCookiePayload(
   payload: PortalCookiePayload,
   cookieSecret: string
@@ -161,12 +173,12 @@ export function signPortalCookiePayload(
   return `${encoded}.${sig}`;
 }
 
-export function verifyPortalCookieToken(
+function verifySignedPortalCookieObject(
   token: string | undefined,
   cookieSecret: string,
   expectedSlug: string,
-  nowSec: number = Math.floor(Date.now() / 1000)
-): PortalCookiePayload | null {
+  nowSec: number
+): Record<string, unknown> | null {
   if (!token) return null;
   const parts = token.trim().split(".");
   if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
@@ -202,17 +214,70 @@ export function verifyPortalCookieToken(
   ) {
     return null;
   }
+  return obj;
+}
+
+export function signPortalTeamUidCookie(
+  input: { slug: string; actor_uid: string; exp: number },
+  cookieSecret: string
+): string {
+  return signPortalCookiePayload(
+    {
+      slug: input.slug,
+      actor_uid: input.actor_uid,
+      role_label: null,
+      mode: "team_uid",
+      exp: input.exp
+    },
+    cookieSecret
+  );
+}
+
+export function verifyPortalTeamUidCookie(
+  token: string | undefined,
+  cookieSecret: string,
+  expectedSlug: string,
+  nowSec: number = Math.floor(Date.now() / 1000)
+): { slug: string; actor_uid: string; mode: "team_uid"; exp: number } | null {
+  const obj = verifySignedPortalCookieObject(token, cookieSecret, expectedSlug, nowSec);
+  if (!obj || obj.mode !== "team_uid") {
+    return null;
+  }
+  return {
+    slug: expectedSlug,
+    actor_uid: obj.actor_uid as string,
+    mode: "team_uid",
+    exp: obj.exp as number
+  };
+}
+
+export function verifyPortalCookieToken(
+  token: string | undefined,
+  cookieSecret: string,
+  expectedSlug: string,
+  nowSec: number = Math.floor(Date.now() / 1000)
+): PortalSessionCookiePayload | null {
+  const obj = verifySignedPortalCookieObject(token, cookieSecret, expectedSlug, nowSec);
+  if (!obj) return null;
+
   const mode = obj.mode;
   if (mode !== "team_bridge" && mode !== "team_code" && mode !== "public") {
     return null;
   }
 
+  const codeFp =
+    typeof obj.code_fp === "string" && obj.code_fp.trim().length > 0
+      ? obj.code_fp.trim()
+      : undefined;
+
   return {
     slug: expectedSlug,
-    actor_uid: obj.actor_uid,
-    role_label: typeof obj.role_label === "string" && obj.role_label.trim() ? obj.role_label.trim() : null,
+    actor_uid: obj.actor_uid as string,
+    role_label:
+      typeof obj.role_label === "string" && obj.role_label.trim() ? obj.role_label.trim() : null,
     mode,
-    exp: obj.exp
+    ...(codeFp ? { code_fp: codeFp } : {}),
+    exp: obj.exp as number
   };
 }
 
@@ -365,7 +430,16 @@ export async function resolvePortalViewer(
   if (project.portalAccessMode === "team_bridge") {
     const teamCookie = cookies.get(getPortalTeamCookieName(project.slug));
     const parsed = verifyPortalCookieToken(teamCookie, cookieSecret, project.slug, nowSec);
-    if (parsed) {
+    const isValidTeamSession =
+      parsed !== null &&
+      (parsed.mode === "team_bridge" ||
+        (parsed.mode === "team_code" &&
+          Boolean(
+            project.portalTeamCodeHash &&
+              parsed.code_fp &&
+              parsed.code_fp === computeTeamCodeFingerprint(project.portalTeamCodeHash)
+          )));
+    if (parsed && isValidTeamSession) {
       return {
         ok: true,
         viewer: {
@@ -379,11 +453,12 @@ export async function resolvePortalViewer(
     }
 
     if (options?.allowAdminBypassTeamGate && isAdmin) {
+      const ownerActorUid = "admin:owner";
       return {
         ok: true,
         viewer: {
-          voterHash: computePortalVoterHash(identitySecret, project.slug, `admin:${adminSession.id}`),
-          actorUid: `admin:${adminSession.id}`,
+          voterHash: computePortalVoterHash(identitySecret, project.slug, ownerActorUid),
+          actorUid: ownerActorUid,
           roleLabel: "Owner",
           mode: "team_bridge",
           isAdmin: true
@@ -403,7 +478,7 @@ export async function resolvePortalViewer(
   const pubCookieName = getPortalPublicCookieName(project.slug);
   const pubCookie = cookies.get(pubCookieName);
   const parsed = verifyPortalCookieToken(pubCookie, cookieSecret, project.slug, nowSec);
-  if (parsed) {
+  if (parsed && parsed.mode === "public") {
     return {
       ok: true,
       viewer: {

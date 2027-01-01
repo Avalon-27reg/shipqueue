@@ -2,11 +2,12 @@ import crypto from "node:crypto";
 import { asc, desc, eq, inArray, sql } from "drizzle-orm";
 import {
   canTransition,
+  parseOpenPhases,
   toPublicPackageDto,
   type PackageRunStatus,
   type PublicPackageDto
 } from "@shipqueue/contracts";
-import { packages, runs, type ShipQueueDb } from "@shipqueue/db";
+import { packages, projects, runs, type ShipQueueDb } from "@shipqueue/db";
 import { z } from "zod";
 import { getWebSecretRedactor } from "./auth";
 import { decideRun } from "./cli-service";
@@ -368,7 +369,66 @@ export async function moveAdminPackage(
   }
 
   if (input.target_column === "queue" || input.target_column === "work") {
+    if (
+      activeRun &&
+      !RESUMABLE_RUN_STATUSES.has(activeRun.status) &&
+      activeRun.status !== "NEEDS_RESCOPE"
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          code: "RUN_ALREADY_ACTIVE",
+          error: "План уже выполняется конвейером"
+        }
+      };
+    }
+
+    if (!activeRun && latestRun?.status !== "FAILED" && pkg.status === "SHIPPED") {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          code: "ALREADY_SHIPPED",
+          error: "План уже выкачен в прод"
+        }
+      };
+    }
+
+    const [project] = await db
+      .select({ queueMode: projects.queueMode })
+      .from(projects)
+      .where(eq(projects.id, pkg.projectId))
+      .limit(1);
+
+    let nextPlanPath = pkg.planPath;
+    if (
+      project?.queueMode === "runner" &&
+      (pkg.planPath.startsWith("manual://") || pkg.planPath.startsWith("inline://"))
+    ) {
+      if (parseOpenPhases(pkg.inlinePlanMd ?? "").length < 1) {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            code: "PLAN_HAS_NO_OPEN_PHASES",
+            error:
+              "Для постановки в очередь раннера в плане должна быть хотя бы одна открытая фаза (- [ ])"
+          }
+        };
+      }
+      if (pkg.planPath.startsWith("manual://")) {
+        nextPlanPath = `inline://${pkg.key}.md`;
+      }
+    }
+
     if (activeRun) {
+      if (nextPlanPath !== pkg.planPath) {
+        await db
+          .update(packages)
+          .set({ planPath: nextPlanPath, updatedAt: now })
+          .where(eq(packages.id, pkg.id));
+      }
       if (RESUMABLE_RUN_STATUSES.has(activeRun.status)) {
         const res = await decideRun(db, {
           run_id: activeRun.id,
@@ -425,17 +485,15 @@ export async function moveAdminPackage(
           }
         };
       }
-      return {
-        ok: false,
-        status: 409,
-        body: {
-          code: "RUN_ALREADY_ACTIVE",
-          error: "План уже выполняется конвейером"
-        }
-      };
     }
 
     if (latestRun?.status === "FAILED") {
+      if (nextPlanPath !== pkg.planPath) {
+        await db
+          .update(packages)
+          .set({ planPath: nextPlanPath, updatedAt: now })
+          .where(eq(packages.id, pkg.id));
+      }
       const res = await decideRun(db, {
         run_id: latestRun.id,
         action: "retry",
@@ -464,17 +522,6 @@ export async function moveAdminPackage(
       };
     }
 
-    if (pkg.status === "SHIPPED") {
-      return {
-        ok: false,
-        status: 409,
-        body: {
-          code: "ALREADY_SHIPPED",
-          error: "План уже выкачен в прод"
-        }
-      };
-    }
-
     let nextPrio = pkg.priorityScore;
     if (input.target_column === "work") {
       const [maxRow] = await db
@@ -487,6 +534,7 @@ export async function moveAdminPackage(
       .update(packages)
       .set({
         status: "QUEUED",
+        planPath: nextPlanPath,
         priorityScore: nextPrio,
         updatedAt: now
       })

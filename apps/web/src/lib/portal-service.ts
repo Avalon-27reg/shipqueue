@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { and, asc, desc, eq, inArray, isNotNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
 import {
   canManualPackageTransition,
   computeQueuePositions,
@@ -68,6 +68,7 @@ import { getWebSecretRedactor, registerWebRedactedSecrets } from "./auth";
 import {
   buildPortalSetCookieHeader,
   computePortalIpHash,
+  computeTeamCodeFingerprint,
   getPortalCookieSecret,
   getPortalIdentitySecret,
   getPortalTeamCookieName,
@@ -78,7 +79,8 @@ import {
   PORTAL_TEAM_UID_COOKIE_TTL_SEC,
   shouldUsePortalSecureCookie,
   signPortalCookiePayload,
-  verifyPortalCookieToken,
+  signPortalTeamUidCookie,
+  verifyPortalTeamUidCookie,
   type ResolvedPortalViewer
 } from "./portal-auth";
 import { getPendingSelfUpdateState } from "./self-improve-service";
@@ -389,33 +391,32 @@ export async function loginPortalWithTeamCode(
   const nowSec = Math.floor(now.getTime() / 1000);
   const cookies = parseCookieHeader(request.headers.get("cookie"));
   const existingUidToken = cookies.get(getPortalTeamUidCookieName(project.slug));
-  const verifiedExistingUid = verifyPortalCookieToken(
+  const verifiedExistingUid = verifyPortalTeamUidCookie(
     existingUidToken,
     cookieSecret,
     project.slug,
     nowSec
   );
-  const actorUid =
-    verifiedExistingUid && verifiedExistingUid.mode === "team_code"
-      ? verifiedExistingUid.actor_uid
-      : `team_${crypto.randomBytes(16).toString("hex")}`;
+  const actorUid = verifiedExistingUid
+    ? verifiedExistingUid.actor_uid
+    : `team_${crypto.randomBytes(16).toString("hex")}`;
 
+  const codeFp = computeTeamCodeFingerprint(project.portalTeamCodeHash);
   const cookieToken = signPortalCookiePayload(
     {
       slug: project.slug,
       actor_uid: actorUid,
       role_label: "Team",
       mode: "team_code",
+      code_fp: codeFp,
       exp: nowSec + PORTAL_TEAM_CODE_COOKIE_TTL_SEC
     },
     cookieSecret
   );
-  const uidCookieToken = signPortalCookiePayload(
+  const uidCookieToken = signPortalTeamUidCookie(
     {
       slug: project.slug,
       actor_uid: actorUid,
-      role_label: "Team",
-      mode: "team_code",
       exp: nowSec + PORTAL_TEAM_UID_COOKIE_TTL_SEC
     },
     cookieSecret
@@ -1462,18 +1463,24 @@ export async function patchAdminProjectPortalConfig(
     }
 
     if (existing.queueMode === "manual" && input.queue_mode === "runner") {
-      const queuedPkgs = await tx
+      const nonTerminalPkgs = await tx
         .select({
           id: packages.id,
           key: packages.key,
+          status: packages.status,
           planPath: packages.planPath,
           inlinePlanMd: packages.inlinePlanMd
         })
         .from(packages)
-        .where(and(eq(packages.projectId, projectId), eq(packages.status, "QUEUED")))
+        .where(
+          and(
+            eq(packages.projectId, projectId),
+            notInArray(packages.status, ["DRAFT", "SHIPPED", "CANCELLED"])
+          )
+        )
         .for("update");
 
-      const incompatible = queuedPkgs.filter(
+      const incompatible = nonTerminalPkgs.filter(
         (pkg) =>
           (pkg.planPath.startsWith("manual://") || pkg.planPath.startsWith("inline://")) &&
           parseOpenPhases(pkg.inlinePlanMd ?? "").length < 1
@@ -1483,13 +1490,13 @@ export async function patchAdminProjectPortalConfig(
           ok: false as const,
           status: 409,
           code: "INCOMPATIBLE_QUEUED_PACKAGES",
-          error: `Cannot switch manual -> runner while incompatible QUEUED packages lack open phases: ${incompatible
+          error: `Cannot switch manual -> runner while non-terminal packages lack open phases: ${incompatible
             .map((p) => p.key)
             .join(", ")}`
         };
       }
 
-      for (const pkg of queuedPkgs) {
+      for (const pkg of nonTerminalPkgs) {
         if (pkg.planPath.startsWith("manual://")) {
           await tx
             .update(packages)
@@ -1737,11 +1744,10 @@ export async function transitionManualPackageStatus(
           : redactor.redactString(input.inline_plan_md)
         : pkg.inlinePlanMd;
 
-    // On runner projects, DRAFT -> QUEUED for any non-file package (manual:// or inline://) must have >= 1 open phase
+    // On runner projects, ANY transition -> QUEUED for a non-file package (manual:// or inline://) must have >= 1 open phase
     let nextPlanPath = pkg.planPath;
     if (
       project.queueMode === "runner" &&
-      pkg.status === "DRAFT" &&
       input.to_status === "QUEUED" &&
       (pkg.planPath.startsWith("manual://") ||
         pkg.planPath.startsWith("inline://") ||
@@ -1753,7 +1759,7 @@ export async function transitionManualPackageStatus(
           ok: false as const,
           status: 409,
           code: "PLAN_HAS_NO_OPEN_PHASES",
-          error: "Runner queue requires at least 1 open phase (`- [ ]`) before moving DRAFT -> QUEUED"
+          error: `Runner queue requires at least 1 open phase (\`- [ ]\`) before moving ${pkg.status} -> QUEUED`
         };
       }
       if (pkg.planPath.startsWith("manual://")) {
